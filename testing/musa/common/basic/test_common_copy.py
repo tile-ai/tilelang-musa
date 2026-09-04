@@ -68,7 +68,7 @@ def _prefer_async_unsupported_kernel(
     with T.Kernel(1, threads=128):
         smem = T.alloc_shared((128,), T.float16)
         T.copy(src, smem, prefer_instruction="cp_async")
-        T.copy(smem, dst)
+        T.copy(smem, dst, disable_tma=True)
 
 
 @T.prim_func
@@ -79,8 +79,8 @@ def _pipeline_async_fallback_kernel(
     with T.Kernel(1, threads=128):
         smem = T.alloc_shared((128,), T.float16)
         for k in T.Pipelined(2, num_stages=2):
-            T.copy(src[k, :], smem)
-            T.copy(smem, dst[k, :])
+            T.copy(src[k, :], smem, disable_tma=True)
+            T.copy(smem, dst[k, :], disable_tma=True)
 
 
 @pytest.mark.parametrize("dtype", [T.float32, T.float16, T.bfloat16, T.float8_e4m3fn, T.int32])

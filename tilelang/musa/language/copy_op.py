@@ -17,18 +17,22 @@ def copy(
     dst: BufferLikeType,
     *,
     coalesced_width: int | None = None,
+    disable_tma: bool = False,
     prefer_instruction: str | None = None,
     annotations: dict | None = None,
     loop_layout: Any | None = None,
 ) -> tirx.PrimExpr | tirx.Stmt:
-    """Copy data with an optional MUSA instruction-selection hint.
+    """Copy data with optional MUSA instruction-selection hints.
 
     This has the same semantics as :func:`tilelang.language.copy_op.copy`;
+    ``disable_tma`` prevents automatic TME selection, while
     ``prefer_instruction`` selects a MUSA copy instruction category when the
     requested copy is eligible.
     """
 
     ann: dict = dict(annotations) if annotations is not None else {}
+    if "disable_tma" not in ann and disable_tma:
+        ann["disable_tma"] = disable_tma
     if "prefer_instruction" not in ann and prefer_instruction is not None:
         ann["prefer_instruction"] = tirx.StringImm(prefer_instruction)
 
