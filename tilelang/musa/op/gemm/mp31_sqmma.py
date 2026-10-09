@@ -76,9 +76,7 @@ class GemmMP31SQMMA(GemmBase):
         a_shape = self.A.shape
         b_shape = self.B.shape
         if len(a_shape) < 2 or len(b_shape) < 2:
-            raise ValueError(
-                "GemmMP31SQMMA expects A/B buffers with at least two dimensions"
-            )
+            raise ValueError("GemmMP31SQMMA expects A/B buffers with at least two dimensions")
 
         a_layout = make_mp31_sqmma_shared_ab(
             self.A,
@@ -120,9 +118,12 @@ class GemmMP31SQMMA(GemmBase):
         a_tag = _sqmma_tag(self.a_dtype)
         b_tag = _sqmma_tag(self.b_dtype)
         c_tag = _sqmma_tag(self.accum_dtype)
+        wg_wait = int(self.wg_wait)
+        if wg_wait not in (-1, 0):
+            raise ValueError("MP31 SQMMA supports only wg_wait=-1 (deferred) or 0 (wait for all)")
         func = (
             f"tl::sqmma_ss<{self.M}, {self.N}, {self.K}, {m_warp}, {n_warp}, "
-            f"{inst_m}, {inst_n}, {inst_k}, tl::sqmma::{a_tag}, tl::sqmma::{b_tag}, tl::sqmma::{c_tag}>"
+            f"{inst_m}, {inst_n}, {inst_k}, tl::sqmma::{a_tag}, tl::sqmma::{b_tag}, tl::sqmma::{c_tag}, {wg_wait}>"
         )
         a_col_major = int(bool(self.trans_A))
         b_col_major = int(bool(self.trans_B))

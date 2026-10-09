@@ -74,6 +74,7 @@ def matmul(
                     T.copy(A[k * block_K, by * block_M], A_shared)
                     T.copy(B[bx * block_N, k * block_K], B_shared)
                     T.sqmma_gemm(A_shared, B_shared, C_local, transpose_A=True, transpose_B=True)
+                    T.wait_sqmma()
                 T.copy(C_local, C[by * block_M, bx * block_N])
 
         return gemm
@@ -95,6 +96,7 @@ def matmul(
                     T.copy(A[k * block_K, by * block_M], A_shared)
                     T.copy(B[k * block_K, bx * block_N], B_shared)
                     T.sqmma_gemm(A_shared, B_shared, C_local, transpose_A=True)
+                    T.wait_sqmma()
                 T.copy(C_local, C[by * block_M, bx * block_N])
 
         return gemm
@@ -116,6 +118,7 @@ def matmul(
                     T.copy(A[by * block_M, k * block_K], A_shared)
                     T.copy(B[bx * block_N, k * block_K], B_shared)
                     T.sqmma_gemm(A_shared, B_shared, C_local, transpose_B=True)
+                    T.wait_sqmma()
                 T.copy(C_local, C[by * block_M, bx * block_N])
 
         return gemm
@@ -135,6 +138,7 @@ def matmul(
                 T.copy(A[by * block_M, k * block_K], A_shared)
                 T.copy(B[k * block_K, bx * block_N], B_shared)
                 T.sqmma_gemm(A_shared, B_shared, C_local)
+                T.wait_sqmma()
             T.copy(C_local, C[by * block_M, bx * block_N])
 
     return gemm

@@ -119,8 +119,22 @@ get_swizzle_granularity(bool k_major) {
 
 } // namespace sqmma
 
+template <int WGWait = 0> TL_DEVICE void wait_sqmma() {
+  static_assert(WGWait == 0,
+                "MP31 SQMMA only supports waiting for all operations");
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ == 310
+  // MTCC exposes SQMMA issue through mtmusa::sqmma::mma_sync, but the current
+  // public header does not provide the matching wait wrapper. Keep the builtin
+  // isolated here until MTCC publishes that API.
+  __musa_sqmma_wait();
+#else
+  static_assert(WGWait != WGWait, "MP31 SQMMA requires __MUSA_ARCH__ == 310");
+#endif
+}
+
 template <int M, int N, int K, int NumWarpM, int NumWarpN, int InstM, int InstN,
-          int InstK, typename ATag, typename BTag, typename CTag>
+          int InstK, typename ATag, typename BTag, typename CTag,
+          int WGWait = 0>
 TL_DEVICE void sqmma_ss(const void *a, const void *b, void *c,
                         unsigned stride_a, unsigned stride_b, int a_col_major,
                         int b_col_major, bool clear_accum) {
@@ -134,6 +148,8 @@ TL_DEVICE void sqmma_ss(const void *a, const void *b, void *c,
   using Accumulator =
       mt::fragment<mt::accumulator, InstM, InstN, InstK, CElement>;
 
+  static_assert(WGWait == -1 || WGWait == 0,
+                "MP31 SQMMA supports only deferred wait (-1) or wait-all (0)");
   static_assert(NumWarpM > 0 && NumWarpM % 4 == 0,
                 "MP31 SQMMA requires NumWarpM to be a positive multiple of 4");
   static_assert(NumWarpN > 0, "MP31 SQMMA requires NumWarpN > 0");
@@ -234,10 +250,9 @@ TL_DEVICE void sqmma_ss(const void *a, const void *b, void *c,
       }
     }
   }
-  // MTCC exposes SQMMA issue through mtmusa::sqmma::mma_sync, but the current
-  // public header does not provide the matching wait wrapper. Keep the builtin
-  // isolated here until MTCC publishes that API.
-  __musa_sqmma_wait();
+  if constexpr (WGWait == 0) {
+    wait_sqmma<0>();
+  }
 #else
   static_assert(sizeof(ATag) == 0, "MP31 SQMMA requires __MUSA_ARCH__ == 310");
 #endif

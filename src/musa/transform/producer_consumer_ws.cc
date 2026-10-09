@@ -935,6 +935,7 @@ static PrimExpr AnnotateTileOpBarrier(const Call &tile_call,
 struct BufferDataAccessInfo {
   bool read{false};
   bool write{false};
+  bool deferred_read{false};
 
   bool HasAnyAccess() const { return read || write; }
 };
@@ -998,6 +999,14 @@ AnalyzeBufferDataAccess(const Stmt &stmt, const Var &buffer_data,
         return;
       }
 
+      auto tile_op = ParseOperator(GetRef<Call>(op));
+      const auto *gemm = tile_op.as<GemmNode>();
+      if (gemm && gemm->wgWait_ == -1 &&
+          (gemm->a_->data.same_as(buffer_data_) ||
+           gemm->b_->data.same_as(buffer_data_))) {
+        // The operand remains in use after this statement returns.
+        result_.deferred_read = true;
+      }
       StmtExprVisitor::VisitExpr_(op);
     }
 
@@ -1022,6 +1031,45 @@ AnalyzeBufferDataAccess(const Stmt &stmt, const Var &buffer_data,
   BufferDataAccessDetector detector(buffer_data, buffer_map);
   detector(stmt);
   return detector.Result();
+}
+
+static bool IsSqmmaWait(const Stmt &stmt) {
+  const auto *eval = stmt.as<EvaluateNode>();
+  const auto *call = eval ? eval->value.as<CallNode>() : nullptr;
+  return call && call->op.same_as(Op::Get("tl.musa.wait_sqmma"));
+}
+
+struct BufferDataLifetimeInfo {
+  int first_read{-1};
+  int last_use{-1};
+};
+
+static BufferDataLifetimeInfo
+AnalyzeBufferDataLifetime(const Array<Stmt> &stmts, const Var &buffer_data,
+                          const BufferDataToBufferMap &buffer_map) {
+  BufferDataLifetimeInfo lifetime;
+  bool pending_deferred_read = false;
+  for (size_t i = 0; i < stmts.size(); ++i) {
+    BufferDataAccessInfo access =
+        AnalyzeBufferDataAccess(stmts[i], buffer_data, buffer_map);
+    if (access.read && lifetime.first_read < 0) {
+      lifetime.first_read = static_cast<int>(i);
+    }
+    if (access.HasAnyAccess()) {
+      lifetime.last_use = static_cast<int>(i);
+    }
+    pending_deferred_read = pending_deferred_read || access.deferred_read;
+    // Synchronous uses (including T.gemm's inlined wait) finish at the
+    // access statement. Deferred reads finish at the explicit SQMMA wait.
+    if (pending_deferred_read && IsSqmmaWait(stmts[i])) {
+      lifetime.last_use = static_cast<int>(i);
+      pending_deferred_read = false;
+    }
+  }
+  ICHECK(!pending_deferred_read)
+      << "Warp-specialized asynchronous SQMMA requires T.wait_sqmma() "
+         "before the end of each pipeline iteration.";
+  return lifetime;
 }
 
 class PreludeStmtsToPipelineLoopCollector
@@ -1505,25 +1553,15 @@ private:
       Optional<Var> write_buffer_data =
           ExtractProducerWriteBufferData(flat_stmts[i]);
       if (write_buffer_data.defined()) {
-        int first_read = -1;
-        int last_access = -1;
-        for (size_t ci = 0; ci < consumer_compute_stmts.size(); ++ci) {
-          BufferDataAccessInfo access = AnalyzeBufferDataAccess(
-              consumer_compute_stmts[ci], write_buffer_data.value(),
-              buffer_data_to_buffer_);
-          if (access.read && first_read < 0) {
-            first_read = static_cast<int>(ci);
-          }
-          if (access.HasAnyAccess()) {
-            last_access = static_cast<int>(ci);
-          }
-        }
-        if (first_read >= 0) {
-          wait_insert_pos[access_group_idx] = first_read;
-          arrive_insert_pos[access_group_idx] = last_access + 1;
-        } else if (last_access >= 0) {
+        BufferDataLifetimeInfo lifetime = AnalyzeBufferDataLifetime(
+            consumer_compute_stmts, write_buffer_data.value(),
+            buffer_data_to_buffer_);
+        if (lifetime.first_read >= 0) {
+          wait_insert_pos[access_group_idx] = lifetime.first_read;
+          arrive_insert_pos[access_group_idx] = lifetime.last_use + 1;
+        } else if (lifetime.last_use >= 0) {
           wait_insert_pos[access_group_idx] = 0;
-          arrive_insert_pos[access_group_idx] = last_access + 1;
+          arrive_insert_pos[access_group_idx] = lifetime.last_use + 1;
         }
       }
       ++access_group_idx;

@@ -38,6 +38,9 @@ private:
   }
 
   static String SelectGemm(const GemmNode &op, int block_size, Target target) {
+    ICHECK_EQ(op.wgWait_, 0)
+        << "MUSA T.gemm keeps synchronous semantics; use T.sqmma_gemm() "
+           "and T.wait_sqmma() for explicit asynchronous SQMMA.";
     if (IsSharedBuffer(op.a_) && IsSharedBuffer(op.b_)) {
       return SelectSqmmaGemm(op, block_size, target);
     }
@@ -108,6 +111,8 @@ TVM_REGISTER_OP("tl.tileop.sqmma_gemm")
                                Map<String, ObjectRef> ann = annotations;
                                ann.Set("is_sqmma",
                                        IntImm(DataType::Int(32), 1));
+                               ann.Set("wg_wait",
+                                       IntImm(DataType::Int(32), -1));
                                return Gemm(args, ann);
                              });
 
@@ -122,6 +127,13 @@ TVM_REGISTER_OP("tl.tileop.wmma_gemm")
                              })
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kOpaque));
+
+TVM_REGISTER_OP("tl.musa.wait_sqmma")
+    .set_num_inputs(0)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque))
+    .set_attr<TGlobalSymbol>("TGlobalSymbol", "tl::wait_sqmma<0>")
+    .set_attr<TScriptPrinterName>("TScriptPrinterName", "wait_sqmma");
 
 bool MatchMUSAGemmTarget(Target target) { return TargetIsMUSA(target); }
 

@@ -1158,7 +1158,8 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
       static_cast<std::string>(global_symbol).rfind("tl::CumMax", 0) == 0) {
     need_scan_h_ = true;
   }
-  if (static_cast<std::string>(global_symbol).rfind("tl::sqmma_", 0) == 0) {
+  if (static_cast<std::string>(global_symbol).rfind("tl::sqmma_", 0) == 0 ||
+      global_symbol == "tl::wait_sqmma<0>") {
     need_mp31_sqmma_h_ = true;
   }
   if (static_cast<std::string>(global_symbol).rfind("tl::wmma_", 0) == 0) {
