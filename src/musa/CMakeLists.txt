@@ -78,10 +78,12 @@ list(APPEND TILE_LANG_SRCS
   src/musa/op/gemm/mp31_sqmma.cc
   src/musa/op/gemm/mp31_wmma.cc
   src/musa/op/reduce.cc
+  src/musa/op/robust.cc
   src/musa/op/scan.cc
   src/musa/op/transpose.cc
   src/musa/transform/async_copy_injector.cc
   src/musa/transform/lower_ldg_stg.cc
+  src/musa/transform/lower_robust_copy.cc
   src/musa/transform/lower_partial_thread_sync.cc
   src/musa/transform/lower_fast_divmod.cc
   src/musa/transform/lower_tme.cc

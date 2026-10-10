@@ -43,10 +43,12 @@
 #include <utility>
 #include <vector>
 
-#include "musa/op/builtin.h"
 #include "literal/musa_half_t.h"
 #include "literal/musa_int8_t.h"
+#include "musa/op/builtin.h"
+#include "musa/op/robust.h"
 #include "op/builtin.h"
+#include "runtime/pack_args.h"
 #include "support/process_id.h"
 #include "support/utils.h"
 #include "target/build_common.h"
@@ -84,7 +86,7 @@ std::optional<DataType> GetAsyncCopyElementType(const PrimExpr &expr) {
 }
 
 int GetAsyncCopyTransferBytes(const CallNode *op) {
-  ICHECK(op->args.size() == 3U || op->args.size() == 4U);
+  ICHECK(op->args.size() >= 3U && op->args.size() <= 5U);
   const auto *count = op->args[2].as<IntImmNode>();
   ICHECK(count);
   auto dst_type = GetAsyncCopyElementType(op->args[0]);
@@ -258,6 +260,13 @@ void CodeGenMUSA::PrintFunctionSignature(const ffi::String &function_name,
             (prim != nullptr && prim->dtype == tl::MUTensorMapType());
         if (ptr->storage_scope == "grid_constant" && is_tensormap) {
           os << "__attribute__((grid_constant)) const MUtensorDescriptor "
+             << vid;
+          continue;
+        }
+        if (ptr->storage_scope == "grid_constant" && prim &&
+            prim->dtype == tl::musa::RobustDescriptorType()) {
+          need_robust_copy_h_ = true;
+          os << "__attribute__((grid_constant)) const tl::robust_desc_t "
              << vid;
           continue;
         }
@@ -477,6 +486,9 @@ std::string CodeGenMUSA::Finish() {
 
   if (need_async_copy_h_) {
     decl_stream << "#include <tl_templates/musa/common/async_copy.h>\n";
+  }
+  if (need_robust_copy_h_) {
+    decl_stream << "#include <tl_templates/musa/common/robust_copy.h>\n";
   }
   if (need_ldg_stg_h_) {
     decl_stream << "#include <tl_templates/musa/common/ldg_stg.h>\n";
@@ -1595,6 +1607,28 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
          << dst_offset << ", " << src << " + " << src_offset << ", "
          << this->PrintExpr(op->args[5]) << ")";
     }
+  } else if (op->op.same_as(tl::musa::make_robust_desc())) {
+    need_robust_copy_h_ = true;
+    os << "tl::make_robust_desc(" << PrintExpr(op->args[0]) << ", "
+       << PrintExpr(op->args[1]) << ")";
+  } else if (op->op.same_as(tl::musa::robust_load())) {
+    need_robust_copy_h_ = true;
+    std::ostringstream type;
+    PrintType(op->dtype, type);
+    os << "tl::robust_load<" << type.str() << ">(" << PrintExpr(op->args[0])
+       << ", " << PrintExpr(op->args[1]) << ")";
+  } else if (op->op.same_as(tl::musa::cp_async_robust())) {
+    need_robust_copy_h_ = true;
+    ICHECK(op->args.size() == 4U || op->args.size() == 5U);
+    int size = GetAsyncCopyTransferBytes(op);
+    os << (op->args.size() == 4U ? "tl::cp_async_gs_robust<"
+                                 : "tl::cp_async_gs_robust_conditional<")
+       << size << ">(" << PrintExpr(op->args[0]) << ", "
+       << PrintExpr(op->args[1]) << ", " << PrintExpr(op->args[3]);
+    if (op->args.size() == 5U) {
+      os << ", " << PrintExpr(op->args[4]);
+    }
+    os << ")";
   } else if (op->op.same_as(tl::ptx_cp_async())) {
     need_async_copy_h_ = true;
     int size = GetAsyncCopyTransferBytes(op);
@@ -2627,6 +2661,35 @@ std::string MTCompile(const std::string &code, const Target &target) {
   return compiled;
 }
 
+ffi::Map<ffi::String, runtime::FunctionInfo>
+ExtractMUSAFunctionInfo(const IRModule &mod) {
+  auto info_map = ExtractFuncInfo(mod);
+  for (const auto &[gvar, base_func] : mod->functions) {
+    auto func = Downcast<PrimFunc>(base_func);
+    auto symbol = func->GetAttr<ffi::String>(tvm::attr::kGlobalSymbol);
+    if (!symbol) {
+      continue;
+    }
+    auto info = info_map.at(symbol.value());
+    auto types = info->arg_types;
+    for (size_t i = 0; i < func->params.size(); ++i) {
+      const auto *ptr = func->params[i]->type_annotation.as<PointerTypeNode>();
+      const auto *prim = ptr ? ptr->element_type.as<PrimTypeNode>() : nullptr;
+      if (ptr && ptr->storage_scope == "grid_constant" && prim &&
+          prim->dtype == tl::musa::RobustDescriptorType()) {
+        // The common extractor recognizes tensor maps only. Reuse the
+        // runtime's generic by-value reference ABI for this 128-bit blob;
+        // otherwise the driver would receive the host pointer's bytes.
+        types.Set(i, DLDataType{runtime::kDLGridConstant, 128, 1});
+      }
+    }
+    info_map.Set(symbol.value(), runtime::FunctionInfo(info->name, types,
+                                                       info->launch_param_tags,
+                                                       info->arg_extra_tags));
+  }
+  return info_map;
+}
+
 ffi::Module BuildMUSA(IRModule mod, Target target) {
   bool output_ssa = false;
   CodeGenMUSA cg;
@@ -2667,7 +2730,7 @@ ffi::Module BuildMUSA(IRModule mod, Target target) {
       << "ffi.Module.create.musa is not registered. Build TVM with "
          "USE_MUSA=ON.";
   return (*fcreate)(ffi::Bytes(mubin.data(), mubin.size()),
-                    ffi::String("mubin"), ExtractFuncInfo(mod),
+                    ffi::String("mubin"), ExtractMUSAFunctionInfo(mod),
                     std::move(source_map))
       .cast<ffi::Module>();
 }

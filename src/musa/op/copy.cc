@@ -8,6 +8,7 @@
 #include "backend/common/target_utils.h"
 #include "musa/layout/swizzle_layout.h"
 #include "musa/op/builtin.h"
+#include "musa/op/robust.h"
 #include "musa/target_utils.h"
 #include "musa/transform/async_copy_injector.h"
 #include "op/builtin.h"
@@ -29,6 +30,23 @@ using namespace tirx;
 namespace musa {
 
 namespace {
+
+PrimExpr GetSourceRobustDesc(const CopyNode &op) {
+  auto desc = op.annotations.Get("src_robust_desc");
+  return desc ? Downcast<PrimExpr>(desc.value()) : PrimExpr();
+}
+
+bool IsScalarRobustCopy(const CopyNode &op) {
+  auto flag = op.annotations.Get("musa.scalar_robust_copy");
+  return flag && is_const_int(Downcast<PrimExpr>(flag.value()), 1);
+}
+
+Stmt WithSourceRobustDesc(const CopyNode &op, Stmt body) {
+  PrimExpr desc = GetSourceRobustDesc(op);
+  return desc.defined()
+             ? Stmt(AttrStmt(op.src->data, kSourceRobustDesc, desc, body))
+             : body;
+}
 
 bool IsExplicitAsyncCopy(const CopyNode &op) {
   if (auto value = op.annotations.Get("is_async_copy")) {
@@ -88,6 +106,9 @@ bool CanWarpSpecializeTmeLoad(const CopyNode &op, Target target) {
   if (!TargetIsMP31(target) || !IsGlobalBuffer(op.src) ||
       !IsSharedBuffer(op.dst) || op.src->dtype != op.dst->dtype ||
       DisableTmaCopy(op) || PreferSyncCopy(op)) {
+    return false;
+  }
+  if (GetSourceRobustDesc(op).defined()) {
     return false;
   }
   Array<Range> versioned_shared_range;
@@ -746,24 +767,30 @@ Stmt LowerAsyncCopy(const CopyNode &op, const LowerArgs &lower_args,
       << "T.async_copy requires matching source and destination dtypes.";
 
   auto simt_loop = op.MakeSIMTLoop(analyzer);
-  auto fused_loop = Downcast<For>(ParallelLoopFuser::Fuse(simt_loop));
-  auto par_op = ParallelOp(fused_loop);
-  for (auto level :
-       {InferLevel::kCommon, InferLevel::kStrict, InferLevel::kFree}) {
-    par_op->InferLayout({lower_args.target,
-                         lower_args.thread_bounds,
-                         lower_args.layout_map,
-                         analyzer,
-                         lower_args.buffer_remap,
-                         {}},
-                        level);
-  }
+  Stmt lowered_loop;
+  if (IsScalarRobustCopy(op)) {
+    lowered_loop = simt_loop;
+  } else {
+    auto fused_loop = Downcast<For>(ParallelLoopFuser::Fuse(simt_loop));
+    auto par_op = ParallelOp(fused_loop);
+    for (auto level :
+         {InferLevel::kCommon, InferLevel::kStrict, InferLevel::kFree}) {
+      par_op->InferLayout({lower_args.target,
+                           lower_args.thread_bounds,
+                           lower_args.layout_map,
+                           analyzer,
+                           lower_args.buffer_remap,
+                           {}},
+                          level);
+    }
 
-  auto loop_layout = par_op->GetLoopLayout();
-  Stmt lowered_loop = LowerParallelLoop(
-      par_op->GetRoot(), loop_layout, lower_args.thread_index, analyzer,
-      lower_args.layout_map, par_op->GetPredicate(lower_args.thread_index),
-      /*parallel_loop=*/true, par_op->LoopLayoutRequiresPaddingGuard());
+    auto loop_layout = par_op->GetLoopLayout();
+    lowered_loop = LowerParallelLoop(
+        par_op->GetRoot(), loop_layout, lower_args.thread_index, analyzer,
+        lower_args.layout_map, par_op->GetPredicate(lower_args.thread_index),
+        /*parallel_loop=*/true, par_op->LoopLayoutRequiresPaddingGuard());
+  }
+  lowered_loop = WithSourceRobustDesc(op, lowered_loop);
 
   const bool explicit_async = IsExplicitAsyncCopy(op);
   const bool pipeline_managed = HasPipelineManagedAsyncAnnotation(op);
@@ -826,6 +853,20 @@ CopyInstSelection SelectCopyInstForLowering(const CopyNode &op,
     return {CopyInst::kInvalid, false,
             "Unknown copy prefer_instruction=\"" + preference + "\""};
   }
+  if (GetSourceRobustDesc(op).defined()) {
+    if (!IsGlobalBuffer(op.src)) {
+      return {CopyInst::kInvalid, false,
+              "src_robust_desc requires a global-memory source"};
+    }
+    if (op.src->dtype.bits() < 8 || op.src->dtype.is_bool()) {
+      return {CopyInst::kInvalid, false,
+              "Robust copy does not support packed sub-byte or boolean dtypes"};
+    }
+    if (IsExplicitTmaCopy(op) || PreferTmaCopy(op)) {
+      return {CopyInst::kInvalid, false,
+              "src_robust_desc is not supported by MP31 TME copy"};
+    }
+  }
   if (IsExplicitTmaCopy(op)) {
     if (!TargetIsMP31(ctx.target)) {
       return {CopyInst::kInvalid, false,
@@ -880,6 +921,11 @@ CopyInstSelection SelectCopyInstForLowering(const CopyNode &op,
 
 CopyInstSelection ClassifyWarpSpecializedProducerCopy(const CopyNode &op,
                                                       Target target) {
+  if (GetSourceRobustDesc(op).defined() &&
+      (IsExplicitTmaCopy(op) || PreferTmaCopy(op))) {
+    return {CopyInst::kInvalid, false,
+            "src_robust_desc is not supported by MP31 TME copy"};
+  }
   const std::string preference = GetCopyPreference(op);
   if (!preference.empty() && preference != "tma" && preference != "cp_async" &&
       preference != "sync") {
@@ -936,6 +982,9 @@ struct Copy {
                             layout_args.analyzer, true};
     CopyInstSelection selection = SelectCopyInstForLowering(op, ctx);
     ICHECK(selection.supported) << selection.reason;
+    if (IsScalarRobustCopy(op)) {
+      return {};
+    }
     return op.InferSIMTLayout(layout_args, level);
   }
 
@@ -945,6 +994,11 @@ struct Copy {
                             true};
     CopyInstSelection selection = SelectCopyInstForLowering(op, ctx);
     ICHECK(selection.supported) << selection.reason;
+    if (IsScalarRobustCopy(op)) {
+      return CopyInstIsAsync(selection.inst)
+                 ? LowerAsyncCopy(op, lower_args, analyzer)
+                 : WithSourceRobustDesc(op, op.MakeSIMTLoop(analyzer));
+    }
     if (CopyInstIsTMEStore(selection.inst)) {
       return LowerTmaStore(op, lower_args, analyzer);
     }
@@ -957,13 +1011,16 @@ struct Copy {
       if (CopyInstIsAsync(selection.inst)) {
         return LowerAsyncCopy(op, lower_args, analyzer);
       }
-      return LowerNormalCopy(op, lower_args, analyzer);
+      return WithSourceRobustDesc(op,
+                                  LowerNormalCopy(op, lower_args, analyzer));
     }
     Array<Stmt> lowered;
     for (const ObjectPtr<CopyNode> &part : splits) {
-      lowered.push_back(CopyInstIsAsync(selection.inst)
-                            ? LowerAsyncCopy(*part, lower_args, analyzer)
-                            : LowerNormalCopy(*part, lower_args, analyzer));
+      lowered.push_back(
+          CopyInstIsAsync(selection.inst)
+              ? LowerAsyncCopy(*part, lower_args, analyzer)
+              : WithSourceRobustDesc(
+                    *part, LowerNormalCopy(*part, lower_args, analyzer)));
     }
     return lowered.size() == 1 ? lowered[0] : SeqStmt(lowered);
   }

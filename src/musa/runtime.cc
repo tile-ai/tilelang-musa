@@ -1,4 +1,4 @@
-/* Host-side MP31 TME descriptor creation. */
+/* Host-side MUSA descriptor creation. */
 
 #include "musa/runtime.h"
 
@@ -16,6 +16,25 @@ using namespace ffi;
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
+  refl::GlobalDef().def_packed(
+      tvm_musa_robust_descriptor_create, [](PackedArgs args, Any *ret) {
+        ICHECK_EQ(args.size(), 3U);
+        auto *words = static_cast<uint32_t *>(args[0].cast<void *>());
+        ICHECK(words != nullptr);
+        uintptr_t base = reinterpret_cast<uintptr_t>(args[1].cast<void *>());
+        int64_t size = args[2].cast<int64_t>();
+        ICHECK_GE(size, 0)
+            << "Robust descriptor size_bytes must be non-negative";
+        ICHECK_LE(size, UINT32_MAX)
+            << "Robust descriptor size_bytes must fit in 32 bits";
+        // Match the SDK robust_data_t ABI: pointer low/high, size low/high.
+        // The host compiler cannot include MTCC's device-only vector type.
+        words[0] = static_cast<uint32_t>(base);
+        words[1] = static_cast<uint32_t>(base >> 32);
+        words[2] = static_cast<uint32_t>(size);
+        words[3] = 0; // The SDK reserves size_hi for future extensions.
+        *ret = 0;
+      });
   refl::GlobalDef().def_packed(
       tvm_musa_tensordesc_create_tiled, [](PackedArgs args, Any *ret) {
         ICHECK_GE(args.size(), 8);

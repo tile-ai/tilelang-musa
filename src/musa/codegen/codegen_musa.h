@@ -48,7 +48,7 @@ public:
             need_reduce_h_ || need_scan_h_ || need_async_copy_h_ ||
             need_ldg_stg_h_ || need_cvt_h_ || need_threadblock_swizzle_h_ ||
             need_dp4a_h_ || need_mp31_tme_h_ || need_mp31_sqmma_h_ ||
-            need_mp31_wmma_h_);
+            need_mp31_wmma_h_ || need_robust_copy_h_);
   }
   // override behavior
   void PrintFunctionSignature(const ffi::String &function_name,
@@ -129,6 +129,7 @@ private:
   bool need_scan_h_{false};
   // whether need tl async-copy helpers
   bool need_async_copy_h_{false};
+  bool need_robust_copy_h_{false};
   // whether need vectorized global load/store helpers
   bool need_ldg_stg_h_{false};
   // Whether an MP31 TME load helper is referenced by the generated kernel.

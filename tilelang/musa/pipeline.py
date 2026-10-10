@@ -77,6 +77,10 @@ def MUSAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tirx.transform.AnnotateEntryFunc()(mod)
     mod = s_tir.transform.InferFragment()(mod)
     mod = tilelang.transform.LowerThreadAllreduce()(mod)
+    # Rewrite robust reads before LDG lowering so neither path can discard
+    # the other one's source bounds. Host descriptors are prepared before
+    # host/device splitting, just like the existing TME descriptor path.
+    mod = tilelang.musa.transform.LowerRobustCopy()(mod)
     mod = tilelang.musa.transform.LowerLDGSTG()(mod)
     # Run immediately before host/device splitting. Public fast-div markers
     # remain opaque until here so a fast_divmod pair can share its quotient;

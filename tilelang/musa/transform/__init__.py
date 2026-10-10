@@ -8,6 +8,11 @@ def LowerLDGSTG():
     return _ffi_api.LowerLDGSTG()  # type: ignore
 
 
+def LowerRobustCopy():
+    """Lower robust source reads and prepare host-evaluable descriptors."""
+    return _ffi_api.LowerRobustCopy()  # type: ignore
+
+
 def LowerFastDivmod():
     """Lower explicit MUSA fast integer division operations."""
     return _ffi_api.LowerFastDivmod()  # type: ignore
@@ -30,6 +35,7 @@ def LowerPartialThreadSync():
 
 __all__ = [
     "LowerLDGSTG",
+    "LowerRobustCopy",
     "LowerFastDivmod",
     "LowerTMEIntrin",
     "LowerPartialThreadSync",
