@@ -62,6 +62,22 @@ namespace codegen {
 
 namespace {
 
+std::string GetTmeCacheCallee(const CallNode *op, const char *callee) {
+  const auto *inner = op->args[op->args.size() - 2].as<IntImmNode>();
+  const auto *outer = op->args[op->args.size() - 1].as<IntImmNode>();
+  ICHECK(inner && inner->value >= 0 && inner->value <= 3);
+  ICHECK(outer && outer->value >= 0 && outer->value <= 3);
+  // Keep the default spelling stable; the template defaults are CACHE_NORMAL.
+  if (inner->value == 2 && outer->value == 2) {
+    return callee;
+  }
+  constexpr const char *policies[] = {
+      "tl::CacheHint::CACHE_NONE", "tl::CacheHint::CACHE_ONCE",
+      "tl::CacheHint::CACHE_NORMAL", "tl::CacheHint::CACHE_PERSIST"};
+  return std::string(callee) + "<" + policies[inner->value] + ", " +
+         policies[outer->value] + ">";
+}
+
 std::optional<DataType> GetAsyncCopyElementType(const PrimExpr &expr) {
   const auto *ptr_call = expr.as<CallNode>();
   if (ptr_call == nullptr) {
@@ -1286,17 +1302,17 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     os << ")";
   } else if (op->op.same_as(tl::tma_load())) {
     // MP31 TME load arguments are descriptor, barrier, shared pointer,
-    // rank coordinates, rank box dimensions, and swizzle parameters.  The
-    // MP31 template exposes rank-specific overloads, so keep this emission
-    // independent of T.copy.
-    ICHECK_GE(op->args.size(), 8U);
-    ICHECK_EQ((op->args.size() - 6) % 2, 0U);
-    size_t rank = (op->args.size() - 6) / 2;
+    // rank coordinates, rank box dimensions, swizzle, and two cache policies.
+    // The MP31 template exposes rank-specific overloads, so keep this
+    // emission independent of T.copy.
+    ICHECK_GE(op->args.size(), 10U);
+    ICHECK_EQ((op->args.size() - 8) % 2, 0U);
+    size_t rank = (op->args.size() - 8) / 2;
     ICHECK_GE(rank, 1U);
     ICHECK_LE(rank, 5U);
     need_mp31_tme_h_ = true;
-    os << "tl::tme_load(";
-    const size_t swizzle_begin = op->args.size() - 3;
+    os << GetTmeCacheCallee(op, "tl::tme_load") << "(";
+    const size_t swizzle_begin = op->args.size() - 5;
     for (size_t i = 0; i < swizzle_begin; ++i) {
       if (i != 0) {
         os << ", ";
@@ -1304,7 +1320,7 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
       this->PrintExpr(op->args[i], os);
     }
     os << ", tl::SwizzleLayout{";
-    for (size_t i = swizzle_begin; i < op->args.size(); ++i) {
+    for (size_t i = swizzle_begin; i < swizzle_begin + 3; ++i) {
       if (i != swizzle_begin) {
         os << ", ";
       }
@@ -1324,15 +1340,15 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     os << ")";
   } else if (op->op.same_as(tl::tma_store())) {
     // MP31 TME store arguments are descriptor, shared pointer, rank
-    // coordinates, rank box dimensions, and swizzle parameters.
-    ICHECK_GE(op->args.size(), 7U);
-    ICHECK_EQ((op->args.size() - 5) % 2, 0U);
-    size_t rank = (op->args.size() - 5) / 2;
+    // coordinates, rank box dimensions, swizzle, and two cache policies.
+    ICHECK_GE(op->args.size(), 9U);
+    ICHECK_EQ((op->args.size() - 7) % 2, 0U);
+    size_t rank = (op->args.size() - 7) / 2;
     ICHECK_GE(rank, 1U);
     ICHECK_LE(rank, 5U);
     need_mp31_tme_h_ = true;
-    os << "tl::tme_store(";
-    const size_t swizzle_begin = op->args.size() - 3;
+    os << GetTmeCacheCallee(op, "tl::tme_store") << "(";
+    const size_t swizzle_begin = op->args.size() - 5;
     for (size_t i = 0; i < swizzle_begin; ++i) {
       if (i != 0) {
         os << ", ";
@@ -1340,7 +1356,7 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
       this->PrintExpr(op->args[i], os);
     }
     os << ", tl::SwizzleLayout{";
-    for (size_t i = swizzle_begin; i < op->args.size(); ++i) {
+    for (size_t i = swizzle_begin; i < swizzle_begin + 3; ++i) {
       if (i != swizzle_begin) {
         os << ", ";
       }

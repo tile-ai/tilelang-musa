@@ -97,6 +97,21 @@ bool DisableTmaCopy(const CopyNode &op) {
   return false;
 }
 
+bool HasTmeCachePolicy(const CopyNode &op) {
+  return op.annotations.count("inner_cache_policy") ||
+         op.annotations.count("outer_cache_policy");
+}
+
+int GetTmeCachePolicy(const CopyNode &op, const char *key) {
+  if (auto value = op.annotations.Get(key)) {
+    const auto *policy = value->as<IntImmNode>();
+    ICHECK(policy && policy->value >= 0 && policy->value <= 3)
+        << key << " must be an integer cache policy in [0, 3]";
+    return static_cast<int>(policy->value);
+  }
+  return 2; // __musa::CACHE_NORMAL
+}
+
 bool CanLowerTmeTensorCopy(const Buffer &global_buffer,
                            const Array<Range> &global_range,
                            const Array<Range> &shared_range,
@@ -662,6 +677,8 @@ Stmt LowerTmaLoad(const CopyNode &op, const LowerArgs &args,
     tma_args.push_back(Integer(static_cast<int>(swizzle.swizzle_granularity)));
     tma_args.push_back(Integer(static_cast<int>(swizzle.swizzle_stride)));
     tma_args.push_back(Integer(static_cast<int>(swizzle.swizzle_line)));
+    tma_args.push_back(Integer(GetTmeCachePolicy(part, "inner_cache_policy")));
+    tma_args.push_back(Integer(GetTmeCachePolicy(part, "outer_cache_policy")));
     return Evaluate(Call(DataType::Handle(), tma_load(), tma_args));
   };
 
@@ -729,6 +746,8 @@ Stmt LowerTmaStore(const CopyNode &op, const LowerArgs &args,
     tma_args.push_back(Integer(static_cast<int>(swizzle.swizzle_granularity)));
     tma_args.push_back(Integer(static_cast<int>(swizzle.swizzle_stride)));
     tma_args.push_back(Integer(static_cast<int>(swizzle.swizzle_line)));
+    tma_args.push_back(Integer(GetTmeCachePolicy(part, "inner_cache_policy")));
+    tma_args.push_back(Integer(GetTmeCachePolicy(part, "outer_cache_policy")));
     return Evaluate(Call(DataType::Handle(), tma_store(), tma_args));
   };
 
@@ -848,6 +867,13 @@ bool CopyInstIsAsync(CopyInst inst) { return inst == CopyInst::kAsync; }
 CopyInstSelection SelectCopyInstForLowering(const CopyNode &op,
                                             const CopyAnalysisContext &ctx) {
   const std::string preference = GetCopyPreference(op);
+  if (HasTmeCachePolicy(op) &&
+      (DisableTmaCopy(op) || PreferSyncCopy(op) || PreferAsyncCopy(op) ||
+       IsExplicitAsyncCopy(op) || GetSourceRobustDesc(op).defined())) {
+    return {CopyInst::kInvalid, false,
+            "TME cache policies require a TME copy and cannot be combined "
+            "with sync, cp_async, disable_tma or src_robust_desc"};
+  }
   if (!preference.empty() && preference != "tma" && preference != "cp_async" &&
       preference != "sync") {
     return {CopyInst::kInvalid, false,
@@ -883,7 +909,7 @@ CopyInstSelection SelectCopyInstForLowering(const CopyNode &op,
             "T.tma_copy() only supports global-to-shared loads or "
             "shared-to-global stores on MP31"};
   }
-  if (PreferTmaCopy(op)) {
+  if (PreferTmaCopy(op) || HasTmeCachePolicy(op)) {
     if (DisableTmaCopy(op)) {
       return {CopyInst::kInvalid, false,
               "T.copy prefer_instruction=\"tma\" conflicts with "
@@ -921,6 +947,13 @@ CopyInstSelection SelectCopyInstForLowering(const CopyNode &op,
 
 CopyInstSelection ClassifyWarpSpecializedProducerCopy(const CopyNode &op,
                                                       Target target) {
+  if (HasTmeCachePolicy(op) &&
+      (DisableTmaCopy(op) || PreferSyncCopy(op) || PreferAsyncCopy(op) ||
+       IsExplicitAsyncCopy(op) || GetSourceRobustDesc(op).defined())) {
+    return {CopyInst::kInvalid, false,
+            "TME cache policies require a TME copy and cannot be combined "
+            "with sync, cp_async, disable_tma or src_robust_desc"};
+  }
   if (GetSourceRobustDesc(op).defined() &&
       (IsExplicitTmaCopy(op) || PreferTmaCopy(op))) {
     return {CopyInst::kInvalid, false,
@@ -932,7 +965,7 @@ CopyInstSelection ClassifyWarpSpecializedProducerCopy(const CopyNode &op,
     return {CopyInst::kInvalid, false,
             "Unknown copy prefer_instruction=\"" + preference + "\""};
   }
-  if (IsExplicitTmaCopy(op) || PreferTmaCopy(op)) {
+  if (IsExplicitTmaCopy(op) || PreferTmaCopy(op) || HasTmeCachePolicy(op)) {
     if (!IsExplicitTmaCopy(op) && DisableTmaCopy(op)) {
       return {CopyInst::kInvalid, false,
               "T.copy prefer_instruction=\"tma\" conflicts with "

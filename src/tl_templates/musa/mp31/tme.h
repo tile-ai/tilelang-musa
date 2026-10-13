@@ -3,8 +3,8 @@
 // MP31 TME device shim.
 //
 // Keep all MP31-specific instruction selection here; common MUSA templates
-// must not include this header.  TME loads use the public MTCC __musa C++
-// wrapper below rather than calling compiler builtins directly.
+// must not include this header. Use SDK wrappers where available; tile copies
+// use builtins because the SDK wrappers do not expose cache-policy arguments.
 
 #include <musa.h>
 
@@ -15,6 +15,13 @@ namespace tl {
 #ifndef TL_DEVICE
 #define TL_DEVICE __forceinline__ __device__
 #endif
+
+enum class CacheHint : int {
+  CACHE_NONE = 0,
+  CACHE_ONCE = 1,
+  CACHE_NORMAL = 2,
+  CACHE_PERSIST = 3,
+};
 
 struct SwizzleLayout {
   // Values are byte sizes; the Encode* helpers below convert them to MTCC
@@ -100,58 +107,80 @@ TL_DEVICE void tme_load_im2col(const MUtensorDescriptor &descriptor,
                        __musa::i3{conv_padding, conv_stride, conv_dilation});
 }
 
+template <CacheHint inner_hint = CacheHint::CACHE_NORMAL,
+          CacheHint outer_hint = CacheHint::CACHE_NORMAL>
 TL_DEVICE void tme_load(const MUtensorDescriptor &descriptor,
                         uint32_t barrier_id, void *smem_ptr, int coord0,
                         int dim0, SwizzleLayout swizzle) {
-  __musa::async_barrier barrier(barrier_id);
-  __musa::memcpy_async(barrier, smem_ptr, &descriptor, dim0, coord0, 0,
-                       EncodeSwizzleGranularity(swizzle.swizzle_granularity),
-                       EncodeSwizzleStride(swizzle.swizzle_stride),
-                       EncodeSwizzleLine(swizzle.swizzle_line),
-                       __musa::SZ_NONE);
+  // SDK memcpy_async has no cache-hint parameters; use the MTCC builtin.
+  __musa_tme_ld_tile_1d(barrier_id, (void _AS3 *)smem_ptr,
+                        reinterpret_cast<unsigned long long>(&descriptor), dim0,
+                        coord0,
+                        EncodeSwizzleGranularity(swizzle.swizzle_granularity),
+                        EncodeSwizzleStride(swizzle.swizzle_stride),
+                        EncodeSwizzleLine(swizzle.swizzle_line),
+                        __musa::SZ_NONE, static_cast<int>(inner_hint),
+                        static_cast<int>(outer_hint), 0 /* l2_cache_policy */);
 }
 
+template <CacheHint inner_hint = CacheHint::CACHE_NORMAL,
+          CacheHint outer_hint = CacheHint::CACHE_NORMAL>
 TL_DEVICE void tme_load(const MUtensorDescriptor &descriptor,
                         uint32_t barrier_id, void *smem_ptr, int coord0,
                         int coord1, int dim0, int dim1, SwizzleLayout swizzle) {
   __musa::i2 coord = {coord0, coord1};
   __musa::i2 dims = {dim0, dim1};
-  __musa::async_barrier barrier(barrier_id);
-  __musa::memcpy_async(barrier, smem_ptr, &descriptor, dims, coord, 0,
-                       EncodeSwizzleGranularity(swizzle.swizzle_granularity),
-                       EncodeSwizzleStride(swizzle.swizzle_stride),
-                       EncodeSwizzleLine(swizzle.swizzle_line),
-                       __musa::SZ_NONE);
+  // SDK memcpy_async has no cache-hint parameters; use the MTCC builtin.
+  __musa_tme_ld_tile_2d(barrier_id, (void _AS3 *)smem_ptr,
+                        reinterpret_cast<unsigned long long>(&descriptor), dims,
+                        coord,
+                        EncodeSwizzleGranularity(swizzle.swizzle_granularity),
+                        EncodeSwizzleStride(swizzle.swizzle_stride),
+                        EncodeSwizzleLine(swizzle.swizzle_line),
+                        __musa::SZ_NONE, static_cast<int>(inner_hint),
+                        static_cast<int>(outer_hint), 0 /* l2_cache_policy */);
 }
 
+template <CacheHint inner_hint = CacheHint::CACHE_NORMAL,
+          CacheHint outer_hint = CacheHint::CACHE_NORMAL>
 TL_DEVICE void tme_load(const MUtensorDescriptor &descriptor,
                         uint32_t barrier_id, void *smem_ptr, int coord0,
                         int coord1, int coord2, int dim0, int dim1, int dim2,
                         SwizzleLayout swizzle) {
   __musa::i3 coord = {coord0, coord1, coord2};
   __musa::i3 dims = {dim0, dim1, dim2};
-  __musa::async_barrier barrier(barrier_id);
-  __musa::memcpy_async(barrier, smem_ptr, &descriptor, dims, coord, 0,
-                       EncodeSwizzleGranularity(swizzle.swizzle_granularity),
-                       EncodeSwizzleStride(swizzle.swizzle_stride),
-                       EncodeSwizzleLine(swizzle.swizzle_line),
-                       __musa::SZ_NONE);
+  // SDK memcpy_async has no cache-hint parameters; use the MTCC builtin.
+  __musa_tme_ld_tile_3d(barrier_id, (void _AS3 *)smem_ptr,
+                        reinterpret_cast<unsigned long long>(&descriptor), dims,
+                        coord,
+                        EncodeSwizzleGranularity(swizzle.swizzle_granularity),
+                        EncodeSwizzleStride(swizzle.swizzle_stride),
+                        EncodeSwizzleLine(swizzle.swizzle_line),
+                        __musa::SZ_NONE, static_cast<int>(inner_hint),
+                        static_cast<int>(outer_hint), 0 /* l2_cache_policy */);
 }
 
+template <CacheHint inner_hint = CacheHint::CACHE_NORMAL,
+          CacheHint outer_hint = CacheHint::CACHE_NORMAL>
 TL_DEVICE void tme_load(const MUtensorDescriptor &descriptor,
                         uint32_t barrier_id, void *smem_ptr, int coord0,
                         int coord1, int coord2, int coord3, int dim0, int dim1,
                         int dim2, int dim3, SwizzleLayout swizzle) {
   __musa::i4 coord = {coord0, coord1, coord2, coord3};
   __musa::i4 dims = {dim0, dim1, dim2, dim3};
-  __musa::async_barrier barrier(barrier_id);
-  __musa::memcpy_async(barrier, smem_ptr, &descriptor, dims, coord, 0,
-                       EncodeSwizzleGranularity(swizzle.swizzle_granularity),
-                       EncodeSwizzleStride(swizzle.swizzle_stride),
-                       EncodeSwizzleLine(swizzle.swizzle_line),
-                       __musa::SZ_NONE);
+  // SDK memcpy_async has no cache-hint parameters; use the MTCC builtin.
+  __musa_tme_ld_tile_4d(barrier_id, (void _AS3 *)smem_ptr,
+                        reinterpret_cast<unsigned long long>(&descriptor), dims,
+                        coord,
+                        EncodeSwizzleGranularity(swizzle.swizzle_granularity),
+                        EncodeSwizzleStride(swizzle.swizzle_stride),
+                        EncodeSwizzleLine(swizzle.swizzle_line),
+                        __musa::SZ_NONE, static_cast<int>(inner_hint),
+                        static_cast<int>(outer_hint), 0 /* l2_cache_policy */);
 }
 
+template <CacheHint inner_hint = CacheHint::CACHE_NORMAL,
+          CacheHint outer_hint = CacheHint::CACHE_NORMAL>
 TL_DEVICE void tme_load(const MUtensorDescriptor &descriptor,
                         uint32_t barrier_id, void *smem_ptr, int coord0,
                         int coord1, int coord2, int coord3, int coord4,
@@ -159,68 +188,96 @@ TL_DEVICE void tme_load(const MUtensorDescriptor &descriptor,
                         SwizzleLayout swizzle) {
   __musa::i5 coord = {coord0, coord1, coord2, coord3, coord4};
   __musa::i5 dims = {dim0, dim1, dim2, dim3, dim4};
-  __musa::async_barrier barrier(barrier_id);
-  __musa::memcpy_async(barrier, smem_ptr, &descriptor, dims, coord, 0,
-                       EncodeSwizzleGranularity(swizzle.swizzle_granularity),
-                       EncodeSwizzleStride(swizzle.swizzle_stride),
-                       EncodeSwizzleLine(swizzle.swizzle_line),
-                       __musa::SZ_NONE);
+  // SDK memcpy_async has no cache-hint parameters; use the MTCC builtin.
+  __musa_tme_ld_tile_5d(barrier_id, (void _AS3 *)smem_ptr,
+                        reinterpret_cast<unsigned long long>(&descriptor), dims,
+                        coord,
+                        EncodeSwizzleGranularity(swizzle.swizzle_granularity),
+                        EncodeSwizzleStride(swizzle.swizzle_stride),
+                        EncodeSwizzleLine(swizzle.swizzle_line),
+                        __musa::SZ_NONE, static_cast<int>(inner_hint),
+                        static_cast<int>(outer_hint), 0 /* l2_cache_policy */);
 }
 
+template <CacheHint inner_hint = CacheHint::CACHE_NORMAL,
+          CacheHint outer_hint = CacheHint::CACHE_NORMAL>
 TL_DEVICE void tme_store(const MUtensorDescriptor &descriptor,
                          const void *smem_ptr, int coord0, int dim0,
                          SwizzleLayout swizzle) {
-  __musa::memcpy(smem_ptr, &descriptor, dim0, coord0,
-                 EncodeSwizzleGranularity(swizzle.swizzle_granularity),
-                 EncodeSwizzleStride(swizzle.swizzle_stride),
-                 EncodeSwizzleLine(swizzle.swizzle_line));
+  // SDK memcpy has no cache-hint parameters; use the MTCC builtin.
+  __musa_tme_st_1d(
+      (void _AS3 *)smem_ptr, reinterpret_cast<unsigned long long>(&descriptor),
+      dim0, coord0, EncodeSwizzleGranularity(swizzle.swizzle_granularity),
+      EncodeSwizzleStride(swizzle.swizzle_stride),
+      EncodeSwizzleLine(swizzle.swizzle_line), static_cast<int>(inner_hint),
+      static_cast<int>(outer_hint), 1 /* l2_cache_policy */);
 }
 
+template <CacheHint inner_hint = CacheHint::CACHE_NORMAL,
+          CacheHint outer_hint = CacheHint::CACHE_NORMAL>
 TL_DEVICE void tme_store(const MUtensorDescriptor &descriptor,
                          const void *smem_ptr, int coord0, int coord1, int dim0,
                          int dim1, SwizzleLayout swizzle) {
   __musa::i2 coord = {coord0, coord1};
   __musa::i2 dims = {dim0, dim1};
-  __musa::memcpy(smem_ptr, &descriptor, dims, coord,
-                 EncodeSwizzleGranularity(swizzle.swizzle_granularity),
-                 EncodeSwizzleStride(swizzle.swizzle_stride),
-                 EncodeSwizzleLine(swizzle.swizzle_line));
+  // SDK memcpy has no cache-hint parameters; use the MTCC builtin.
+  __musa_tme_st_2d(
+      (void _AS3 *)smem_ptr, reinterpret_cast<unsigned long long>(&descriptor),
+      dims, coord, EncodeSwizzleGranularity(swizzle.swizzle_granularity),
+      EncodeSwizzleStride(swizzle.swizzle_stride),
+      EncodeSwizzleLine(swizzle.swizzle_line), static_cast<int>(inner_hint),
+      static_cast<int>(outer_hint), 1 /* l2_cache_policy */);
 }
 
+template <CacheHint inner_hint = CacheHint::CACHE_NORMAL,
+          CacheHint outer_hint = CacheHint::CACHE_NORMAL>
 TL_DEVICE void tme_store(const MUtensorDescriptor &descriptor,
                          const void *smem_ptr, int coord0, int coord1,
                          int coord2, int dim0, int dim1, int dim2,
                          SwizzleLayout swizzle) {
   __musa::i3 coord = {coord0, coord1, coord2};
   __musa::i3 dims = {dim0, dim1, dim2};
-  __musa::memcpy(smem_ptr, &descriptor, dims, coord,
-                 EncodeSwizzleGranularity(swizzle.swizzle_granularity),
-                 EncodeSwizzleStride(swizzle.swizzle_stride),
-                 EncodeSwizzleLine(swizzle.swizzle_line));
+  // SDK memcpy has no cache-hint parameters; use the MTCC builtin.
+  __musa_tme_st_3d(
+      (void _AS3 *)smem_ptr, reinterpret_cast<unsigned long long>(&descriptor),
+      dims, coord, EncodeSwizzleGranularity(swizzle.swizzle_granularity),
+      EncodeSwizzleStride(swizzle.swizzle_stride),
+      EncodeSwizzleLine(swizzle.swizzle_line), static_cast<int>(inner_hint),
+      static_cast<int>(outer_hint), 1 /* l2_cache_policy */);
 }
 
+template <CacheHint inner_hint = CacheHint::CACHE_NORMAL,
+          CacheHint outer_hint = CacheHint::CACHE_NORMAL>
 TL_DEVICE void tme_store(const MUtensorDescriptor &descriptor,
                          const void *smem_ptr, int coord0, int coord1,
                          int coord2, int coord3, int dim0, int dim1, int dim2,
                          int dim3, SwizzleLayout swizzle) {
   __musa::i4 coord = {coord0, coord1, coord2, coord3};
   __musa::i4 dims = {dim0, dim1, dim2, dim3};
-  __musa::memcpy(smem_ptr, &descriptor, dims, coord,
-                 EncodeSwizzleGranularity(swizzle.swizzle_granularity),
-                 EncodeSwizzleStride(swizzle.swizzle_stride),
-                 EncodeSwizzleLine(swizzle.swizzle_line));
+  // SDK memcpy has no cache-hint parameters; use the MTCC builtin.
+  __musa_tme_st_4d(
+      (void _AS3 *)smem_ptr, reinterpret_cast<unsigned long long>(&descriptor),
+      dims, coord, EncodeSwizzleGranularity(swizzle.swizzle_granularity),
+      EncodeSwizzleStride(swizzle.swizzle_stride),
+      EncodeSwizzleLine(swizzle.swizzle_line), static_cast<int>(inner_hint),
+      static_cast<int>(outer_hint), 1 /* l2_cache_policy */);
 }
 
+template <CacheHint inner_hint = CacheHint::CACHE_NORMAL,
+          CacheHint outer_hint = CacheHint::CACHE_NORMAL>
 TL_DEVICE void tme_store(const MUtensorDescriptor &descriptor,
                          const void *smem_ptr, int coord0, int coord1,
                          int coord2, int coord3, int coord4, int dim0, int dim1,
                          int dim2, int dim3, int dim4, SwizzleLayout swizzle) {
   __musa::i5 coord = {coord0, coord1, coord2, coord3, coord4};
   __musa::i5 dims = {dim0, dim1, dim2, dim3, dim4};
-  __musa::memcpy(smem_ptr, &descriptor, dims, coord,
-                 EncodeSwizzleGranularity(swizzle.swizzle_granularity),
-                 EncodeSwizzleStride(swizzle.swizzle_stride),
-                 EncodeSwizzleLine(swizzle.swizzle_line));
+  // SDK memcpy has no cache-hint parameters; use the MTCC builtin.
+  __musa_tme_st_5d(
+      (void _AS3 *)smem_ptr, reinterpret_cast<unsigned long long>(&descriptor),
+      dims, coord, EncodeSwizzleGranularity(swizzle.swizzle_granularity),
+      EncodeSwizzleStride(swizzle.swizzle_stride),
+      EncodeSwizzleLine(swizzle.swizzle_line), static_cast<int>(inner_hint),
+      static_cast<int>(outer_hint), 1 /* l2_cache_policy */);
 }
 
 TL_DEVICE void tme_store_commit() {
