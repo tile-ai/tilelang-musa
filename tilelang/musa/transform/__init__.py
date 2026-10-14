@@ -23,6 +23,11 @@ def LowerTMEIntrin():
     return _ffi_api.LowerTMEIntrin()  # type: ignore
 
 
+def AnnotateRuntimePointerTMECopies():
+    """Preserve raw-pointer copy provenance before layout/pipeline rewriting."""
+    return _ffi_api.AnnotateRuntimePointerTMECopies()  # type: ignore
+
+
 def ProducerConsumerWarpSpecialized():
     """Split eligible MP31 TME pipelines into producer and consumer warps."""
     return _ffi_api.ProducerConsumerWarpSpecialized()  # type: ignore
@@ -38,6 +43,7 @@ __all__ = [
     "LowerRobustCopy",
     "LowerFastDivmod",
     "LowerTMEIntrin",
+    "AnnotateRuntimePointerTMECopies",
     "LowerPartialThreadSync",
     "ProducerConsumerWarpSpecialized",
 ]

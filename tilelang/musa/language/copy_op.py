@@ -157,6 +157,13 @@ def tma_copy(
     ``cache_persist`` (or encodings 0--3); omitted policies use cache_normal.
     Values in ``annotations`` take precedence over the corresponding keywords.
 
+    Views whose addresses are defined in device code (e.g. pointer-table
+    entries) use block TME without a tensor descriptor. Their copy regions must be
+    in-bounds, contiguous on both sides, and use a linear shared layout. Global
+    base pointers, region offsets and byte counts must be 16-byte aligned;
+    the byte count must fit uint32. The view itself may be multidimensional.
+    Parameter-backed views retain the existing tensor descriptor path.
+
     Parameters shared with the common operation retain their existing lowering
     behavior; the MUSA wrapper adds inner/outer cache-policy annotations.
     """

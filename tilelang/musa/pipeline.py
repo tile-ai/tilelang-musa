@@ -26,6 +26,7 @@ def _allow_warp_specialized(target: Target) -> bool:
 def MUSAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tirx.transform.BindTarget(target)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+    mod = tilelang.musa.transform.AnnotateRuntimePointerTMECopies()(mod)
     pass_ctx = tilelang.transform.get_pass_context()
 
     if should_force_let_inline():

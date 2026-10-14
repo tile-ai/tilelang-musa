@@ -117,6 +117,14 @@ bool CanLowerTmeTensorCopy(const Buffer &global_buffer,
                            const Array<Range> &shared_range,
                            arith::Analyzer *analyzer);
 
+bool IsRuntimePointerTMECopy(const CopyNode &op) {
+  auto value = op.annotations.Get(kRuntimePointerTMECopy);
+  return value && is_const_int(Downcast<PrimExpr>(value.value()), 1);
+}
+
+bool CanLowerTmeBlockCopy(const CopyNode &op, const LayoutMap *layout_map,
+                          arith::Analyzer *analyzer, bool check_bounds = true);
+
 bool CanWarpSpecializeTmeLoad(const CopyNode &op, Target target) {
   if (!TargetIsMP31(target) || !IsGlobalBuffer(op.src) ||
       !IsSharedBuffer(op.dst) || op.src->dtype != op.dst->dtype ||
@@ -125,6 +133,12 @@ bool CanWarpSpecializeTmeLoad(const CopyNode &op, Target target) {
   }
   if (GetSourceRobustDesc(op).defined()) {
     return false;
+  }
+  if (IsRuntimePointerTMECopy(op)) {
+    arith::Analyzer analyzer;
+    // Pre-WS classification has no enclosing loop bounds. Check the physical
+    // copy pattern here; final lowering checks bounds with the scoped analyzer.
+    return CanLowerTmeBlockCopy(op, nullptr, &analyzer, false);
   }
   Array<Range> versioned_shared_range;
   versioned_shared_range.push_back(Range::FromMinExtent(0, 1));
@@ -458,10 +472,117 @@ bool CanLowerTmeTensorCopy(const Buffer &global_buffer,
 }
 
 bool CanAutoSelectTmeStore(const CopyNode &op, const CopyAnalysisContext &ctx) {
+  if (IsRuntimePointerTMECopy(op)) {
+    return TargetIsMP31(ctx.target) && IsSharedBuffer(op.src) &&
+           IsGlobalBuffer(op.dst) &&
+           CanLowerTmeBlockCopy(op, ctx.layout_map, ctx.analyzer);
+  }
   return TargetIsMP31(ctx.target) && IsSharedBuffer(op.src) &&
          IsGlobalBuffer(op.dst) && op.src->dtype == op.dst->dtype &&
          CanLowerTmeTensorCopy(op.dst, op.dst_range, op.src_range,
                                ctx.analyzer);
+}
+
+struct TMEBlockRegion {
+  PrimExpr offset;
+  PrimExpr elements;
+};
+
+// A multidimensional region is a single block only when its physical strides
+// match the flattened tile. This also handles explicit (e.g. padded) strides:
+// a single row can be contiguous even when the complete tensor is not.
+std::optional<TMEBlockRegion> GetTmeBlockRegion(const Buffer &buffer,
+                                                const Array<Range> &region,
+                                                arith::Analyzer *analyzer,
+                                                bool check_bounds = true) {
+  if (region.size() != buffer->shape.size() || region.empty()) {
+    return std::nullopt;
+  }
+  Array<PrimExpr> strides = buffer->strides;
+  if (strides.empty()) {
+    PrimExpr stride = IntImm(DataType::Int(64), 1);
+    strides.resize(region.size());
+    for (int i = static_cast<int>(region.size()) - 1; i >= 0; --i) {
+      strides.Set(i, stride);
+      stride *= buffer->shape[i];
+    }
+  }
+  if (strides.size() != region.size()) {
+    return std::nullopt;
+  }
+  PrimExpr offset = IntImm(DataType::Int(64), 0);
+  PrimExpr elements = IntImm(DataType::Int(64), 1);
+  for (int i = static_cast<int>(region.size()) - 1; i >= 0; --i) {
+    const Range &range = region[i];
+    if (!analyzer->CanProve(range->extent > 0) ||
+        (check_bounds && (!analyzer->CanProve(range->min >= 0) ||
+                          !analyzer->CanProve(range->min + range->extent <=
+                                              buffer->shape[i]))) ||
+        (!analyzer->CanProveEqual(range->extent, 1) &&
+         !analyzer->CanProveEqual(strides[i], elements))) {
+      return std::nullopt;
+    }
+    offset += range->min * strides[i];
+    elements *= range->extent;
+  }
+  return TMEBlockRegion{analyzer->Simplify(offset),
+                        analyzer->Simplify(elements)};
+}
+
+bool IsLinearTmeSharedLayout(const Buffer &buffer,
+                             const LayoutMap *layout_map) {
+  if (!layout_map || !layout_map->count(buffer)) {
+    return true;
+  }
+  const Layout &layout = (*layout_map)[buffer];
+  if (layout->InputDim() != buffer->shape.size()) {
+    return false;
+  }
+  arith::Analyzer analyzer;
+  PrimExpr logical_index = 0;
+  for (size_t i = 0; i < buffer->shape.size(); ++i) {
+    Var index = InputPlaceholder(i);
+    analyzer.Bind(index, Range::FromMinExtent(0, buffer->shape[i]));
+    logical_index = logical_index * buffer->shape[i] + index;
+  }
+  return analyzer.CanProveEqual(layout->GetLinearizedForwardIndex(),
+                                logical_index);
+}
+
+bool CanLowerTmeBlockCopy(const CopyNode &op, const LayoutMap *layout_map,
+                          arith::Analyzer *analyzer, bool check_bounds) {
+  if (op.src->dtype != op.dst->dtype || op.src->dtype.bits() < 8 ||
+      op.src->dtype.lanes() != 1 || op.src->dtype.is_bool()) {
+    return false;
+  }
+  auto src = GetTmeBlockRegion(op.src, op.src_range, analyzer, check_bounds);
+  auto dst = GetTmeBlockRegion(op.dst, op.dst_range, analyzer, check_bounds);
+  if (!src || !dst || !analyzer->CanProveEqual(src->elements, dst->elements)) {
+    return false;
+  }
+  const Buffer &shared = IsSharedBuffer(op.src) ? op.src : op.dst;
+  if (!IsLinearTmeSharedLayout(shared, layout_map)) {
+    return false;
+  }
+  const int element_bytes = op.src->dtype.bytes();
+  PrimExpr bytes = src->elements * element_bytes;
+  PrimExpr src_offset_bytes =
+      (src->offset + op.src->elem_offset) * element_bytes;
+  PrimExpr dst_offset_bytes =
+      (dst->offset + op.dst->elem_offset) * element_bytes;
+  // Block TME has no descriptor bounds/zero-fill. Require in-bounds regions
+  // and 16-byte aligned offsets/sizes instead of changing T.copy semantics.
+  return analyzer->CanProve(bytes <= IntImm(DataType::Int(64), 0xffffffffLL)) &&
+         analyzer->CanProveEqual(FloorMod(bytes, make_const(bytes.dtype(), 16)),
+                                 0) &&
+         analyzer->CanProveEqual(
+             FloorMod(src_offset_bytes,
+                      make_const(src_offset_bytes.dtype(), 16)),
+             0) &&
+         analyzer->CanProveEqual(
+             FloorMod(dst_offset_bytes,
+                      make_const(dst_offset_bytes.dtype(), 16)),
+             0);
 }
 
 PrimExpr MakeIm2ColTmaDescriptor(const Buffer &global_buffer,
@@ -661,6 +782,26 @@ Stmt LowerTmaLoad(const CopyNode &op, const LowerArgs &args,
   }
 
   auto emit_load = [&](const CopyNode &part) -> Stmt {
+    if (IsRuntimePointerTMECopy(part)) {
+      ICHECK(CanLowerTmeBlockCopy(part, &args.layout_map, analyzer))
+          << "Runtime-pointer TME requires contiguous, in-bounds global/shared "
+             "regions with matching element counts, a linear shared layout, "
+             "and 16-byte aligned offsets and byte count (at most 2^32-1)";
+      auto region = GetTmeBlockRegion(part.src, part.src_range, analyzer);
+      if (args.require_smem_alignment) {
+        args.require_smem_alignment(part.dst->data, 16);
+      }
+      PrimExpr global_ptr = part.src.access_ptr(
+          1, DataType::Handle(), 1, region->offset, region->elements);
+      PrimExpr shared_ptr = MakeTmaSharedPtr(part.dst, part.dst_range, args,
+                                             analyzer, /*rw_mask=*/2);
+      return Evaluate(
+          Call(DataType::Handle(), tma_load(),
+               {shared_ptr, global_ptr, barrier,
+                analyzer->Simplify(region->elements * part.src->dtype.bytes()),
+                Integer(GetTmeCachePolicy(part, "inner_cache_policy")),
+                Integer(GetTmeCachePolicy(part, "outer_cache_policy"))}));
+    }
     LoweredTMEDesc lowered =
         MakeTmaDescriptor(part.src, part.src_range, part.dst_range, analyzer);
     PrimExpr shared_ptr =
@@ -731,6 +872,26 @@ Stmt LowerTmaStore(const CopyNode &op, const LowerArgs &args,
   }
 
   auto emit_store = [&](const CopyNode &part) -> Stmt {
+    if (IsRuntimePointerTMECopy(part)) {
+      ICHECK(CanLowerTmeBlockCopy(part, &args.layout_map, analyzer))
+          << "Runtime-pointer TME requires contiguous, in-bounds global/shared "
+             "regions with matching element counts, a linear shared layout, "
+             "and 16-byte aligned offsets and byte count (at most 2^32-1)";
+      auto region = GetTmeBlockRegion(part.dst, part.dst_range, analyzer);
+      if (args.require_smem_alignment) {
+        args.require_smem_alignment(part.src->data, 16);
+      }
+      PrimExpr global_ptr = part.dst.access_ptr(
+          2, DataType::Handle(), 1, region->offset, region->elements);
+      PrimExpr shared_ptr = MakeTmaSharedPtr(part.src, part.src_range, args,
+                                             analyzer, /*rw_mask=*/1);
+      return Evaluate(
+          Call(DataType::Handle(), tma_store(),
+               {global_ptr, shared_ptr,
+                analyzer->Simplify(region->elements * part.dst->dtype.bytes()),
+                Integer(GetTmeCachePolicy(part, "inner_cache_policy")),
+                Integer(GetTmeCachePolicy(part, "outer_cache_policy"))}));
+    }
     LoweredTMEDesc lowered =
         MakeTmaDescriptor(part.dst, part.dst_range, part.src_range, analyzer);
     PrimExpr shared_ptr =

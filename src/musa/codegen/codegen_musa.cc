@@ -1301,6 +1301,19 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     this->PrintExpr(op->args[0], os);
     os << ")";
   } else if (op->op.same_as(tl::tma_load())) {
+    if (op->args.size() == 6U) {
+      // Block load: shared pointer, global pointer, barrier, bytes,
+      // inner/outer.
+      need_mp31_tme_h_ = true;
+      os << GetTmeCacheCallee(op, "tl::tme_load") << "(";
+      for (size_t i = 0; i < 4; ++i) {
+        if (i != 0)
+          os << ", ";
+        this->PrintExpr(op->args[i], os);
+      }
+      os << ")";
+      return;
+    }
     // MP31 TME load arguments are descriptor, barrier, shared pointer,
     // rank coordinates, rank box dimensions, swizzle, and two cache policies.
     // The MP31 template exposes rank-specific overloads, so keep this
@@ -1339,6 +1352,18 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     }
     os << ")";
   } else if (op->op.same_as(tl::tma_store())) {
+    if (op->args.size() == 5U) {
+      // Block store: global pointer, shared pointer, bytes, inner/outer.
+      need_mp31_tme_h_ = true;
+      os << GetTmeCacheCallee(op, "tl::tme_store") << "(";
+      for (size_t i = 0; i < 3; ++i) {
+        if (i != 0)
+          os << ", ";
+        this->PrintExpr(op->args[i], os);
+      }
+      os << ")";
+      return;
+    }
     // MP31 TME store arguments are descriptor, shared pointer, rank
     // coordinates, rank box dimensions, swizzle, and two cache policies.
     ICHECK_GE(op->args.size(), 9U);

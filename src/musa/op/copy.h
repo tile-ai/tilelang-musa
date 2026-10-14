@@ -20,6 +20,12 @@ namespace musa {
 using namespace tirx;
 using namespace ffi;
 
+// Device-bound pointer views cannot use the host-created tensor descriptor
+// path. Preserve this provenance before layout inference, software pipelining
+// and buffer remapping obscure it. Host-visible parameter views stay unchanged.
+static constexpr const char *kRuntimePointerTMECopy =
+    "musa.runtime_pointer_tme_copy";
+
 enum class CopyInst : uint8_t {
   kNormal = 0,
   kAsync = 1,
