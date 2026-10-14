@@ -442,6 +442,10 @@ std::string CodeGenMUSA::Finish() {
     decl_stream << "#include <math_constants.h>\n";
   }
 
+  if (need_builtin_h_) {
+    decl_stream << "#include <tl_templates/musa/common/builtin.h>\n";
+  }
+
   if (need_math_h_) {
     if (enable_fp16_) {
       decl_stream << "#define TL_MUSA_ENABLE_FP16\n";
@@ -1167,6 +1171,9 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
                                   const ffi::Array<PrimExpr> &args,
                                   bool skip_first_arg,
                                   std::ostream &os) { // NOLINT(*)
+  if (global_symbol == "tl::fence_sys") {
+    need_builtin_h_ = true;
+  }
   if (global_symbol == "tl::fast_div" || global_symbol == "tl::fast_mod") {
     need_fast_divmod_h_ = true;
   }

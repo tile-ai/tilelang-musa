@@ -42,6 +42,8 @@ from tilelang.language.math_intrinsics import (  # noqa: F401
 )
 
 from .kernel import Kernel  # noqa: F401
+from .builtin import *  # noqa: F401,F403
+from .builtin import __all__ as _BUILTIN_ALL
 from .print import *  # noqa: F401,F403
 from .print import __all__ as _PRINT_ALL
 from .fast_divmod import *  # noqa: F401,F403
@@ -97,6 +99,7 @@ __all__ = tuple(
         (
             *_COMMON_ALL,
             *_MUSA_API_ALL,
+            *_BUILTIN_ALL,
             *_PRINT_ALL,
             *_FAST_DIVMOD_ALL,
             *_SQMMA_ALL,
@@ -107,4 +110,4 @@ __all__ = tuple(
     )
 )
 
-del _COMMON_ALL, _MUSA_API_ALL, _PRINT_ALL, _FAST_DIVMOD_ALL, _SQMMA_ALL, _WMMA_ALL, _COPY_ALL, _ROBUST_ALL
+del _COMMON_ALL, _MUSA_API_ALL, _BUILTIN_ALL, _PRINT_ALL, _FAST_DIVMOD_ALL, _SQMMA_ALL, _WMMA_ALL, _COPY_ALL, _ROBUST_ALL
