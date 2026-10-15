@@ -15,6 +15,23 @@ TL_DEVICE void fence_sys() { __threadfence_system(); }
 // Keep the SDK signature; do not emulate masked or 32-lane synchronization.
 TL_DEVICE void sync_warp(unsigned int mask = 0xffffffffu) { __syncwarp(mask); }
 
+// Forward the SDK mask semantics unchanged. MTCC 5.2/5.3 selects participants
+// with mask bit (native_lane_id % 32) on MP22/MP31. Do not emulate 32-lane
+// warps on MP22 or claim a full 128-lane ballot from this 32-bit SDK API.
+TL_DEVICE int any_sync(unsigned int mask, int predicate) {
+  return __any_sync(mask, predicate);
+}
+
+TL_DEVICE int all_sync(unsigned int mask, int predicate) {
+  return __all_sync(mask, predicate);
+}
+
+TL_DEVICE unsigned long long ballot_sync(unsigned int mask, int predicate) {
+  // The public IR returns uint64; extend the SDK's unsigned result, not an
+  // intermediate signed int, so bit 31 never sign-extends into the high bits.
+  return static_cast<unsigned long long>(__ballot_sync(mask, predicate));
+}
+
 // Collective block barriers: every thread must reach the same call. Nonzero
 // predicates contribute to the SDK count/all/any result, returned to each
 // thread.

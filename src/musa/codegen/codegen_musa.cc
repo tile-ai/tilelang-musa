@@ -2169,6 +2169,28 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     // Normalize before converting to the SDK's int parameter, so a nonzero
     // 64-bit predicate with zero low bits cannot be truncated to false.
     os << "tl::" << name << "((" << PrintExpr(op->args[0]) << ") != 0)";
+  } else if (op->op.same_as(tl::any_sync()) || op->op.same_as(tl::all_sync()) ||
+             op->op.same_as(tl::ballot_sync())) {
+    ICHECK_EQ(op->args.size(), 2U);
+    for (const auto &arg : op->args) {
+      const DataType dtype = arg.dtype();
+      ICHECK(dtype.is_scalar() &&
+             (dtype.is_int() || dtype.is_uint() || dtype.is_bool()))
+          << "MUSA warp votes require scalar integer or boolean mask and "
+             "predicate arguments";
+    }
+    need_builtin_h_ = true;
+    const char *name = "any_sync";
+    if (op->op.same_as(tl::all_sync())) {
+      name = "all_sync";
+    } else if (op->op.same_as(tl::ballot_sync())) {
+      name = "ballot_sync";
+    }
+    // Normalize the predicate before the SDK int conversion, as for block
+    // predicate synchronization. The SDK mask is an unsigned 32-bit value.
+    os << "tl::" << name << "(static_cast<unsigned int>("
+       << PrintExpr(op->args[0]) << "), (" << PrintExpr(op->args[1])
+       << ") != 0)";
   } else if (op->op.same_as(tl::sync_warp())) {
     ICHECK_LE(op->args.size(), 1U);
     need_builtin_h_ = true;

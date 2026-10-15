@@ -333,9 +333,12 @@ private:
           safe = false;
         } else if (call->op.same_as(syncthreads_count()) ||
                    call->op.same_as(syncthreads_and()) ||
-                   call->op.same_as(syncthreads_or())) {
-          // These values include a block barrier. Predicating only the store
-          // must not move the collective out of its original control flow.
+                   call->op.same_as(syncthreads_or()) ||
+                   call->op.same_as(any_sync()) ||
+                   call->op.same_as(all_sync()) ||
+                   call->op.same_as(ballot_sync())) {
+          // Collectives depend on their participating threads. Predicating
+          // only the store must not move them out of the original control flow.
           safe = false;
         }
       }
