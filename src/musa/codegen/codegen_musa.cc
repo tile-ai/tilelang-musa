@@ -1018,7 +1018,9 @@ void CodeGenMUSA::PrintVecElemStore(const std::string &vec, DataType t, int i,
 void CodeGenMUSA::PrintStorageSync(const CallNode *op) {
   const std::string &sync = op->args[0].as<StringImmNode>()->value;
   if (sync == "warp") {
-    // DO nothing.
+    need_builtin_h_ = true;
+    this->PrintIndent();
+    this->stream << "tl::sync_warp();\n";
   } else if (sync == "shared" || sync == "shared.dyn") {
     this->PrintIndent();
     this->stream << "__syncthreads();\n";
@@ -1171,7 +1173,7 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
                                   const ffi::Array<PrimExpr> &args,
                                   bool skip_first_arg,
                                   std::ostream &os) { // NOLINT(*)
-  if (global_symbol == "tl::fence_sys") {
+  if (global_symbol == "tl::fence_sys" || global_symbol == "tl::sync_warp") {
     need_builtin_h_ = true;
   }
   if (global_symbol == "tl::fast_div" || global_symbol == "tl::fast_mod") {
@@ -2117,6 +2119,14 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
         << "tl.fast_rcp currently supports scalar float32 only";
     need_math_h_ = true;
     os << "tl::fast_rcp(" << PrintExpr(op->args[0]) << ")";
+  } else if (op->op.same_as(tl::sync_warp())) {
+    ICHECK_LE(op->args.size(), 1U);
+    need_builtin_h_ = true;
+    os << "tl::sync_warp(";
+    if (!op->args.empty()) {
+      os << PrintExpr(op->args[0]);
+    }
+    os << ")";
   } else if (op->op.same_as(builtin::thread_return())) {
     os << "return";
   } else {
