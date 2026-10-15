@@ -376,7 +376,9 @@ MUSA_UNSUPPORTED_HALF_MATH_UNARY(herf, erf)
 )";
 
 static constexpr const char *_musa_warp_intrinsic_util = R"(
-#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ < 700)
+// MP22 and newer SDKs provide the public masked shuffle overloads. The old
+// aliases call __shfl/__shfl_up/__shfl_down, which are absent on these targets.
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ < 220)
 #define __shfl_sync(mask, var, lane, width) \
         __shfl((var), (lane), (width))
 

@@ -336,7 +336,11 @@ private:
                    call->op.same_as(syncthreads_or()) ||
                    call->op.same_as(any_sync()) ||
                    call->op.same_as(all_sync()) ||
-                   call->op.same_as(ballot_sync())) {
+                   call->op.same_as(ballot_sync()) ||
+                   call->op.same_as(shfl_sync()) ||
+                   call->op.same_as(shfl_up_sync()) ||
+                   call->op.same_as(shfl_down_sync()) ||
+                   call->op.same_as(shfl_xor_sync())) {
           // Collectives depend on their participating threads. Predicating
           // only the store must not move them out of the original control flow.
           safe = false;

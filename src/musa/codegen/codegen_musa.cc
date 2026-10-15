@@ -2191,6 +2191,54 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     os << "tl::" << name << "(static_cast<unsigned int>("
        << PrintExpr(op->args[0]) << "), (" << PrintExpr(op->args[1])
        << ") != 0)";
+  } else if (op->op.same_as(tl::shfl_sync()) ||
+             op->op.same_as(tl::shfl_up_sync()) ||
+             op->op.same_as(tl::shfl_down_sync()) ||
+             op->op.same_as(tl::shfl_xor_sync())) {
+    ICHECK_EQ(op->args.size(), 4U)
+        << "MUSA shuffle expects <mask, value, lane/delta, width>";
+    const DataType dtype = op->args[1].dtype();
+    ICHECK(dtype.is_scalar() &&
+           (((dtype.is_int() || dtype.is_uint()) &&
+             (dtype.bits() == 1 || dtype.bits() == 8 || dtype.bits() == 16 ||
+              dtype.bits() == 32 || dtype.bits() == 64)) ||
+            dtype.is_bool() || dtype.is_float16() || dtype.is_bfloat16() ||
+            (dtype.is_float() && (dtype.bits() == 32 || dtype.bits() == 64))))
+        << "MUSA shuffle requires a supported scalar integer, boolean, "
+           "float16, bfloat16, float32 or float64 value, got "
+        << dtype;
+    ICHECK_EQ(op->dtype, dtype);
+    for (int i : {0, 2, 3}) {
+      const DataType arg_dtype = op->args[i].dtype();
+      ICHECK(arg_dtype.is_scalar() &&
+             (arg_dtype.is_int() || arg_dtype.is_uint()))
+          << "MUSA shuffle mask, lane/delta and width must be scalar integers";
+    }
+    if (const auto *width = op->args[3].as<IntImmNode>()) {
+      ICHECK(width->value > 0 && width->value <= 128 &&
+             (width->value & (width->value - 1)) == 0)
+          << "MUSA shuffle width must be a power of two up to the native warp "
+             "size (at most 128)";
+    }
+    need_builtin_h_ = true;
+    const char *name = "shfl_sync";
+    bool unsigned_delta = false;
+    if (op->op.same_as(tl::shfl_up_sync())) {
+      name = "shfl_up_sync";
+      unsigned_delta = true;
+    } else if (op->op.same_as(tl::shfl_down_sync())) {
+      name = "shfl_down_sync";
+      unsigned_delta = true;
+    } else if (op->op.same_as(tl::shfl_xor_sync())) {
+      name = "shfl_xor_sync";
+    }
+    os << "tl::" << name << "<";
+    PrintType(dtype, os);
+    os << ">(static_cast<unsigned int>(" << PrintExpr(op->args[0]) << "), "
+       << PrintExpr(op->args[1]) << ", static_cast<"
+       << (unsigned_delta ? "unsigned int" : "int") << ">("
+       << PrintExpr(op->args[2]) << "), static_cast<int>("
+       << PrintExpr(op->args[3]) << "))";
   } else if (op->op.same_as(tl::sync_warp())) {
     ICHECK_LE(op->args.size(), 1U);
     need_builtin_h_ = true;

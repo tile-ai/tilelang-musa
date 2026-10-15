@@ -15,6 +15,33 @@ TL_DEVICE void fence_sys() { __threadfence_system(); }
 // Keep the SDK signature; do not emulate masked or 32-lane synchronization.
 TL_DEVICE void sync_warp(unsigned int mask = 0xffffffffu) { __syncwarp(mask); }
 
+// Forward mask/width and data movement to the public SDK, including its
+// native MP22/MP31 semantics and 64-bit/half overloads. Parenthesized names
+// bypass the legacy shuffle macros emitted for existing TIR shuffle paths.
+// Do not emulate warps or add synchronization around these calls.
+template <typename T>
+TL_DEVICE T shfl_sync(unsigned int mask, T value, int lane, int width) {
+  return (::__shfl_sync)(mask, value, lane, width);
+}
+
+template <typename T>
+TL_DEVICE T shfl_up_sync(unsigned int mask, T value, unsigned int delta,
+                         int width) {
+  return (::__shfl_up_sync)(mask, value, delta, width);
+}
+
+template <typename T>
+TL_DEVICE T shfl_down_sync(unsigned int mask, T value, unsigned int delta,
+                           int width) {
+  return (::__shfl_down_sync)(mask, value, delta, width);
+}
+
+template <typename T>
+TL_DEVICE T shfl_xor_sync(unsigned int mask, T value, int lane_mask,
+                          int width) {
+  return (::__shfl_xor_sync)(mask, value, lane_mask, width);
+}
+
 // Forward the SDK mask semantics unchanged. MTCC 5.2/5.3 selects participants
 // with mask bit (native_lane_id % 32) on MP22/MP31. Do not emulate 32-lane
 // warps on MP22 or claim a full 128-lane ballot from this 32-bit SDK API.
