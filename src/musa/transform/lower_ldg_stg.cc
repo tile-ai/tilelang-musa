@@ -331,6 +331,12 @@ private:
         if (call->op.same_as(musa::lsu_ld_cache_hint()) ||
             call->op.same_as(musa::lsu_ld_volatile_cache_hint())) {
           safe = false;
+        } else if (call->op.same_as(syncthreads_count()) ||
+                   call->op.same_as(syncthreads_and()) ||
+                   call->op.same_as(syncthreads_or())) {
+          // These values include a block barrier. Predicating only the store
+          // must not move the collective out of its original control flow.
+          safe = false;
         }
       }
     });

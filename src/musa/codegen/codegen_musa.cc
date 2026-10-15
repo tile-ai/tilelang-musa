@@ -2149,6 +2149,26 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
         << "tl.fast_rcp currently supports scalar float32 only";
     need_math_h_ = true;
     os << "tl::fast_rcp(" << PrintExpr(op->args[0]) << ")";
+  } else if (op->op.same_as(tl::syncthreads_count()) ||
+             op->op.same_as(tl::syncthreads_and()) ||
+             op->op.same_as(tl::syncthreads_or())) {
+    ICHECK_EQ(op->args.size(), 1U);
+    const DataType predicate_dtype = op->args[0].dtype();
+    ICHECK(predicate_dtype.is_scalar() &&
+           (predicate_dtype.is_int() || predicate_dtype.is_uint() ||
+            predicate_dtype.is_bool()))
+        << "MUSA block predicate synchronization requires a scalar integer "
+           "or boolean predicate";
+    need_builtin_h_ = true;
+    const char *name = "syncthreads_count";
+    if (op->op.same_as(tl::syncthreads_and())) {
+      name = "syncthreads_and";
+    } else if (op->op.same_as(tl::syncthreads_or())) {
+      name = "syncthreads_or";
+    }
+    // Normalize before converting to the SDK's int parameter, so a nonzero
+    // 64-bit predicate with zero low bits cannot be truncated to false.
+    os << "tl::" << name << "((" << PrintExpr(op->args[0]) << ") != 0)";
   } else if (op->op.same_as(tl::sync_warp())) {
     ICHECK_LE(op->args.size(), 1U);
     need_builtin_h_ = true;
