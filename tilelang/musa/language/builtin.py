@@ -3,6 +3,49 @@
 from tvm import tirx
 
 
+_LSU_INNER_PERSISTENCE = {
+    "cache_none": 0,
+    "cache_once": 1,
+    "cache_normal": 2,
+    "cache_persist": 3,
+    "no_override": 4,
+    "last_use": 5,
+}
+_LSU_OUTER_PERSISTENCE = {name: value for name, value in _LSU_INNER_PERSISTENCE.items() if value <= 3}
+_LSU_CHRNT = {"mcu": 0, "slc": 1, "l1": 0, "l2_l3": 1}
+_LSU_L2_POLICY = {"new_alloc": 0, "new": 0, "bypass": 1}
+_LSU_SCALAR_DTYPES = {
+    "int8",
+    "uint8",
+    "int16",
+    "uint16",
+    "int32",
+    "uint32",
+    "int64",
+    "uint64",
+    "float16",
+    "bfloat16",
+    "float32",
+    "float64",
+}
+
+
+def _normalize_lsu_hint(value: str | int | tirx.IntImm, name: str, mapping: dict[str, int], maximum: int) -> int:
+    if isinstance(value, tirx.IntImm):
+        value = int(value.value)
+    elif isinstance(value, int) and not isinstance(value, bool):
+        value = int(value)
+    elif isinstance(value, str):
+        if value not in mapping:
+            raise ValueError(f"Unsupported {name} {value!r}; expected one of: {', '.join(sorted(mapping))}")
+        value = mapping[value]
+    else:
+        raise TypeError(f"{name} must be an integer immediate or policy string, got {type(value)}")
+    if not 0 <= value <= maximum:
+        raise ValueError(f"{name} must be in [0, {maximum}], got {value}")
+    return value
+
+
 def fence_sys() -> tirx.Call:
     """Issue a system-scope memory fence in the calling thread.
 
@@ -30,4 +73,43 @@ def sync_warp(mask: int | tirx.PrimExpr | None = None) -> tirx.Call:
     return tirx.call_intrin("void", tirx.op.Op.get("tl.sync_warp"))
 
 
-__all__ = ["fence_sys", "sync_warp"]
+def lsu_ld_cache_hint(
+    src: tirx.BufferLoad,
+    inner_persistence: str | int = 4,
+    outer_persistence: str | int = 2,
+    chrnt: str | int = 0,
+    l2: str | int = 0,
+    is_volatile: bool = False,
+) -> tirx.PrimExpr:
+    """Load one scalar global element with MP31 LSU cache hints.
+
+    ``src`` must be a flattened 1D BufferLoad of an 8/16/32/64-bit integer
+    or float16/bfloat16/float32/float64. Policies must be compile-time values.
+    Inner persistence accepts cache_none/once/normal/persist, no_override and
+    last_use (0..5); outer accepts the first four (0..3). ``chrnt`` accepts
+    mcu/l1 (0) or slc/l2_l3 (1); ``l2`` accepts new_alloc/new (0) or bypass (1).
+
+    ``is_volatile`` selects the SDK's volatile load, not a different public
+    interface. The SDK must provide that form; no non-volatile fallback is
+    used. This is an ordinary global-to-register load, not an asynchronous
+    copy, fence, or cache-residency guarantee. It does not change T.copy.
+    """
+    if not isinstance(src, tirx.BufferLoad):
+        raise TypeError("T.lsu_ld_cache_hint expects a one-dimensional BufferLoad, such as x[i].")
+    if len(src.indices) != 1:
+        raise ValueError("T.lsu_ld_cache_hint currently supports flattened 1D buffer accesses only.")
+    if src.buffer.scope() != "global":
+        raise ValueError("T.lsu_ld_cache_hint requires a global-memory BufferLoad.")
+    if str(src.dtype) not in _LSU_SCALAR_DTYPES:
+        raise TypeError(f"T.lsu_ld_cache_hint does not support dtype {src.dtype}; expected a supported scalar dtype.")
+    if not isinstance(is_volatile, bool):
+        raise TypeError(f"is_volatile must be bool, got {type(is_volatile)}")
+    inner = _normalize_lsu_hint(inner_persistence, "inner_persistence", _LSU_INNER_PERSISTENCE, 5)
+    outer = _normalize_lsu_hint(outer_persistence, "outer_persistence", _LSU_OUTER_PERSISTENCE, 3)
+    coherence = _normalize_lsu_hint(chrnt, "chrnt", _LSU_CHRNT, 1)
+    l2_policy = _normalize_lsu_hint(l2, "l2", _LSU_L2_POLICY, 1)
+    name = "tl.musa.lsu_ld_volatile_cache_hint" if is_volatile else "tl.musa.lsu_ld_cache_hint"
+    return tirx.call_intrin(str(src.dtype), tirx.op.Op.get(name), src, inner, outer, coherence, l2_policy)
+
+
+__all__ = ["fence_sys", "sync_warp", "lsu_ld_cache_hint"]

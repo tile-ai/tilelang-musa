@@ -231,6 +231,17 @@ public:
   }
 
   PrimExpr VisitExpr_(const CallNode *call) final {
+    if (call->op.same_as(musa::lsu_ld_cache_hint()) ||
+        call->op.same_as(musa::lsu_ld_volatile_cache_hint())) {
+      // The first BufferLoad encodes an address, not an ordinary load to
+      // replace with LDG. Its index expressions may still be lowered.
+      const auto *load = call->args[0].as<BufferLoadNode>();
+      ICHECK(load);
+      ffi::Array<PrimExpr> args = call->args;
+      args.Set(0, StmtExprMutator::VisitExpr_(load));
+      return Call(call->dtype, call->op, args, call->annotations, call->span);
+    }
+
     // Skip if predicated lowering is disabled
     if (!enable_predicated_) {
       return StmtExprMutator::VisitExpr_(call);
@@ -314,6 +325,13 @@ private:
       }
       if (const auto *load = node.as<BufferLoadNode>()) {
         safe = IsGlobalBuffer(load->buffer);
+      } else if (const auto *call = node.as<CallNode>()) {
+        // SDK LSU loads have no predicate argument. Keep them inside their
+        // original guard rather than speculating a read (including volatile).
+        if (call->op.same_as(musa::lsu_ld_cache_hint()) ||
+            call->op.same_as(musa::lsu_ld_volatile_cache_hint())) {
+          safe = false;
+        }
       }
     });
     return safe;

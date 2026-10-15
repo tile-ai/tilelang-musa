@@ -445,6 +445,15 @@ std::string CodeGenMUSA::Finish() {
   if (need_builtin_h_) {
     decl_stream << "#include <tl_templates/musa/common/builtin.h>\n";
   }
+  if (need_mp31_builtin_h_) {
+    if (enable_fp16_) {
+      decl_stream << "#define TL_MUSA_ENABLE_FP16\n";
+    }
+    if (enable_bf16_) {
+      decl_stream << "#define TL_MUSA_ENABLE_BF16\n";
+    }
+    decl_stream << "#include <tl_templates/musa/mp31/builtin.h>\n";
+  }
 
   if (need_math_h_) {
     if (enable_fp16_) {
@@ -1794,6 +1803,27 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     stream << ": \"l\"((void*)(" << global_buffer << "+" << global_addr
            << ")), \"r\"((int)" << guard << ")\n";
     stream << ");\n";
+  } else if (op->op.same_as(tl::musa::lsu_ld_cache_hint()) ||
+             op->op.same_as(tl::musa::lsu_ld_volatile_cache_hint())) {
+    ICHECK_EQ(op->args.size(), 5U);
+    const auto *load = op->args[0].as<BufferLoadNode>();
+    ICHECK(load && load->dtype.is_scalar() && load->indices.size() == 1U)
+        << "T.lsu_ld_cache_hint requires a scalar, flattened BufferLoad";
+    ICHECK_EQ(load->buffer.scope(), "global")
+        << "T.lsu_ld_cache_hint requires global memory";
+    need_mp31_builtin_h_ = true;
+    os << "tl::lsu_ld_cache_hint<";
+    constexpr int limits[] = {5, 3, 1, 1};
+    for (size_t i = 1; i < 5; ++i) {
+      const auto *hint = op->args[i].as<IntImmNode>();
+      ICHECK(hint && hint->value >= 0 && hint->value <= limits[i - 1])
+          << "T.lsu_ld_cache_hint policy fields must be valid immediates";
+      os << hint->value << ", ";
+    }
+    bool is_volatile =
+        op->op.same_as(tl::musa::lsu_ld_volatile_cache_hint());
+    os << (is_volatile ? "true" : "false") << ">(&("
+       << GetBufferRef(op->dtype, load->buffer.get(), load->indices[0]) << "))";
   } else if (op->op.same_as(tl::ldg32()) || op->op.same_as(tl::ldg64()) ||
              op->op.same_as(tl::ldg128()) || op->op.same_as(tl::ldg256())) {
     need_ldg_stg_h_ = true;

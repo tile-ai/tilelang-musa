@@ -48,7 +48,8 @@ public:
             need_reduce_h_ || need_scan_h_ || need_async_copy_h_ ||
             need_ldg_stg_h_ || need_cvt_h_ || need_threadblock_swizzle_h_ ||
             need_dp4a_h_ || need_mp31_tme_h_ || need_mp31_sqmma_h_ ||
-            need_mp31_wmma_h_ || need_robust_copy_h_ || need_builtin_h_);
+            need_mp31_wmma_h_ || need_robust_copy_h_ || need_builtin_h_ ||
+            need_mp31_builtin_h_);
   }
   // override behavior
   void PrintFunctionSignature(const ffi::String &function_name,
@@ -119,6 +120,7 @@ private:
   bool need_math_h_{false};
   // whether need common MUSA C builtin wrappers
   bool need_builtin_h_{false};
+  bool need_mp31_builtin_h_{false};
   // whether need mma.h
   bool need_mma_h_{false};
   // whether need tl atomic helpers

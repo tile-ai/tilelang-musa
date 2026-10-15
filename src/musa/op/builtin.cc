@@ -3,8 +3,27 @@
  * \brief Register thin bindings to MUSA C functions and templates.
  */
 
-#include <tvm/ir/op.h>
+#include "musa/op/builtin.h"
+
 #include <tvm/tirx/op_attr_types.h>
+
+namespace tvm {
+namespace tl {
+namespace musa {
+
+const Op &lsu_ld_cache_hint() {
+  static const Op &op = Op::Get("tl.musa.lsu_ld_cache_hint");
+  return op;
+}
+
+const Op &lsu_ld_volatile_cache_hint() {
+  static const Op &op = Op::Get("tl.musa.lsu_ld_volatile_cache_hint");
+  return op;
+}
+
+} // namespace musa
+} // namespace tl
+} // namespace tvm
 
 using namespace tvm;
 using namespace tvm::tirx;
@@ -16,3 +35,15 @@ TVM_REGISTER_OP("tl.musa.fence_sys")
                                Integer(CallEffectKind::kOpaque))
     .set_attr<TGlobalSymbol>("TGlobalSymbol", "tl::fence_sys")
     .set_attr<TScriptPrinterName>("TScriptPrinterName", "fence_sys");
+
+TVM_REGISTER_OP("tl.musa.lsu_ld_cache_hint")
+    .set_num_inputs(5)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kReadState));
+
+// Volatile reads must survive dead-code elimination and common-subexpression
+// elimination even when the returned value is unused.
+TVM_REGISTER_OP("tl.musa.lsu_ld_volatile_cache_hint")
+    .set_num_inputs(5)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
