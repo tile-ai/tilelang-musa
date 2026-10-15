@@ -2170,8 +2170,10 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     // 64-bit predicate with zero low bits cannot be truncated to false.
     os << "tl::" << name << "((" << PrintExpr(op->args[0]) << ") != 0)";
   } else if (op->op.same_as(tl::any_sync()) || op->op.same_as(tl::all_sync()) ||
-             op->op.same_as(tl::ballot_sync())) {
-    ICHECK_EQ(op->args.size(), 2U);
+             op->op.same_as(tl::ballot_sync()) ||
+             op->op.same_as(tl::ballot())) {
+    const bool full_ballot = op->op.same_as(tl::ballot());
+    ICHECK_EQ(op->args.size(), full_ballot ? 1U : 2U);
     for (const auto &arg : op->args) {
       const DataType dtype = arg.dtype();
       ICHECK(dtype.is_scalar() &&
@@ -2183,14 +2185,22 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     const char *name = "any_sync";
     if (op->op.same_as(tl::all_sync())) {
       name = "all_sync";
-    } else if (op->op.same_as(tl::ballot_sync())) {
+    } else if (op->op.same_as(tl::ballot_sync()) || full_ballot) {
       name = "ballot_sync";
     }
     // Normalize the predicate before the SDK int conversion, as for block
     // predicate synchronization. The SDK mask is an unsigned 32-bit value.
-    os << "tl::" << name << "(static_cast<unsigned int>("
-       << PrintExpr(op->args[0]) << "), (" << PrintExpr(op->args[1])
-       << ") != 0)";
+    os << "tl::" << name << "(";
+    if (full_ballot) {
+      os << "0xffffffffu";
+    } else {
+      os << "static_cast<unsigned int>(" << PrintExpr(op->args[0]) << ")";
+    }
+    os << ", (" << PrintExpr(op->args[full_ballot ? 0 : 1]) << ") != 0)";
+  } else if (op->op.same_as(tl::activemask())) {
+    ICHECK(op->args.empty()) << "tl.activemask takes no arguments";
+    need_builtin_h_ = true;
+    os << "tl::activemask()";
   } else if (op->op.same_as(tl::shfl_sync()) ||
              op->op.same_as(tl::shfl_up_sync()) ||
              op->op.same_as(tl::shfl_down_sync()) ||

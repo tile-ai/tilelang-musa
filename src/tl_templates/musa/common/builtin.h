@@ -59,6 +59,12 @@ TL_DEVICE unsigned long long ballot_sync(unsigned int mask, int predicate) {
   return static_cast<unsigned long long>(__ballot_sync(mask, predicate));
 }
 
+// Snapshot the SDK's unsigned 32-bit active mask, not a barrier or a wait.
+// Preserve native MP22/MP31 semantics; this is not a 128-lane MP22 bitmap.
+TL_DEVICE unsigned long long activemask() {
+  return static_cast<unsigned long long>(__activemask());
+}
+
 // Collective block barriers: every thread must reach the same call. Nonzero
 // predicates contribute to the SDK count/all/any result, returned to each
 // thread.
