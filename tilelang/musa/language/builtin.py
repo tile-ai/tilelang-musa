@@ -46,6 +46,20 @@ def _normalize_lsu_hint(value: str | int | tirx.IntImm, name: str, mapping: dict
     return value
 
 
+def __ffs(value: int | tirx.PrimExpr) -> tirx.PrimExpr:
+    """Return the one-based lowest set bit, or zero for an all-zero input.
+
+    Accept scalar int32/uint32/int64/uint64. Maps through ``tl::ffs`` or
+    ``tl::ffsll`` to the public MUSA C SDK without a software fallback.
+    The IR is MUSA-owned: the existing ``tl.__ffs`` is registered by CUDA,
+    not the backend-neutral common dialect. This is not synchronization.
+    """
+    value = tirx.convert(value)
+    if str(value.dtype) not in ("int32", "uint32", "int64", "uint64"):
+        raise TypeError(f"MUSA T.__ffs requires a scalar 32-bit or 64-bit integer, got {value.dtype}")
+    return tirx.call_intrin("int32", tirx.op.Op.get("tl.musa.ffs"), value)
+
+
 def fence_sys() -> tirx.Call:
     """Issue a system-scope memory fence in the calling thread.
 
@@ -112,4 +126,4 @@ def lsu_ld_cache_hint(
     return tirx.call_intrin(str(src.dtype), tirx.op.Op.get(name), src, inner, outer, coherence, l2_policy)
 
 
-__all__ = ["fence_sys", "sync_warp", "lsu_ld_cache_hint"]
+__all__ = ["__ffs", "fence_sys", "sync_warp", "lsu_ld_cache_hint"]

@@ -2169,6 +2169,20 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     // Normalize before converting to the SDK's int parameter, so a nonzero
     // 64-bit predicate with zero low bits cannot be truncated to false.
     os << "tl::" << name << "((" << PrintExpr(op->args[0]) << ") != 0)";
+  } else if (op->op.same_as(tl::musa::ffs())) {
+    ICHECK_EQ(op->args.size(), 1U) << "T.__ffs expects one argument";
+    const DataType dtype = op->args[0].dtype();
+    ICHECK(dtype.is_scalar() && (dtype.is_int() || dtype.is_uint()) &&
+           (dtype.bits() == 32 || dtype.bits() == 64))
+        << "MUSA T.__ffs requires a scalar 32-bit or 64-bit integer, got "
+        << dtype;
+    need_builtin_h_ = true;
+    const bool wide = dtype.bits() == 64;
+    // The SDK takes signed integers; preserve the input width/bit pattern,
+    // including the sign bit of unsigned values, instead of widening to 64.
+    os << "tl::" << (wide ? "ffsll" : "ffs") << "(static_cast<"
+       << (wide ? "long long" : "int") << ">(" << PrintExpr(op->args[0])
+       << "))";
   } else if (op->op.same_as(tl::any_sync()) || op->op.same_as(tl::all_sync()) ||
              op->op.same_as(tl::ballot_sync()) ||
              op->op.same_as(tl::ballot())) {

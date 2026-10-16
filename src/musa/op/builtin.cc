@@ -11,6 +11,11 @@ namespace tvm {
 namespace tl {
 namespace musa {
 
+const Op &ffs() {
+  static const Op &op = Op::Get("tl.musa.ffs");
+  return op;
+}
+
 const Op &lsu_ld_cache_hint() {
   static const Op &op = Op::Get("tl.musa.lsu_ld_cache_hint");
   return op;
@@ -27,6 +32,13 @@ const Op &lsu_ld_volatile_cache_hint() {
 
 using namespace tvm;
 using namespace tvm::tirx;
+
+// Thread-local bit operation: no memory or execution-mask dependency.
+TVM_REGISTER_OP("tl.musa.ffs")
+    .set_num_inputs(1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kPure))
+    .set_attr<TScriptPrinterName>("TScriptPrinterName", "__ffs");
 
 // A fence affects memory ordering and must not be removed as a pure call.
 TVM_REGISTER_OP("tl.musa.fence_sys")

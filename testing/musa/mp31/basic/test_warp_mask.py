@@ -248,3 +248,23 @@ def test_unused_warp_mask_is_preserved(name):
 def test_ballot_rejects_float_predicate(predicate):
     with pytest.raises(TypeError, match="integer or boolean predicate"):
         T.ballot(predicate)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("pattern", ["none", "all", "mixed", "high_bit"])
+def test_ffs_of_ballot(pattern):
+    @T.prim_func
+    def kernel(src: T.Tensor((128,), T.int32), dst: T.Tensor((128,), T.int32)):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding()
+            dst[tx] = T.__ffs(T.ballot(src[tx]))
+
+    source = _lower(kernel)
+    assert "tl::ffsll(" in source
+    assert "tl::ballot_sync(0xffffffffu," in source
+    compiled = tilelang.compile(kernel, out_idx=[1], target=_TARGET, execution_backend="tvm_ffi")
+    src = _input(pattern=pattern)
+    actual = compiled(src.to("musa"))
+    torch.musa.synchronize()
+    expected = torch.tensor([(bits & -bits).bit_length() for bits in _expected("ballot", src).tolist()], dtype=torch.int32)
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)

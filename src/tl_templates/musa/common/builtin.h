@@ -11,6 +11,11 @@ namespace tl {
 
 TL_DEVICE void fence_sys() { __threadfence_system(); }
 
+// One-based position of the lowest set bit, or zero for a zero input.
+TL_DEVICE int ffs(int value) { return __ffs(value); }
+
+TL_DEVICE int ffsll(long long value) { return __ffsll(value); }
+
 // MTCC 5.2/5.3 ignores mask and uses the native warp primitive on MP22/MP31.
 // Keep the SDK signature; do not emulate masked or 32-lane synchronization.
 TL_DEVICE void sync_warp(unsigned int mask = 0xffffffffu) { __syncwarp(mask); }
