@@ -1312,7 +1312,46 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     }
   }
 
-  if (op->op.same_as(tl::prefetch_tma_descriptor())) {
+  if (op->op.same_as(tl::add2()) || op->op.same_as(tl::sub2()) ||
+      op->op.same_as(tl::mul2()) || op->op.same_as(tl::fma2()) ||
+      op->op.same_as(tl::max2()) || op->op.same_as(tl::min2()) ||
+      op->op.same_as(tl::abs2())) {
+    const DataType dtype = op->dtype;
+    ICHECK(dtype.lanes() == 2 && (dtype.is_float16() || dtype.is_bfloat16()))
+        << "MUSA packed x2 intrinsics require float16x2 or bfloat16x2, got "
+        << dtype;
+    const size_t arity = op->op.same_as(tl::abs2())   ? 1U
+                         : op->op.same_as(tl::fma2()) ? 3U
+                                                      : 2U;
+    ICHECK_EQ(op->args.size(), arity);
+    for (const auto &arg : op->args) {
+      ICHECK(arg.dtype() == dtype)
+          << "MUSA packed x2 arguments must match the result dtype " << dtype;
+    }
+    const char *name;
+    if (op->op.same_as(tl::add2()))
+      name = "add2";
+    else if (op->op.same_as(tl::sub2()))
+      name = "sub2";
+    else if (op->op.same_as(tl::mul2()))
+      name = "mul2";
+    else if (op->op.same_as(tl::fma2()))
+      name = "fma2";
+    else if (op->op.same_as(tl::max2()))
+      name = "max2";
+    else if (op->op.same_as(tl::min2()))
+      name = "min2";
+    else
+      name = "abs2";
+    need_math_h_ = true;
+    os << "tl::" << name << "(";
+    for (size_t i = 0; i < op->args.size(); ++i) {
+      if (i != 0)
+        os << ", ";
+      os << PrintExpr(op->args[i]);
+    }
+    os << ")";
+  } else if (op->op.same_as(tl::prefetch_tma_descriptor())) {
     ICHECK_EQ(op->args.size(), 1U);
     need_mp31_tme_h_ = true;
     os << "tl::prefetch_tma_descriptor(";
