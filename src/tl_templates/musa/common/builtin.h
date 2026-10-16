@@ -9,6 +9,36 @@
 
 namespace tl {
 
+// Half4/BFloat164 are codegen's packed storage structs. Keep the wrapper
+// independent of their declarations and preserve bits when binding MTCC
+// vectors.
+template <typename BFloat164, typename Half4>
+TL_DEVICE BFloat164 mul_half_float_to_bfloat16_x4(Half4 lhs, float4 rhs) {
+  static_assert(sizeof(Half4) == 8 && sizeof(BFloat164) == 8);
+#if !defined(__MUSA_ARCH__)
+  // This device-only function is never executed by MTCC's host pass.
+  __builtin_unreachable();
+#elif __MUSA_ARCH__ >= 310 && __has_builtin(__musa_mul_bhf_bst4_vv)
+  // MTCC 5.3 provides no public MUSA C wrapper for half4 * float4 -> bf16x4.
+  // Temporarily bind its native builtin; do not replace it with multiply/cast.
+  using PackedHalf4 = _Float16 __attribute__((ext_vector_type(4)));
+  using PackedFloat4 = float __attribute__((ext_vector_type(4)));
+  PackedHalf4 a;
+  PackedFloat4 b;
+  __builtin_memcpy(&a, &lhs, sizeof(a));
+  __builtin_memcpy(&b, &rhs, sizeof(b));
+  const auto packed = __musa_mul_bhf_bst4_vv(a, b);
+  BFloat164 result;
+  __builtin_memcpy(&result, &packed, sizeof(result));
+  return result;
+#else
+  // Dependent assertion: other builtin wrappers remain usable on MP22.
+  static_assert(sizeof(Half4) == 0,
+                "mul_half_float_to_bfloat16_x4 requires MP31 or newer and "
+                "MTCC mixed-precision builtin support; no software fallback");
+#endif
+}
+
 TL_DEVICE void fence_sys() { __threadfence_system(); }
 
 // One-based position of the lowest set bit, or zero for a zero input.

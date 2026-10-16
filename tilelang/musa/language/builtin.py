@@ -60,6 +60,41 @@ def __ffs(value: int | tirx.PrimExpr) -> tirx.PrimExpr:
     return tirx.call_intrin("int32", tirx.op.Op.get("tl.musa.ffs"), value)
 
 
+def mul_half_float_to_bfloat16_x4(x: tirx.PrimExpr | tirx.BufferRegion, y: tirx.PrimExpr | tirx.BufferRegion) -> tirx.PrimExpr:
+    """Multiply float16x4 by float32x4 and return bfloat16x4.
+
+    Accept vector expressions or four-element innermost buffer regions. This explicit
+    MUSA operation preserves the native mixed-precision builtin's rounding
+    and special-value behavior; it does not enable automatic vectorization.
+    The current MTCC native path requires MP31 or newer, with no software
+    fallback on MP22. Scalar broadcasting and wider vectors are not accepted.
+    """
+
+    def operand(value, expected):
+        if isinstance(value, tirx.BufferRegion):
+            extents = [region.extent for region in value.region]
+            if (
+                not all(isinstance(extent, tirx.IntImm) and int(extent) in (1, 4) for extent in extents)
+                or sum(int(extent) == 4 for extent in extents) != 1
+                or int(extents[-1]) != 4
+            ):
+                raise ValueError("T.mul_half_float_to_bfloat16_x4 requires a four-element vector region along the innermost dimension")
+            indices = [region.min if int(region.extent) == 1 else tirx.Ramp(region.min, 1, 4) for region in value.region]
+            value = tirx.BufferLoad(value.buffer, indices)
+        else:
+            value = tirx.convert(value)
+        if str(value.dtype) != expected:
+            raise ValueError(f"T.mul_half_float_to_bfloat16_x4 expected {expected}, got {value.dtype}")
+        return value
+
+    return tirx.call_intrin(
+        "bfloat16x4",
+        tirx.op.Op.get("tl.musa.mul_half_float_to_bfloat16_x4"),
+        operand(x, "float16x4"),
+        operand(y, "float32x4"),
+    )
+
+
 def fence_sys() -> tirx.Call:
     """Issue a system-scope memory fence in the calling thread.
 
@@ -126,4 +161,4 @@ def lsu_ld_cache_hint(
     return tirx.call_intrin(str(src.dtype), tirx.op.Op.get(name), src, inner, outer, coherence, l2_policy)
 
 
-__all__ = ["__ffs", "fence_sys", "sync_warp", "lsu_ld_cache_hint"]
+__all__ = ["__ffs", "mul_half_float_to_bfloat16_x4", "fence_sys", "sync_warp", "lsu_ld_cache_hint"]

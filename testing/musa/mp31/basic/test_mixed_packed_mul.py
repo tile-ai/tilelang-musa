@@ -1,0 +1,190 @@
+import math
+
+import pytest
+import torch
+
+import tilelang
+import tilelang.language as T
+import tilelang.testing
+from tilelang import tvm
+from tvm import tirx
+
+
+def _kernel(mode="ramp", blocks=1, threads=128):
+    count = blocks * threads
+    shape = (count, 4) if mode == "row" else (count * 8 + 3,) if mode == "strided" else (count * 4,)
+
+    @T.prim_func
+    def kernel(a: T.Tensor(shape, T.float16), b: T.Tensor(shape, T.float32), out: T.Tensor(shape, T.bfloat16)):
+        with T.Kernel(blocks, threads=threads) as bx:
+            tx = bx * threads + T.get_thread_binding()
+            if mode == "row":
+                out[tx, 0:4] = T.mul_half_float_to_bfloat16_x4(a[tx, 0:4], b[tx, 0:4])
+            elif mode == "slice":
+                out[tx * 4 : tx * 4 + 4] = T.mul_half_float_to_bfloat16_x4(a[tx * 4 : tx * 4 + 4], b[tx * 4 : tx * 4 + 4])
+            else:
+                idx = T.Ramp(tx * 8 + 1, 2, 4) if mode == "strided" else T.Ramp(tx * 4, 1, 4)
+                out[idx] = T.mul_half_float_to_bfloat16_x4(a[idx], b[idx])
+
+    return kernel, shape
+
+
+def _compile(func, out_idx=(2,), configs=None):
+    return tilelang.compile(func, out_idx=list(out_idx), target="musa", execution_backend="tvm_ffi", pass_configs=configs or {})
+
+
+def _inputs(shape, pattern):
+    size = math.prod(shape)
+    generator = torch.Generator().manual_seed(20261016)
+    if pattern == "random":
+        a = torch.randn(size, generator=generator).half()
+        # Products fit FP32 exactly, avoiding an assumed intermediate-rounding
+        # convention when checking the mathematical result against native MUL.
+        b = torch.randint(-1024, 1024, (size,), generator=generator).float() / 128
+    elif pattern == "edges":
+        a = torch.tensor([0.0, -0.0, 1.0, -1.0, 65504.0, -65504.0, 2**-14, -(2**-14)]).half().repeat((size + 7) // 8)[:size]
+        b = torch.tensor([1.0, -1.0, 2.0, 32.0, 0.5, -2.0, 1.0, 16.0]).repeat((size + 7) // 8)[:size]
+    else:
+        a = torch.ones(size, dtype=torch.float16)
+        values = torch.tensor([1 + 2**-8 + 2**-14, 1 + 3 * 2**-8 - 2**-14, -(1 + 2**-8 + 2**-14), -(1 + 3 * 2**-8 - 2**-14)])
+        b = values.repeat((size + 3) // 4)[:size]
+        assert not torch.equal(b.bfloat16(), b.half().float().bfloat16())
+    return a.reshape(shape), b.reshape(shape)
+
+
+@pytest.mark.parametrize("mode", ["ramp", "slice", "row", "strided"])
+@pytest.mark.parametrize("pattern", ["random", "edges", "rounding"])
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_mixed_packed_mul_values(mode, pattern):
+    func, shape = _kernel(mode)
+    a, b = _inputs(shape, pattern)
+    actual = _compile(func)(a.to("musa"), b.to("musa")).cpu()
+    expected = (a.float() * b).bfloat16()
+    if mode == "strided":
+        actual, expected = actual[1:1025:2], expected[1:1025:2]
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("blocks,threads", [(1, 32), (3, 128), (2, 256)])
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_mixed_packed_mul_multiple_blocks(blocks, threads):
+    func, shape = _kernel(blocks=blocks, threads=threads)
+    a, b = _inputs(shape, "random")
+    actual = _compile(func)(a.to("musa"), b.to("musa"))
+    torch.testing.assert_close(actual.cpu(), (a.float() * b).bfloat16(), atol=0, rtol=0)
+
+
+_NATIVE = """
+using NativeHalf4 = _Float16 __attribute__((ext_vector_type(4)));
+using NativeFloat4 = float __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ void native_mixed_mul(
+    const void *a, const void *b, void *out, int tx) {
+  NativeHalf4 av;
+  NativeFloat4 bv;
+  __builtin_memcpy(&av, static_cast<const char *>(a) + tx * 8, sizeof(av));
+  __builtin_memcpy(&bv, static_cast<const char *>(b) + tx * 16, sizeof(bv));
+  auto value = __musa_mul_bhf_bst4_vv(av, bv);
+  __builtin_memcpy(static_cast<char *>(out) + tx * 8, &value, sizeof(value));
+}
+"""
+
+
+@pytest.mark.parametrize("pattern", ["special", "raw_bits", "full_precision"])
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_mixed_packed_mul_bits_match_native(pattern):
+    @T.prim_func
+    def native(a: T.Tensor((512,), T.float16), b: T.Tensor((512,), T.float32), out: T.Tensor((512,), T.bfloat16)):
+        with T.Kernel(1, threads=128):
+            T.import_source(_NATIVE)
+            T.call_extern("handle", "native_mixed_mul", a.data, b.data, out.data, T.get_thread_binding())
+
+    if pattern == "special":
+        h = [0, 0x8000, 0x3C00, 0xBC00, 0x7C00, 0xFC00, 0x7E01, 0xFE55, 1, 0x8001, 0x3FF, 0x400, 0x7BFF, 0xFBFF]
+        f = [0, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC00123, 1, 0x80000001, 0x7F7FFFFF, 0x3F800000, 0xBF800000]
+        a = torch.tensor(
+            [h[index % len(h)] if h[index % len(h)] < 32768 else h[index % len(h)] - 65536 for index in range(512)], dtype=torch.int16
+        ).view(torch.float16)
+        b = torch.tensor(
+            [f[index % len(f)] if f[index % len(f)] < 2**31 else f[index % len(f)] - 2**32 for index in range(512)], dtype=torch.int32
+        ).view(torch.float32)
+    else:
+        generator = torch.Generator().manual_seed(20261016)
+        if pattern == "raw_bits":
+            a = torch.randint(-(2**15), 2**15, (512,), generator=generator, dtype=torch.int16).view(torch.float16)
+            b = torch.randint(-(2**31), 2**31, (512,), generator=generator, dtype=torch.int32).view(torch.float32)
+        else:
+            a = torch.randn(512, generator=generator).half()
+            b = torch.randn(512, generator=generator)
+    inputs = (a.to("musa"), b.to("musa"))
+    actual = _compile(_kernel()[0])(*inputs)
+    expected = _compile(native)(*inputs)
+    torch.testing.assert_close(actual.cpu().view(torch.int16), expected.cpu().view(torch.int16), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("lower_store", [False, True])
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_mixed_packed_mul_predicated_store(enabled, lower_store):
+    @T.prim_func
+    def kernel(a: T.Tensor((512,), T.float16), b: T.Tensor((512,), T.float32), out: T.Tensor((512,), T.bfloat16), flag: T.int32):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding()
+            if flag != 0 and tx % 2 == 0:
+                idx = T.Ramp(tx * 4, 1, 4)
+                out[idx] = T.mul_half_float_to_bfloat16_x4(a[idx], b[idx])
+
+    a, b = _inputs((512,), "random")
+    actual = torch.full((512,), -17.0, dtype=torch.bfloat16, device="musa")
+    configs = {
+        tilelang.PassConfigKey.TL_ENABLE_LOWER_LDGSTG: lower_store,
+        tilelang.PassConfigKey.TL_ENABLE_LOWER_LDGSTG_PREDICATED: True,
+    }
+    _compile(kernel, out_idx=(), configs=configs)(a.to("musa"), b.to("musa"), actual, int(enabled))
+    expected = torch.full((512,), -17.0, dtype=torch.bfloat16)
+    if enabled:
+        expected.reshape(-1, 4)[::2] = (a.float() * b).bfloat16().reshape(-1, 4)[::2]
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_mixed_packed_mul_constants_and_codegen():
+    a = tirx.Broadcast(tirx.const(1.5, "float16"), 4)
+    b = tirx.Broadcast(tirx.const(2.25, "float32"), 4)
+
+    @T.prim_func
+    def kernel(out: T.Tensor((512,), T.bfloat16)):
+        with T.Kernel(1, threads=128):
+            idx = T.Ramp(T.get_thread_binding() * 4, 1, 4)
+            out[idx] = T.mul_half_float_to_bfloat16_x4(a, b)
+
+    # Use existing TVM Broadcast nodes without extending the language surface.
+    compiled = _compile(kernel, out_idx=(0,))
+    torch.testing.assert_close(compiled().cpu(), torch.full((512,), 3.375, dtype=torch.bfloat16), atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_mixed_packed_mul_coexists_with_math_and_builtin():
+    @T.prim_func
+    def kernel(
+        a: T.Tensor((512,), T.float16),
+        b: T.Tensor((512,), T.float32),
+        out: T.Tensor((512,), T.bfloat16),
+        other: T.Tensor((256,), T.float32),
+    ):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding()
+            idx = T.Ramp(tx * 4, 1, 4)
+            out[idx] = T.mul_half_float_to_bfloat16_x4(a[idx], b[idx])
+            idx2 = T.Ramp(tx * 2, 1, 2)
+            other[idx2] = T.add2(b[idx2], b[idx2])
+            T.sync_warp()
+
+    target = tvm.target.Target({"kind": "musa", "arch": "mp_31"})
+    with target:
+        source = tilelang.lower(kernel, target=target, enable_device_compile=False).kernel_source
+    assert source.count("#include <tl_templates/musa/common/builtin.h>") == 1
+    assert source.count("#include <tl_templates/musa/common/math.h>") == 1
+    a, b = _inputs((512,), "random")
+    out, other = _compile(kernel, out_idx=(2, 3))(a.to("musa"), b.to("musa"))
+    torch.testing.assert_close(out.cpu(), (a.float() * b).bfloat16(), atol=0, rtol=0)
+    torch.testing.assert_close(other.cpu(), b[:256] + b[:256], atol=0, rtol=0)

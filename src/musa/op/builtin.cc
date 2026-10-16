@@ -16,6 +16,11 @@ const Op &ffs() {
   return op;
 }
 
+const Op &mul_half_float_to_bfloat16_x4() {
+  static const Op &op = Op::Get("tl.musa.mul_half_float_to_bfloat16_x4");
+  return op;
+}
+
 const Op &lsu_ld_cache_hint() {
   static const Op &op = Op::Get("tl.musa.lsu_ld_cache_hint");
   return op;
@@ -39,6 +44,13 @@ TVM_REGISTER_OP("tl.musa.ffs")
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kPure))
     .set_attr<TScriptPrinterName>("TScriptPrinterName", "__ffs");
+
+TVM_REGISTER_OP("tl.musa.mul_half_float_to_bfloat16_x4")
+    .set_num_inputs(2)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kPure))
+    .set_attr<TScriptPrinterName>("TScriptPrinterName",
+                                  "mul_half_float_to_bfloat16_x4");
 
 // A fence affects memory ordering and must not be removed as a pure call.
 TVM_REGISTER_OP("tl.musa.fence_sys")

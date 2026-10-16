@@ -1312,6 +1312,25 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     }
   }
 
+  if (op->op.same_as(tl::musa::mul_half_float_to_bfloat16_x4())) {
+    ICHECK_EQ(op->args.size(), 2U);
+    ICHECK(op->args[0].dtype().is_float16() &&
+           op->args[0].dtype().lanes() == 4 && op->args[1].dtype().is_float() &&
+           op->args[1].dtype().bits() == 32 &&
+           op->args[1].dtype().lanes() == 4 && op->dtype.is_bfloat16() &&
+           op->dtype.lanes() == 4)
+        << "MUSA mul_half_float_to_bfloat16_x4 requires float16x4 * "
+           "float32x4 -> bfloat16x4";
+    need_builtin_h_ = true;
+    enable_fp16_ = true;
+    enable_bf16_ = true;
+    os << "tl::mul_half_float_to_bfloat16_x4<";
+    PrintType(op->dtype, os);
+    os << ">(" << PrintExpr(op->args[0]) << ", " << PrintExpr(op->args[1])
+       << ")";
+    return;
+  }
+
   if (op->op.same_as(tl::add2()) || op->op.same_as(tl::sub2()) ||
       op->op.same_as(tl::mul2()) || op->op.same_as(tl::fma2()) ||
       op->op.same_as(tl::max2()) || op->op.same_as(tl::min2()) ||
