@@ -2211,6 +2211,27 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
       os << "static_cast<unsigned int>(" << PrintExpr(op->args[0]) << ")";
     }
     os << ", (" << PrintExpr(op->args[full_ballot ? 0 : 1]) << ") != 0)";
+  } else if (op->op.same_as(tl::match_any_sync()) ||
+             op->op.same_as(tl::match_all_sync())) {
+    ICHECK_EQ(op->args.size(), 2U) << "MUSA warp match expects <mask, value>";
+    const DataType dtype = op->args[1].dtype();
+    ICHECK(dtype.is_scalar() &&
+           (dtype.is_int() || dtype.is_uint() || dtype.is_float()) &&
+           (dtype.bits() == 32 || dtype.bits() == 64))
+        << "MUSA warp match requires a scalar 32-bit or 64-bit integer or "
+           "floating-point value, got "
+        << dtype;
+    const DataType mask_dtype = op->args[0].dtype();
+    ICHECK(mask_dtype.is_scalar() &&
+           (mask_dtype.is_int() || mask_dtype.is_uint()))
+        << "MUSA warp match mask must be a scalar integer";
+    need_builtin_h_ = true;
+    const char *name = op->op.same_as(tl::match_any_sync()) ? "match_any_sync"
+                                                            : "match_all_sync";
+    os << "tl::" << name << "<";
+    PrintType(dtype, os);
+    os << ">(static_cast<unsigned int>(" << PrintExpr(op->args[0]) << "), "
+       << PrintExpr(op->args[1]) << ")";
   } else if (op->op.same_as(tl::activemask())) {
     ICHECK(op->args.empty()) << "tl.activemask takes no arguments";
     need_builtin_h_ = true;

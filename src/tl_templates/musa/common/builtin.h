@@ -70,6 +70,21 @@ TL_DEVICE unsigned long long activemask() {
   return static_cast<unsigned long long>(__activemask());
 }
 
+// Keep SDK mask and bitwise value-comparison semantics, including its native
+// MP22/MP31 implementation. The 32-bit result is not a 128-lane MP22 bitmap.
+template <typename T>
+TL_DEVICE unsigned int match_any_sync(unsigned int mask, T value) {
+  return __match_any_sync(mask, value);
+}
+
+template <typename T>
+TL_DEVICE unsigned int match_all_sync(unsigned int mask, T value) {
+  // Like develop, the public TileLang interface returns only the SDK bitmap.
+  // Do not recompute the result from the discarded predicate output.
+  int predicate = 0;
+  return __match_all_sync(mask, value, &predicate);
+}
+
 // Collective block barriers: every thread must reach the same call. Nonzero
 // predicates contribute to the SDK count/all/any result, returned to each
 // thread.

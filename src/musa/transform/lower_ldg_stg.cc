@@ -339,6 +339,8 @@ private:
                    call->op.same_as(ballot_sync()) ||
                    call->op.same_as(ballot()) ||
                    call->op.same_as(activemask()) ||
+                   call->op.same_as(match_any_sync()) ||
+                   call->op.same_as(match_all_sync()) ||
                    call->op.same_as(shfl_sync()) ||
                    call->op.same_as(shfl_up_sync()) ||
                    call->op.same_as(shfl_down_sync()) ||
