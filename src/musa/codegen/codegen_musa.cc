@@ -1317,8 +1317,11 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
       op->op.same_as(tl::max2()) || op->op.same_as(tl::min2()) ||
       op->op.same_as(tl::abs2())) {
     const DataType dtype = op->dtype;
-    ICHECK(dtype.lanes() == 2 && (dtype.is_float16() || dtype.is_bfloat16()))
-        << "MUSA packed x2 intrinsics require float16x2 or bfloat16x2, got "
+    const bool is_fp32 = dtype.is_float() && dtype.bits() == 32;
+    ICHECK(dtype.lanes() == 2 &&
+           (dtype.is_float16() || dtype.is_bfloat16() || is_fp32))
+        << "MUSA packed x2 intrinsics require float16x2, bfloat16x2 or "
+           "float32x2, got "
         << dtype;
     const size_t arity = op->op.same_as(tl::abs2())   ? 1U
                          : op->op.same_as(tl::fma2()) ? 3U

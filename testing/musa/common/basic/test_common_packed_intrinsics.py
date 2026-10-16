@@ -33,13 +33,19 @@ def _apply(name, a, b, c):
     return op(a, b)
 
 
-def _kernel(name, dtype):
+def _kernel(name, dtype, raw=False):
+    def apply(a, b, c):
+        if raw:
+            args = (a,) if name == "abs2" else (a, b, c) if name == "fma2" else (a, b)
+            return tirx.call_intrin(a.dtype, tirx.op.Op.get("tl." + name), *args)
+        return _apply(name, a, b, c)
+
     @T.prim_func
     def kernel(a: T.Tensor((256,), dtype), b: T.Tensor((256,), dtype), c: T.Tensor((256,), dtype), out: T.Tensor((256,), dtype)):
         with T.Kernel(1, threads=128):
             tx = T.get_thread_binding()
             idx = T.Ramp(tx * 2, 1, 2)
-            out[idx] = _apply(name, a[idx], b[idx], c[idx])
+            out[idx] = apply(a[idx], b[idx], c[idx])
 
     return kernel
 
@@ -305,6 +311,7 @@ def test_packed_frontend_rejects_mixed_types(name):
 
 @tilelang.testing.requires_musa
 @pytest.mark.parametrize("name", _OPS)
-def test_packed_musa_rejects_float32x2(name):
-    with pytest.raises(Exception, match="MUSA packed x2 intrinsics require float16x2 or bfloat16x2"):
-        _lower(_kernel(name, "float32"))
+def test_packed_musa_rejects_raw_float64x2(name):
+    # Bypass the public frontend check to exercise MUSA's own dtype guard.
+    with pytest.raises(Exception, match="MUSA packed x2 intrinsics require"):
+        _lower(_kernel(name, "float64", raw=True))

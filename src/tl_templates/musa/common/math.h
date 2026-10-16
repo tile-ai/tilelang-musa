@@ -24,6 +24,83 @@ TL_DEVICE mt_bfloat16 htan(mt_bfloat16 x) {
 
 namespace tl {
 
+namespace detail {
+using PackedFloat2 = float __attribute__((ext_vector_type(2)));
+static_assert(sizeof(PackedFloat2) == sizeof(float2));
+
+// Codegen uses SDK float2 structs; MTCC packed builtins take compiler vectors.
+// Bit copies preserve lane bits without numeric conversion or pointer aliasing.
+TL_DEVICE PackedFloat2 to_packed_float2(float2 value) {
+  PackedFloat2 result;
+  __builtin_memcpy(&result, &value, sizeof(result));
+  return result;
+}
+
+TL_DEVICE float2 from_packed_float2(PackedFloat2 value) {
+  float2 result;
+  __builtin_memcpy(&result, &value, sizeof(result));
+  return result;
+}
+} // namespace detail
+
+// MTCC 5.3 has no public FP32 x2 SDK wrappers usable on MP22/MP31. Public
+// __fadd2_rn/__fmul2_rn/__ffma2_rn require __MUSA_ARCH__ >= 1000, so
+// temporarily use compiler builtins on MP31 and newer, and scalar operations on
+// MP22.
+TL_DEVICE float2 add2(float2 a, float2 b) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return detail::from_packed_float2(__musa_add_f_bst2_vv(
+      detail::to_packed_float2(a), detail::to_packed_float2(b)));
+#else
+  return float2{a.x + b.x, a.y + b.y};
+#endif
+}
+
+TL_DEVICE float2 sub2(float2 a, float2 b) {
+  return detail::from_packed_float2(detail::to_packed_float2(a) -
+                                    detail::to_packed_float2(b));
+}
+
+TL_DEVICE float2 mul2(float2 a, float2 b) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return detail::from_packed_float2(__musa_mul_f_bst2_vv(
+      detail::to_packed_float2(a), detail::to_packed_float2(b)));
+#else
+  return float2{a.x * b.x, a.y * b.y};
+#endif
+}
+
+TL_DEVICE float2 fma2(float2 a, float2 b, float2 c) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  // Preserve native fused RTZ rounding, as in develop's packed path.
+  return detail::from_packed_float2(__musa_fma_f_bst2_vvv(
+      detail::to_packed_float2(a), detail::to_packed_float2(b),
+      detail::to_packed_float2(c)));
+#else
+  // Keep each lane fused; plain a * b + c would permit two rounding steps.
+  return float2{fmaf(a.x, b.x, c.x), fmaf(a.y, b.y, c.y)};
+#endif
+}
+
+TL_DEVICE float2 max2(float2 a, float2 b) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return detail::from_packed_float2(__musa_max_f_bst2_vv(
+      detail::to_packed_float2(a), detail::to_packed_float2(b)));
+#else
+  return float2{fmaxf(a.x, b.x), fmaxf(a.y, b.y)};
+#endif
+}
+
+TL_DEVICE float2 min2(float2 a, float2 b) {
+  return detail::from_packed_float2(__builtin_elementwise_min(
+      detail::to_packed_float2(a), detail::to_packed_float2(b)));
+}
+
+TL_DEVICE float2 abs2(float2 a) {
+  return detail::from_packed_float2(
+      __builtin_elementwise_abs(detail::to_packed_float2(a)));
+}
+
 #if defined(TL_MUSA_ENABLE_FP16) || defined(TL_MUSA_ENABLE_BF16)
 // Codegen restricts T to the SDK's half2/mt_bfloat162 types. Preserve SDK
 // rounding, fused FMA, NaN and signed-zero behavior; do not scalarize here.
