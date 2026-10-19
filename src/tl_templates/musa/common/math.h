@@ -102,6 +102,12 @@ TL_DEVICE float2 abs2(float2 a) {
 }
 
 #if defined(TL_MUSA_ENABLE_FP16) || defined(TL_MUSA_ENABLE_BF16)
+// Scalar NaN-propagating comparisons used by MUSA reductions. The lowerer
+// restricts these calls to half/bfloat16; preserve the public SDK semantics.
+template <typename T> TL_DEVICE T max_nan(T a, T b) { return __hmax_nan(a, b); }
+
+template <typename T> TL_DEVICE T min_nan(T a, T b) { return __hmin_nan(a, b); }
+
 // Codegen restricts T to the SDK's half2/mt_bfloat162 types. Preserve SDK
 // rounding, fused FMA, NaN and signed-zero behavior; do not scalarize here.
 template <typename T> TL_DEVICE T add2(T a, T b) { return __hadd2(a, b); }

@@ -1,0 +1,274 @@
+import inspect
+
+import pytest
+import torch
+
+import tilelang
+import tilelang.language as T
+import tilelang.language.reduce_op as common_reduce
+import tilelang.musa.language as M
+import tilelang.testing
+from tilelang import tvm
+from tvm import tirx
+
+
+_OPS = ("reduce_max", "reduce_min", "reduce_absmax")
+_DTYPES = ("float16", "bfloat16")
+_TARGET = {"kind": "musa", "arch": "mp_31"}
+_ROWS = 8
+
+
+def _lower(func):
+    target = tvm.target.Target(_TARGET)
+    with target:
+        artifact = tilelang.lower(func, target=target, enable_device_compile=False)
+
+    def check(node):
+        if isinstance(node, tirx.Call) and isinstance(node.op, tvm.ir.Op):
+            assert node.op.name not in {"tl.max_nan", "tl.min_nan", "tl.max2_nan", "tl.min2_nan"}
+
+    for function in artifact.device_mod.functions.values():
+        tirx.stmt_functor.post_order_visit(function.body, check)
+    return artifact.kernel_source
+
+
+def _kernel(name, dtype="float16", scope="warp", clear=True, nan_propagate=None, batch=1, annotations=None, common=False):
+    operation = getattr(common_reduce if common else T, name)
+    kwargs = {"annotations": annotations} if nan_propagate is None else {"annotations": annotations, "nan_propagate": nan_propagate}
+    threads = 32 if scope == "warp" else 128
+    columns = 8 if scope == "local" else threads * 4
+    shape = (threads, _ROWS, columns) if scope == "local" else (_ROWS, columns)
+    out_shape = (threads, _ROWS) if scope == "local" else (_ROWS,)
+
+    @T.prim_func
+    def kernel(a: T.Tensor(shape, dtype), seed: T.Tensor((_ROWS,), dtype), out: T.Tensor(out_shape, dtype)):
+        with T.Kernel(1, threads=threads):
+            tx = T.get_thread_binding()
+            if scope == "local":
+                values = T.alloc_local((_ROWS, columns), dtype)
+                result = T.alloc_local((_ROWS,), dtype)
+                for i in T.serial(_ROWS):
+                    for j in T.serial(columns):
+                        values[i, j] = a[tx, i, j]
+                    if not clear:
+                        result[i] = seed[i]
+                operation(values, result, dim=-1, clear=clear, batch=batch, **kwargs)
+                for i in T.serial(_ROWS):
+                    out[tx, i] = result[i]
+            else:
+                values = T.alloc_fragment((_ROWS, columns), dtype)
+                result = T.alloc_fragment((_ROWS,), dtype)
+                T.annotate_layout(
+                    {
+                        values: T.Fragment(values.shape, forward_fn=lambda i, j: (j % threads, i * (columns // threads) + j // threads)),
+                        result: T.Fragment(result.shape, forward_fn=lambda i, rep: (rep, i), replicate=threads),
+                    }
+                )
+                T.copy(a, values)
+                if not clear:
+                    T.copy(seed, result)
+                operation(values, result, dim=-1, clear=clear, batch=batch, **kwargs)
+                T.copy(result, out)
+
+    return kernel, columns
+
+
+def _values(dtype, columns):
+    values = (torch.arange(_ROWS * columns).reshape(_ROWS, columns) % 17 - 8).to(getattr(torch, dtype))
+    values[1, 0] = float("nan")
+    values[2, -1] = float("nan")
+    values[3, min(33, columns // 2)] = float("nan")
+    values[4] = float("nan")
+    values[5, 0], values[5, -1] = float("inf"), -float("inf")
+    values[6] = 0.0
+    values[6, ::2] = -0.0
+    minimum_subnormal = 2**-24 if dtype == "float16" else 2**-133
+    values[7] = minimum_subnormal
+    values[7, ::2] = -minimum_subnormal
+    seed = torch.tensor([float("nan"), 9, 10, -float("inf"), 11, float("inf"), -0.0, 15], dtype=getattr(torch, dtype))
+    return values, seed
+
+
+def _expected(name, values, seed, clear):
+    reduced = values.abs() if name == "reduce_absmax" else values
+    reduced = reduced.amin(-1) if name == "reduce_min" else reduced.amax(-1)
+    if clear:
+        return reduced
+    return torch.minimum(seed, reduced) if name == "reduce_min" else torch.maximum(seed, reduced)
+
+
+def _run(func, name, dtype, scope, clear, columns):
+    values, seed = _values(dtype, columns)
+    expected = _expected(name, values, seed, clear)
+    if scope == "local":
+        values = values.unsqueeze(0).repeat(128, 1, 1)
+        expected = expected.unsqueeze(0).repeat(128, 1)
+    compiled = tilelang.compile(func, out_idx=[2], target=_TARGET, execution_backend="tvm_ffi")
+    actual = compiled(values.to("musa"), seed.to("musa"))
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0, equal_nan=True)
+
+
+def _reduce_calls(func):
+    calls = []
+
+    def collect(node):
+        if isinstance(node, tirx.Call) and isinstance(node.op, tvm.ir.Op) and node.op.name == "tl.tileop.reduce":
+            calls.append(node)
+
+    tirx.stmt_functor.post_order_visit(func.body, collect)
+    return calls
+
+
+@tilelang.testing.requires_musa
+def test_reduce_nan_musa_exports():
+    for name in _OPS:
+        assert getattr(T, name) is getattr(M, name)
+        assert getattr(T, name) is not getattr(common_reduce, name)
+        assert name in M.__all__
+        assert "nan_propagate" not in inspect.signature(getattr(common_reduce, name)).parameters
+
+
+@pytest.mark.parametrize("name", _OPS)
+@pytest.mark.parametrize(
+    "flag,annotation,enabled",
+    [(None, None, False), (False, None, False), (True, None, True), (True, False, False), (False, True, True)],
+)
+@tilelang.testing.requires_musa
+def test_reduce_nan_annotations_and_precedence(name, flag, annotation, enabled):
+    annotations = None if annotation is None else {"nan_propagate": annotation}
+    saved = None if annotations is None else dict(annotations)
+    func, _ = _kernel(name, nan_propagate=flag, annotations=annotations)
+    calls = _reduce_calls(func)
+    assert len(calls) == 1
+    assert bool(calls[0].annotations.get("nan_propagate", False)) is enabled
+    source = _lower(func)
+    assert ("OpNan" in source) is enabled
+    assert annotations == saved
+    assert bool(calls[0].annotations.get("nan_propagate", False)) is enabled
+
+
+@pytest.mark.parametrize("name", _OPS)
+@pytest.mark.parametrize("value", [1, "true", None, tirx.IntImm("bool", 1), tirx.Var("flag", "bool")])
+@tilelang.testing.requires_musa
+def test_reduce_nan_rejects_non_bool_keyword(name, value):
+    buffer = tirx.decl_buffer((8, 8), "float16", scope="local")
+    out = tirx.decl_buffer((8,), "float16", scope="local")
+    with pytest.raises(TypeError, match="nan_propagate must be bool"):
+        getattr(T, name)(buffer, out, nan_propagate=value)
+
+
+@pytest.mark.parametrize("name", _OPS)
+@pytest.mark.parametrize("dtype", ["float32", "float64", "int32"])
+@tilelang.testing.requires_musa
+def test_reduce_nan_rejects_unsupported_output(name, dtype):
+    with pytest.raises(Exception, match="requires float16 or bfloat16 output"):
+        _lower(_kernel(name, dtype=dtype, nan_propagate=True)[0])
+
+
+@pytest.mark.parametrize("name", _OPS)
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("scope", ["local", "warp", "block"])
+@pytest.mark.parametrize("clear", [False, True])
+@tilelang.testing.requires_musa
+def test_reduce_nan_codegen_and_values(name, dtype, scope, clear):
+    func, columns = _kernel(name, dtype, scope, clear, nan_propagate=True)
+    source = _lower(func)
+    comparison = "min_nan" if name == "reduce_min" else "max_nan"
+    assert f"tl::{comparison}(" in source
+    if scope == "local":
+        assert "tl::AllReduce<" not in source
+    else:
+        reducer = "MinOpNan" if name == "reduce_min" else "MaxOpNan"
+        threads = 32 if scope == "warp" else 128
+        assert f"tl::AllReduce<tl::{reducer}, {threads}," in source
+    _run(func, name, dtype, scope, clear, columns)
+
+
+@pytest.mark.parametrize("name", _OPS)
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("scope", ["warp", "block"])
+@tilelang.testing.requires_musa
+def test_reduce_nan_batched_allreduce(name, dtype, scope):
+    func, columns = _kernel(name, dtype, scope, nan_propagate=True, batch=2)
+    source = _lower(func)
+    assert "::run_batch(" in source
+    assert "OpNan" in source
+    _run(func, name, dtype, scope, True, columns)
+
+
+@pytest.mark.parametrize("name", _OPS)
+@pytest.mark.parametrize("scope", ["local", "warp", "block"])
+@tilelang.testing.requires_musa
+def test_reduce_nan_common_annotation_path(name, scope):
+    func, columns = _kernel(name, scope=scope, annotations={"nan_propagate": True}, common=True)
+    _run(func, name, "float16", scope, True, columns)
+
+
+@pytest.mark.parametrize("name", _OPS)
+@pytest.mark.parametrize("dtype", _DTYPES)
+@tilelang.testing.requires_musa
+def test_reduce_nan_default_and_explicit_false_unchanged(name, dtype):
+    source_default = _lower(_kernel(name, dtype)[0])
+    source_false = _lower(_kernel(name, dtype, nan_propagate=False)[0])
+    source_common = _lower(_kernel(name, dtype, common=True)[0])
+    assert source_default == source_false == source_common
+    assert "_nan(" not in source_default and "OpNan" not in source_default
+    values, seed = _values(dtype, 128)
+    results = []
+    for common in (False, True):
+        func, _ = _kernel(name, dtype, common=common)
+        compiled = tilelang.compile(func, out_idx=[2], target=_TARGET, execution_backend="tvm_ffi")
+        results.append(compiled(values.to("musa"), seed.to("musa")).cpu())
+    torch.testing.assert_close(results[0].view(torch.int16), results[1].view(torch.int16), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("name", ["max_nan", "min_nan"])
+@pytest.mark.parametrize("dtype", _DTYPES)
+@tilelang.testing.requires_musa
+def test_reduce_nan_comparison_bits_match_sdk(name, dtype):
+    scalar = "half" if dtype == "float16" else "mt_bfloat16"
+    sdk = "__hmax_nan" if name == "max_nan" else "__hmin_nan"
+    native = f"""
+#include <musa_fp16.h>
+#include <musa_bf16.h>
+__device__ __forceinline__ void sdk_nan_compare(
+    const void *a, const void *b, void *out, int tx) {{
+  static_cast<{scalar} *>(out)[tx] = {sdk}(
+      static_cast<const {scalar} *>(a)[tx], static_cast<const {scalar} *>(b)[tx]);
+}}
+"""
+
+    @T.prim_func
+    def kernel(a: T.Tensor((128,), dtype), b: T.Tensor((128,), dtype), out: T.Tensor((128,), dtype), ref: T.Tensor((128,), dtype)):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding()
+            T.import_source(native)
+            out[tx] = tirx.call_pure_extern(dtype, "tl::" + name, a[tx], b[tx])
+            T.call_extern("handle", "sdk_nan_compare", a.data, b.data, ref.data, tx)
+
+    patterns = (
+        [0, 0x8000, 0x7E11, 0xFE23, 0x7C00, 0xFC00, 1, 0x8001, 0x3FF, 0x400, 0x3C00, 0xBC00]
+        if dtype == "float16"
+        else [0, 0x8000, 0x7FC1, 0xFFC3, 0x7F80, 0xFF80, 1, 0x8001, 0x7F, 0x80, 0x3F80, 0xBF80]
+    )
+    bits = torch.tensor([value if value < 0x8000 else value - 0x10000 for value in patterns], dtype=torch.int16)
+    a = bits.repeat(11)[:128].view(getattr(torch, dtype)).to("musa")
+    b = bits.roll(1).repeat(11)[:128].view(getattr(torch, dtype)).to("musa")
+    compiled = tilelang.compile(kernel, out_idx=[2, 3], target=_TARGET, execution_backend="tvm_ffi")
+    actual, expected = compiled(a, b)
+    torch.testing.assert_close(actual.cpu().view(torch.int16), expected.cpu().view(torch.int16), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("value", [float("inf"), -float("inf"), float("nan")])
+@tilelang.testing.requires_musa
+def test_reduce_nan_bfloat16_nonfinite_literals(value):
+    @T.prim_func
+    def kernel(out: T.Tensor((128,), T.bfloat16)):
+        with T.Kernel(1, threads=128):
+            out[T.get_thread_binding()] = tirx.FloatImm("bfloat16", value)
+
+    source = _lower(kernel)
+    assert "MUSART_" in source
+    assert "inff" not in source and "nanf" not in source
+    compiled = tilelang.compile(kernel, out_idx=[0], target=_TARGET, execution_backend="tvm_ffi")
+    torch.testing.assert_close(compiled().cpu(), torch.full((128,), value, dtype=torch.bfloat16), atol=0, rtol=0, equal_nan=True)

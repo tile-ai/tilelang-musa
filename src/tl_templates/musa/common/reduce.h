@@ -1,6 +1,7 @@
 #pragma once
 
 #include "intrin.h"
+#include "math.h"
 
 #include <cstdint>
 #include <type_traits>
@@ -67,6 +68,20 @@ struct MinOp {
   }
 #endif
 };
+
+#if defined(TL_MUSA_ENABLE_FP16) || defined(TL_MUSA_ENABLE_BF16)
+struct MaxOpNan {
+  template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
+    return tl::max_nan(x, y);
+  }
+};
+
+struct MinOpNan {
+  template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
+    return tl::min_nan(x, y);
+  }
+};
+#endif
 
 struct BitAndOp {
   template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {

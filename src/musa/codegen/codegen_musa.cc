@@ -1194,7 +1194,8 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
     need_fast_divmod_h_ = true;
   }
   if (global_symbol == "tl::RoundTiesAwayFromZero" ||
-      global_symbol == "RoundTiesAwayFromZero") {
+      global_symbol == "RoundTiesAwayFromZero" ||
+      global_symbol == "tl::max_nan" || global_symbol == "tl::min_nan") {
     need_math_h_ = true;
   }
   if (global_symbol == "debug_print_var" ||
@@ -2690,9 +2691,9 @@ inline void PrintConst(const FloatImmNode *op, std::ostream &os,
                        CodeGenMUSA *p) { // NOLINT(*)
   // Type code is kBFloat
   if (op->dtype.is_bfloat16()) {
-    os << "__float2bfloat16_rn";
-    os << '(' << std::hexfloat << op->value << 'f';
-    os << "/*" << std::scientific << op->value << "*/";
+    os << "__float2bfloat16_rn(";
+    FloatImm const_f32 = FloatImm(DataType::Float(32), op->value);
+    PrintConst(const_f32.get(), os, p);
     os << ')';
     return;
   }

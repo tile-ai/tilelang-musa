@@ -7,6 +7,8 @@
 
 #include "backend/common/target_utils.h"
 
+#include <tvm/tirx/stmt_functor.h>
+
 #include <sstream>
 
 namespace tvm {
@@ -15,6 +17,54 @@ namespace tl {
 using namespace tirx;
 
 namespace musa {
+
+// Reuse common reduce layout/workspace/synchronization without constructing
+// its NaN intrinsics, which are currently owned by CUDA. Only rewrite the
+// statements of the NaN-enabled MUSA tile op, not arbitrary user IR.
+class NanReduceRewriter : public StmtExprMutator {
+  PrimExpr VisitExpr_(const MaxNode *op) final {
+    PrimExpr a = VisitExpr(op->a), b = VisitExpr(op->b);
+    if (op->dtype.is_float16() || op->dtype.is_bfloat16()) {
+      return Call(op->dtype, builtin::call_pure_extern(),
+                  {StringImm("tl::max_nan"), a, b});
+    }
+    return Max(a, b);
+  }
+
+  PrimExpr VisitExpr_(const MinNode *op) final {
+    PrimExpr a = VisitExpr(op->a), b = VisitExpr(op->b);
+    if (op->dtype.is_float16() || op->dtype.is_bfloat16()) {
+      return Call(op->dtype, builtin::call_pure_extern(),
+                  {StringImm("tl::min_nan"), a, b});
+    }
+    return Min(a, b);
+  }
+
+  PrimExpr VisitExpr_(const CallNode *op) final {
+    PrimExpr result = StmtExprMutator::VisitExpr_(op);
+    const auto *call = result.as<CallNode>();
+    if (!call->op.same_as(builtin::call_extern()) || call->args.empty()) {
+      return result;
+    }
+    const auto *symbol = call->args[0].as<StringImmNode>();
+    if (!symbol) {
+      return result;
+    }
+    // AllReduce's template callee is a string in the shared lowerer. Change
+    // only its reducer type, retaining all thread/barrier/batch arguments.
+    std::string name = symbol->value;
+    for (const char *reducer : {"MaxOp", "MinOp"}) {
+      std::string prefix = std::string("tl::AllReduce<tl::") + reducer;
+      if (name.rfind(prefix + ",", 0) == 0) {
+        name.insert(prefix.size(), "Nan");
+        auto args = call->args;
+        args.Set(0, StringImm(name));
+        return Call(call->dtype, call->op, args, call->annotations, call->span);
+      }
+    }
+    return result;
+  }
+};
 
 void CheckSyncThreadsScope(int reducing_threads, PrimExpr all_threads) {
   if (reducing_threads <= 32) {
@@ -30,11 +80,79 @@ void CheckSyncThreadsScope(int reducing_threads, PrimExpr all_threads) {
 }
 
 struct Reduce : backend::ReduceLowerer<Reduce> {
+  static Stmt LowerLocalScalar(const ReduceOpNode &op,
+                               const LowerArgs &lower_args) {
+    // The common scalar local lowerer constructs SeqStmt({loop}) when
+    // clear=false, which TIR rejects. Keep this fix in the MUSA NaN path;
+    // do not alter ordinary reductions or add packed local lowering here.
+    ICHECK_EQ(op.batch, 1)
+        << "ReduceOp: local reduction does not support batch";
+    ICHECK_EQ(op.src->dtype, op.dst->dtype)
+        << "ReduceOp: local reduction requires matching src and dst dtypes";
+    const int src_dim = op.src->shape.size(), dst_dim = op.dst->shape.size();
+    ICHECK(op.dim >= 0 && op.dim < src_dim);
+    ICHECK(dst_dim == src_dim - 1 || dst_dim == src_dim);
+    auto remap = [&](const Buffer &buffer) {
+      auto it = lower_args.buffer_remap.find(buffer);
+      return it == lower_args.buffer_remap.end() ? buffer : (*it).second;
+    };
+    Buffer src = remap(op.src), dst = remap(op.dst);
+    Array<Var> dst_vars;
+    Array<PrimExpr> dst_indices, src_indices;
+    for (int i = 0; i < dst_dim; ++i) {
+      Var var("i" + std::to_string(i));
+      dst_vars.push_back(var);
+      dst_indices.push_back(var);
+    }
+    Var rv("rv");
+    for (int i = 0; i < src_dim; ++i) {
+      if (i == op.dim) {
+        src_indices.push_back(rv);
+      } else {
+        src_indices.push_back(
+            dst_vars[dst_dim == src_dim || i < op.dim ? i : i - 1]);
+      }
+    }
+    Array<Stmt> statements;
+    if (op.clear) {
+      statements.push_back(
+          BufferStore(dst, backend::reduce::MakeInitValue(op), dst_indices));
+    }
+    Stmt update = BufferStore(
+        dst,
+        backend::reduce::MakeReduce(op, 1, BufferLoad(dst, dst_indices),
+                                    BufferLoad(src, src_indices)),
+        dst_indices);
+    statements.push_back(For(rv, 0, op.src->shape[op.dim], ForKind::kUnrolled,
+                             update, std::nullopt));
+    Stmt body = SeqStmt::Flatten(statements);
+    for (int i = dst_dim - 1; i >= 0; --i) {
+      body = For(dst_vars[i], 0, op.dst->shape[i], ForKind::kUnrolled, body,
+                 std::nullopt);
+    }
+    return body;
+  }
+
+  static Stmt Lower(const ReduceOpNode &op, const LowerArgs &lower_args,
+                    arith::Analyzer *analyzer) {
+    if (!op.nan_propagate ||
+        !(op.type->IsMax() || op.type->IsMin() || op.type->IsAbsMax())) {
+      return backend::ReduceLowerer<Reduce>::Lower(op, lower_args, analyzer);
+    }
+    auto ordinary = make_object<ReduceOpNode>(op);
+    ordinary->nan_propagate = false;
+    if (IsLocalBuffer(op.src) && IsLocalBuffer(op.dst, /*allow_var=*/true)) {
+      return NanReduceRewriter()(LowerLocalScalar(*ordinary, lower_args));
+    }
+    return NanReduceRewriter()(
+        backend::ReduceLowerer<Reduce>::Lower(*ordinary, lower_args, analyzer));
+  }
+
   static bool AllReduceNeedsWorkspace(int reducing_threads, int, Target) {
     return reducing_threads > 32;
   }
 
-  static bool SupportsFp16Bf16NanReduce(Target) { return false; }
+  static bool SupportsFp16Bf16NanReduce(Target) { return true; }
 
   static int GetPreferredVectorizedSize(const ReduceOpNode &, Target) {
     return 1;
