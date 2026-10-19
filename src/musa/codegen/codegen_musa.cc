@@ -573,7 +573,12 @@ void CodeGenMUSA::VisitStmt_(const tirx::ForNode *op) {
   ICHECK(is_const_int(op->min, 0));
   if (op->kind == tirx::ForKind::kUnrolled) {
     PrintIndent();
-    stream << "#pragma unroll\n";
+    stream << "#pragma unroll";
+    if (auto it = unroll_factors_.find(op->loop_var.get());
+        it != unroll_factors_.end()) {
+      stream << " " << it->second;
+    }
+    stream << "\n";
   }
   CodeGenC::VisitStmt_(op);
 }
@@ -2361,6 +2366,27 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
 }
 
 void CodeGenMUSA::VisitStmt_(const AttrStmtNode *op) {
+  if (op->attr_key == "pragma_unroll_factor") {
+    const auto *factor = op->value.as<IntImmNode>();
+    const auto *loop_var = op->node.as<VarNode>();
+    ICHECK(factor && !op->value.dtype().is_bool() && factor->value > 0)
+        << "MUSA pragma_unroll_factor must be a positive integer constant";
+    ICHECK(loop_var)
+        << "MUSA pragma_unroll_factor must annotate a loop variable";
+    std::optional<int64_t> previous;
+    if (auto it = unroll_factors_.find(loop_var); it != unroll_factors_.end()) {
+      previous = it->second;
+    }
+    unroll_factors_[loop_var] = factor->value;
+    VisitStmt(op->body);
+    // A hint belongs to its attribute scope, not to subsequent loops/functions.
+    if (previous.has_value()) {
+      unroll_factors_[loop_var] = previous.value();
+    } else {
+      unroll_factors_.erase(loop_var);
+    }
+    return;
+  }
   if (op->attr_key == s_tir::attr::fragment_shape) {
     const VarNode *buffer = op->node.as<VarNode>();
     const StringImmNode *shape_str = op->value.as<StringImmNode>();

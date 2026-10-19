@@ -44,6 +44,7 @@ from tilelang.language.math_intrinsics import (  # noqa: F401
 )
 
 from .kernel import Kernel  # noqa: F401
+from .loop import Unroll, unroll  # noqa: F401
 from .builtin import *  # noqa: F401,F403
 from .builtin import __all__ as _BUILTIN_ALL
 from .print import *  # noqa: F401,F403
@@ -61,6 +62,8 @@ from .robust import __all__ as _ROBUST_ALL
 
 _MUSA_API_ALL = (
     "Kernel",
+    "Unroll",
+    "unroll",
     "__cos",
     "__exp",
     "__exp10",

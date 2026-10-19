@@ -160,6 +160,7 @@ private:
 
   std::unordered_map<const VarNode *, std::string> fragment_shapes;
   std::unordered_map<const VarNode *, std::string> fragment_layouts;
+  std::unordered_map<const VarNode *, int64_t> unroll_factors_;
   friend void PrintConst(const FloatImmNode *op, std::ostream &os,
                          CodeGenMUSA *p);
   void PrintWmmaScope(const std::string &scope, DataType t,
