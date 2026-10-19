@@ -874,6 +874,22 @@ void CodeGenMUSA::PrintVecConstructor(DataType t, std::ostream &os) {
 void CodeGenMUSA::PrintVecBinaryOp(const std::string &op, DataType t,
                                    PrimExpr lhs, PrimExpr rhs,
                                    std::ostream &os) { // NOLINT(*)
+  // Map only existing x2 arithmetic. Keep vectorization, wider vectors and
+  // multiply-add contraction on their current paths.
+  if (t.lanes() == 2 && lhs.dtype() == t && rhs.dtype() == t &&
+      (t.is_float16() || t.is_bfloat16() || (t.is_float() && t.bits() == 32))) {
+    const char *name = op == "+"   ? "add2"
+                       : op == "-" ? "sub2"
+                       : op == "*" ? "mul2"
+                                   : nullptr;
+    if (name != nullptr) {
+      need_math_h_ = true;
+      os << "tl::" << name << "(" << PrintExpr(lhs) << ", " << PrintExpr(rhs)
+         << ")";
+      return;
+    }
+  }
+
   // Declare the result.
   std::string sret = name_supply_->FreshName("_");
   this->PrintIndent();

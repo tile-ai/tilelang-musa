@@ -314,7 +314,7 @@ def test_fp32_packed_coexists_with_fp16_bf16_and_scalar_math():
 
 
 @tilelang.testing.requires_musa
-def test_ordinary_fp32_vector_add_is_unchanged():
+def test_ordinary_fp32_vector_add_uses_packed_helper():
     @T.prim_func
     def kernel(a: T.Tensor((256,), T.float32), b: T.Tensor((256,), T.float32), out: T.Tensor((256,), T.float32)):
         with T.Kernel(1, threads=128):
@@ -324,7 +324,8 @@ def test_ordinary_fp32_vector_add_is_unchanged():
 
     source = _lower(kernel)
     assert "#include <tl_templates/musa/mp31/math.h>" not in source
-    assert "tl::add2" not in source
+    assert source.count("#include <tl_templates/musa/common/math.h>") == 1
+    assert source.count("tl::add2(") == 1
     a, b, _ = _inputs()
     _assert_bits(_compile(kernel, out_idx=(2,))(a.to("musa"), b.to("musa")), a + b)
 
