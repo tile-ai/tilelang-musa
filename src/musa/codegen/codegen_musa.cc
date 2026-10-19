@@ -874,9 +874,10 @@ void CodeGenMUSA::PrintVecConstructor(DataType t, std::ostream &os) {
 void CodeGenMUSA::PrintVecBinaryOp(const std::string &op, DataType t,
                                    PrimExpr lhs, PrimExpr rhs,
                                    std::ostream &os) { // NOLINT(*)
-  // Map only existing x2 arithmetic. Keep vectorization, wider vectors and
-  // multiply-add contraction on their current paths.
-  if (t.lanes() == 2 && lhs.dtype() == t && rhs.dtype() == t &&
+  // Consume existing x2/x4/x8 arithmetic without changing vectorization or
+  // introducing multiply-add contraction.
+  if ((t.lanes() == 2 || t.lanes() == 4 || t.lanes() == 8) &&
+      lhs.dtype() == t && rhs.dtype() == t &&
       (t.is_float16() || t.is_bfloat16() || (t.is_float() && t.bits() == 32))) {
     const char *name = op == "+"   ? "add2"
                        : op == "-" ? "sub2"
@@ -884,8 +885,61 @@ void CodeGenMUSA::PrintVecBinaryOp(const std::string &op, DataType t,
                                    : nullptr;
     if (name != nullptr) {
       need_math_h_ = true;
-      os << "tl::" << name << "(" << PrintExpr(lhs) << ", " << PrintExpr(rhs)
-         << ")";
+      if (t.lanes() == 2) {
+        os << "tl::" << name << "(" << PrintExpr(lhs) << ", " << PrintExpr(rhs)
+           << ")";
+        return;
+      }
+
+      std::string result = name_supply_->FreshName("packed_result");
+      PrintIndent();
+      PrintType(t, stream);
+      stream << ' ' << result << ";\n";
+      int scope = BeginScope();
+      {
+        // Evaluate each operand once. Bit copies handle both SDK structs and
+        // integer-backed wide vectors without numeric casts or type punning.
+        std::string a_pairs = name_supply_->FreshName("packed_a");
+        std::string b_pairs = name_supply_->FreshName("packed_b");
+        const int pairs = t.lanes() / 2;
+        PrintIndent();
+        PrintType(t.with_lanes(2), stream);
+        stream << ' ' << a_pairs << '[' << pairs << "], " << b_pairs << '['
+               << pairs << "];\n";
+        PrintIndent();
+        stream << "static_assert(sizeof(" << a_pairs << ") == sizeof(" << result
+               << "));\n";
+        auto unpack = [&](PrimExpr value, const std::string &dst) {
+          if (const auto *broadcast = value.as<BroadcastNode>()) {
+            // Construct x2 directly: wide storage types (e.g. ulonglong4)
+            // do not have one constructor argument per logical lane.
+            DataType pair_type = t.with_lanes(2);
+            std::string pair =
+                SSAGetID(PrintExpr(Broadcast(broadcast->value, 2)), pair_type);
+            for (int i = 0; i < pairs; ++i) {
+              PrintIndent();
+              stream << dst << '[' << i << "] = " << pair << ";\n";
+            }
+          } else {
+            std::string src = SSAGetID(PrintExpr(value), t);
+            PrintIndent();
+            stream << "__builtin_memcpy(" << dst << ", &(" << src
+                   << "), sizeof(" << dst << "));\n";
+          }
+        };
+        unpack(lhs, a_pairs);
+        unpack(rhs, b_pairs);
+        for (int i = 0; i < pairs; ++i) {
+          PrintIndent();
+          stream << a_pairs << '[' << i << "] = tl::" << name << '(' << a_pairs
+                 << '[' << i << "], " << b_pairs << '[' << i << "]);\n";
+        }
+        PrintIndent();
+        stream << "__builtin_memcpy(&" << result << ", " << a_pairs
+               << ", sizeof(" << result << "));\n";
+      }
+      EndScope(scope);
+      os << result;
       return;
     }
   }

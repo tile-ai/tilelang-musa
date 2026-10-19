@@ -70,29 +70,39 @@ def _check_packed_source(source, name):
 
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("name", _OPS)
+@pytest.mark.parametrize("lanes", [2, 4, 8])
 @pytest.mark.parametrize("form", ["ramp", "vectorized", "parallel"])
 @tilelang.testing.requires_musa
-def test_auto_packed_x2_codegen_and_values(dtype, name, form):
-    func = _kernel(name, dtype, form)
-    _check_packed_source(_lower(func), name)
-    a, b = _inputs(dtype)
+def test_auto_packed_codegen_and_values(dtype, name, lanes, form):
+    func = _kernel(name, dtype, form, lanes=lanes)
+    source = _lower(func)
+    _check_packed_source(source, name)
+    calls = source.count("tl::" + name + "2(")
+    if form == "ramp":
+        assert calls == lanes // 2
+    else:
+        # Existing vectorization may keep a loop over smaller vectors, e.g.
+        # two float32x4 iterations for vectorized(8). Do not change that policy.
+        assert 1 <= calls <= lanes // 2
+    a, b = _inputs(dtype, size=128 * lanes)
     actual = _compile(func)(a.to("musa"), b.to("musa"))
     expected = _OPS[name](a.double(), b.double()).to(a.dtype)
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("lanes", [2, 4, 8])
 @pytest.mark.parametrize("blocks,threads", [(1, 32), (3, 128)])
 @tilelang.testing.requires_musa
-def test_auto_packed_x2_multiple_blocks(dtype, blocks, threads):
-    size = blocks * threads * 2
+def test_auto_packed_multiple_blocks(dtype, lanes, blocks, threads):
+    size = blocks * threads * lanes
     a, b = _inputs(dtype, size)
-    func = _kernel("add", dtype, blocks=blocks, threads=threads)
+    func = _kernel("add", dtype, lanes=lanes, blocks=blocks, threads=threads)
     _check_packed_source(_lower(func), "add")
     _assert_bits(_compile(func)(a.to("musa"), b.to("musa")), (a.double() + b.double()).to(a.dtype))
 
 
-def _special_inputs(dtype):
+def _special_inputs(dtype, size=256):
     bits = {
         "float16": [0, 0x8000, 0x7E11, 0xFE23, 0x7C00, 0xFC00, 1, 0x8001, 0x03FF, 0x0400, 0x3C00, 0xBC00, 0x7BFF, 0xFBFF],
         "bfloat16": [0, 0x8000, 0x7FC1, 0xFFC3, 0x7F80, 0xFF80, 1, 0x8001, 0x007F, 0x0080, 0x3F80, 0xBF80, 0x7F7F, 0xFF7F],
@@ -115,29 +125,32 @@ def _special_inputs(dtype):
     }[dtype]
     width = 32 if dtype == "float32" else 16
     raw = torch.tensor([v if v < 1 << (width - 1) else v - (1 << width) for v in bits], dtype=getattr(torch, "int" + str(width)))
-    return [raw.roll(shift).repeat(19)[:256].view(getattr(torch, dtype)) for shift in (0, 1)]
+    return [raw.roll(shift).repeat((size + len(raw) - 1) // len(raw))[:size].view(getattr(torch, dtype)) for shift in (0, 1)]
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("name", _OPS)
+@pytest.mark.parametrize("lanes", [2, 4, 8])
 @tilelang.testing.requires_musa
-def test_auto_packed_x2_special_bits_match_explicit(dtype, name):
+def test_auto_packed_special_bits_match_explicit(dtype, name, lanes):
     explicit = getattr(T, name + "2")
+    size = 128 * lanes
 
     @T.prim_func
-    def reference(a: T.Tensor((256,), dtype), b: T.Tensor((256,), dtype), out: T.Tensor((256,), dtype)):
+    def reference(a: T.Tensor((size,), dtype), b: T.Tensor((size,), dtype), out: T.Tensor((size,), dtype)):
         with T.Kernel(1, threads=128):
-            idx = T.Ramp(T.get_thread_binding() * 2, 1, 2)
-            out[idx] = explicit(a[idx], b[idx])
+            for pair in T.serial(lanes // 2):
+                idx = T.Ramp(T.get_thread_binding() * lanes + pair * 2, 1, 2)
+                out[idx] = explicit(a[idx], b[idx])
 
     # Existing explicit-intrinsic tests independently compare these helpers
     # against the SDK. Here verify automatic mapping preserves the same bits.
-    inputs = [v.to("musa") for v in _special_inputs(dtype)]
-    _assert_bits(_compile(_kernel(name, dtype))(*inputs), _compile(reference)(*inputs))
+    inputs = [v.to("musa") for v in _special_inputs(dtype, size)]
+    _assert_bits(_compile(_kernel(name, dtype, lanes=lanes))(*inputs), _compile(reference)(*inputs))
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("lanes", [1, 4, 8])
+@pytest.mark.parametrize("lanes", [1])
 @pytest.mark.parametrize("name", _OPS)
 @tilelang.testing.requires_musa
 def test_auto_packed_leaves_other_widths_unchanged(dtype, lanes, name):
@@ -258,3 +271,185 @@ def test_auto_packed_x2_predicated_store(dtype, flag):
     if flag:
         expected.reshape(128, 2)[::2] = (a.double() + b.double()).to(a.dtype).reshape(128, 2)[::2]
     _assert_bits(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("lanes", [4, 8])
+@tilelang.testing.requires_musa
+def test_auto_packed_wide_nested_arithmetic_and_broadcast(dtype, lanes):
+    size = 128 * lanes
+
+    @T.prim_func
+    def kernel(a: T.Tensor((size,), dtype), b: T.Tensor((size,), dtype), out: T.Tensor((size,), dtype)):
+        with T.Kernel(1, threads=128):
+            idx = T.Ramp(T.get_thread_binding() * lanes, 1, lanes)
+            out[idx] = (a[idx] + T.cast(1.5, dtype)) * b[idx] - a[idx]
+
+    @T.prim_func
+    def reference(a: T.Tensor((size,), dtype), b: T.Tensor((size,), dtype), out: T.Tensor((size,), dtype)):
+        with T.Kernel(1, threads=128):
+            for pair in T.serial(lanes // 2):
+                idx = T.Ramp(T.get_thread_binding() * lanes + pair * 2, 1, 2)
+                value = T.add2(a[idx], T.Broadcast(T.cast(1.5, dtype), 2))
+                out[idx] = T.sub2(T.mul2(value, b[idx]), a[idx])
+
+    source = _lower(kernel)
+    for name in _OPS:
+        _check_packed_source(source, name)
+        assert source.count("tl::" + name + "2(") == lanes // 2
+    a, b = _inputs(dtype, size)
+    _assert_bits(_compile(kernel)(a.to("musa"), b.to("musa")), _compile(reference)(a.to("musa"), b.to("musa")))
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("lanes", [4, 8])
+@tilelang.testing.requires_musa
+def test_auto_packed_wide_scalar_broadcast_on_both_sides(dtype, lanes):
+    size = 128 * lanes
+
+    @T.prim_func
+    def kernel(a: T.Tensor((size,), dtype), out: T.Tensor((6, size), dtype)):
+        with T.Kernel(1, threads=128):
+            idx = T.Ramp(T.get_thread_binding() * lanes, 1, lanes)
+            out[0, idx] = a[idx] + T.cast(1.5, dtype)
+            out[1, idx] = T.cast(1.5, dtype) + a[idx]
+            out[2, idx] = a[idx] - T.cast(1.5, dtype)
+            out[3, idx] = T.cast(1.5, dtype) - a[idx]
+            out[4, idx] = a[idx] * T.cast(1.5, dtype)
+            out[5, idx] = T.cast(1.5, dtype) * a[idx]
+
+    source = _lower(kernel)
+    for name in _OPS:
+        _check_packed_source(source, name)
+    a, _ = _inputs(dtype, size)
+    wide = a.double()
+    expected = torch.stack([wide + 1.5, 1.5 + wide, wide - 1.5, 1.5 - wide, wide * 1.5, 1.5 * wide]).to(a.dtype)
+    _assert_bits(_compile(kernel, out_idx=(1,))(a.to("musa")), expected)
+
+
+@pytest.mark.parametrize("dtype,lanes", [("int32", 4), ("int32", 8), ("float64", 4)])
+@pytest.mark.parametrize("name", _OPS)
+@tilelang.testing.requires_musa
+def test_auto_packed_wide_preserves_other_dtypes(dtype, lanes, name):
+    func = _kernel(name, dtype, lanes=lanes)
+    source = _lower(func)
+    assert "tl::" + name + "2(" not in source
+    a = torch.arange(128 * lanes).to(getattr(torch, dtype))
+    b = torch.full_like(a, 2)
+    torch.testing.assert_close(_compile(func)(a.to("musa"), b.to("musa")).cpu(), _OPS[name](a, b), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("name", _OPS)
+@tilelang.testing.requires_musa
+def test_auto_packed_wide_preserves_x6(dtype, name):
+    func = _kernel(name, dtype, lanes=6)
+    source = _lower(func)
+    assert "tl::" + name + "2(" not in source
+    a, b = _inputs(dtype, size=128 * 6)
+    torch.testing.assert_close(
+        _compile(func)(a.to("musa"), b.to("musa")).cpu(), _OPS[name](a.double(), b.double()).to(a.dtype), atol=0, rtol=0
+    )
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("lanes", [4, 8])
+@tilelang.testing.requires_musa
+def test_auto_packed_wide_does_not_introduce_fma(dtype, lanes):
+    size = 128 * lanes
+
+    @T.prim_func
+    def kernel(a: T.Tensor((size,), dtype), b: T.Tensor((size,), dtype), c: T.Tensor((size,), dtype), out: T.Tensor((size,), dtype)):
+        with T.Kernel(1, threads=128):
+            idx = T.Ramp(T.get_thread_binding() * lanes, 1, lanes)
+            out[idx] = a[idx] * b[idx] + c[idx]
+
+    @T.prim_func
+    def reference(a: T.Tensor((size,), dtype), b: T.Tensor((size,), dtype), c: T.Tensor((size,), dtype), out: T.Tensor((size,), dtype)):
+        with T.Kernel(1, threads=128):
+            for pair in T.serial(lanes // 2):
+                idx = T.Ramp(T.get_thread_binding() * lanes + pair * 2, 1, 2)
+                out[idx] = T.add2(T.mul2(a[idx], b[idx]), c[idx])
+
+    source = _lower(kernel)
+    for name in ("add", "mul"):
+        _check_packed_source(source, name)
+        assert source.count("tl::" + name + "2(") == lanes // 2
+    delta = 2 ** -{"float16": 10, "bfloat16": 7, "float32": 23}[dtype]
+    values = [torch.full((size,), v, dtype=getattr(torch, dtype), device="musa") for v in (1 + delta, 1 - delta, -1)]
+    # Preserve the SDK/compiler's composition, including native BF16 fusion;
+    # codegen itself must still emit separate add2 and mul2 calls.
+    _assert_bits(_compile(kernel, out_idx=(3,))(*values), _compile(reference, out_idx=(3,))(*values))
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("lanes", [4, 8])
+@pytest.mark.parametrize("flag", [0, 1])
+@tilelang.testing.requires_musa
+def test_auto_packed_wide_predicated_store(dtype, lanes, flag):
+    size = 128 * lanes
+
+    @T.prim_func
+    def kernel(a: T.Tensor((size,), dtype), b: T.Tensor((size,), dtype), out: T.Tensor((size,), dtype), enabled: T.int32):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding()
+            idx = T.Ramp(tx * lanes, 1, lanes)
+            if enabled != 0 and tx % 2 == 0:
+                out[idx] = a[idx] + b[idx]
+
+    _check_packed_source(_lower(kernel), "add")
+    a, b = _inputs(dtype, size)
+    actual = torch.full_like(a, -17, device="musa")
+    configs = {tilelang.PassConfigKey.TL_ENABLE_LOWER_LDGSTG_PREDICATED: True}
+    _compile(kernel, out_idx=(), configs=configs)(a.to("musa"), b.to("musa"), actual, flag)
+    expected = torch.full_like(a, -17)
+    if flag:
+        expected.reshape(128, lanes)[::2] = (a.double() + b.double()).to(a.dtype).reshape(128, lanes)[::2]
+    _assert_bits(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("lanes", [4])
+@tilelang.testing.requires_musa
+def test_auto_packed_wide_strided_input(dtype, lanes):
+    # Existing non-unit-stride gathers allow at most four lanes. This change
+    # does not extend load/store lowering; contiguous x8 is tested separately.
+    size = 128 * lanes
+
+    @T.prim_func
+    def kernel(a: T.Tensor((size * 2,), dtype), b: T.Tensor((size * 2,), dtype), out: T.Tensor((size,), dtype)):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding()
+            src = T.Ramp(tx * lanes * 2, 2, lanes)
+            dst = T.Ramp(tx * lanes, 1, lanes)
+            out[dst] = a[src] + b[src]
+
+    _check_packed_source(_lower(kernel), "add")
+    a, b = _inputs(dtype, size * 2)
+    _assert_bits(_compile(kernel)(a.to("musa"), b.to("musa")), (a[::2].double() + b[::2].double()).to(a.dtype))
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("lanes", [4, 8])
+@tilelang.testing.requires_musa
+def test_auto_packed_wide_reuses_operands_without_modifying_them(dtype, lanes):
+    size = 128 * lanes
+
+    @T.prim_func
+    def kernel(a: T.Tensor((size,), dtype), b: T.Tensor((size,), dtype), out: T.Tensor((3, size), dtype)):
+        with T.Kernel(1, threads=128):
+            idx = T.Ramp(T.get_thread_binding() * lanes, 1, lanes)
+            out[0, idx] = a[idx] + b[idx]
+            out[1, idx] = a[idx] - b[idx]
+            out[2, idx] = (a[idx] + b[idx]) * (a[idx] - b[idx])
+
+    source = _lower(kernel)
+    for name in _OPS:
+        _check_packed_source(source, name)
+    a = (torch.arange(size) % 8 - 4).to(getattr(torch, dtype))
+    b = torch.ones_like(a)
+    before_a, before_b = a.to("musa"), b.to("musa")
+    expected = torch.stack([a + b, a - b, (a + b) * (a - b)])
+    _assert_bits(_compile(kernel)(before_a, before_b), expected)
+    _assert_bits(before_a, a)
+    _assert_bits(before_b, b)
