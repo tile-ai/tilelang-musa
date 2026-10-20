@@ -818,6 +818,10 @@ TVM_DLL const Op &mvb_stage_index();
 
 namespace musa {
 
+// AttrStmt node is [global data var, inner, outer, chrnt, l2, volatile].
+// Retain hints until after cast decomposition and memory/layout legalization.
+static constexpr const char *kLsuCopyHints = "musa.lsu_copy_hints";
+
 TVM_DLL const Op &async_copy_commit_group();
 TVM_DLL const Op &async_copy_wait_group();
 TVM_DLL const Op &fma4();

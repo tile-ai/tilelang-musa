@@ -8,6 +8,11 @@ def LowerLDGSTG():
     return _ffi_api.LowerLDGSTG()  # type: ignore
 
 
+def LowerLSUCopyHints():
+    """Bind copy cache hints to global reads after cast/layout legalization."""
+    return _ffi_api.LowerLSUCopyHints()  # type: ignore
+
+
 def LowerRobustCopy():
     """Lower robust source reads and prepare host-evaluable descriptors."""
     return _ffi_api.LowerRobustCopy()  # type: ignore
@@ -40,6 +45,7 @@ def LowerPartialThreadSync():
 
 __all__ = [
     "LowerLDGSTG",
+    "LowerLSUCopyHints",
     "LowerRobustCopy",
     "LowerFastDivmod",
     "LowerTMEIntrin",

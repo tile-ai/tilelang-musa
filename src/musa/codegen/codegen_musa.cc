@@ -2083,23 +2083,48 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
              op->op.same_as(tl::musa::lsu_ld_volatile_cache_hint())) {
     ICHECK_EQ(op->args.size(), 5U);
     const auto *load = op->args[0].as<BufferLoadNode>();
-    ICHECK(load && load->dtype.is_scalar() && load->indices.size() == 1U)
-        << "T.lsu_ld_cache_hint requires a scalar, flattened BufferLoad";
+    ICHECK(load && load->indices.size() == 1U)
+        << "T.lsu_ld_cache_hint requires a flattened BufferLoad";
     ICHECK_EQ(load->buffer.scope(), "global")
         << "T.lsu_ld_cache_hint requires global memory";
     need_mp31_builtin_h_ = true;
-    os << "tl::lsu_ld_cache_hint<";
+    std::ostringstream helper;
+    helper << "tl::lsu_ld_cache_hint<";
     constexpr int limits[] = {5, 3, 1, 1};
     for (size_t i = 1; i < 5; ++i) {
       const auto *hint = op->args[i].as<IntImmNode>();
       ICHECK(hint && hint->value >= 0 && hint->value <= limits[i - 1])
           << "T.lsu_ld_cache_hint policy fields must be valid immediates";
-      os << hint->value << ", ";
+      helper << hint->value << ", ";
     }
     bool is_volatile =
         op->op.same_as(tl::musa::lsu_ld_volatile_cache_hint());
-    os << (is_volatile ? "true" : "false") << ">(&("
-       << GetBufferRef(op->dtype, load->buffer.get(), load->indices[0]) << "))";
+    helper << (is_volatile ? "true" : "false") << ">";
+    auto scalar_load = [&](PrimExpr index) {
+      return helper.str() + "(&(" +
+             GetBufferRef(op->dtype.element_of(), load->buffer.get(), index) +
+             "))";
+    };
+    if (op->dtype.is_scalar()) {
+      os << scalar_load(load->indices[0]);
+    } else {
+      // The SDK binding is scalar. Preserve the existing copy's vectorized
+      // stores and emit one hinted read per logical lane, with no numeric cast.
+      std::string result = name_supply_->FreshName("lsu_result");
+      PrintIndent();
+      PrintType(op->dtype, stream);
+      stream << ' ' << result << ";\n";
+      int scope = BeginScope();
+      for (int i = 0; i < op->dtype.lanes(); ++i) {
+        PrimExpr index = load->indices[0];
+        if (!index.dtype().is_scalar()) {
+          index = arith::Analyzer().Simplify(Shuffle::ExtractElement(index, i));
+        }
+        PrintVecElemStore(result, op->dtype, i, scalar_load(index));
+      }
+      EndScope(scope);
+      os << result;
+    }
   } else if (op->op.same_as(tl::ldg32()) || op->op.same_as(tl::ldg64()) ||
              op->op.same_as(tl::ldg128()) || op->op.same_as(tl::ldg256())) {
     need_ldg_stg_h_ = true;

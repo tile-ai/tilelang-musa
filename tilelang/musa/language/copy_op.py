@@ -10,9 +10,12 @@ from tilelang._typing import BufferLikeType
 from tilelang.language.copy_op import async_copy as _common_async_copy, copy as _common_copy, tma_copy as _common_tma_copy
 from tilelang.language.frame import has_let_value, get_let_value
 
+from .builtin import _LSU_CHRNT, _LSU_INNER_PERSISTENCE, _LSU_L2_POLICY, _LSU_OUTER_PERSISTENCE, _normalize_lsu_hint
+
 __all__ = ["copy", "async_copy", "tma_copy"]
 
 CachePolicy = Literal["cache_none", "cache_once", "cache_normal", "cache_persist"]
+LsuInnerCachePolicy = Literal["cache_none", "cache_once", "cache_normal", "cache_persist", "no_override", "last_use"]
 _CACHE_POLICY_IDS = {"cache_none": 0, "cache_once": 1, "cache_normal": 2, "cache_persist": 3}
 
 
@@ -58,6 +61,38 @@ def _annotate_robust_source(
             ann["musa.scalar_robust_copy"] = True
 
 
+def _annotate_lsu_cache(ann: dict, inner, outer, chrnt, l2, is_volatile) -> bool:
+    inner = ann.get("inner_cache_policy", inner)
+    outer = ann.get("outer_cache_policy", outer)
+    chrnt = ann.get("lsu_chrnt", ann.get("chrnt", chrnt))
+    l2 = ann.get("lsu_l2", ann.get("l2", l2))
+    is_volatile = ann.get("lsu_volatile", ann.get("is_volatile", is_volatile))
+    flag = ann.get("lsu_cache_hint", False)
+    if isinstance(flag, tirx.IntImm):
+        flag = int(flag)
+    if not isinstance(flag, (int, bool)) or flag not in (0, 1):
+        raise ValueError("lsu_cache_hint must be a boolean immediate")
+    if isinstance(inner, tirx.StringImm):
+        inner = inner.value
+    if isinstance(inner, tirx.IntImm):
+        inner = int(inner)
+    lsu_only_inner = isinstance(inner, (str, int)) and inner in ("no_override", "last_use", 4, 5)
+    lsu_mode = bool(flag) or chrnt is not None or l2 is not None or is_volatile is not None or lsu_only_inner
+    if not lsu_mode:
+        return False
+    if isinstance(is_volatile, tirx.IntImm) and int(is_volatile) in (0, 1):
+        is_volatile = bool(int(is_volatile))
+    if is_volatile is not None and not isinstance(is_volatile, bool):
+        raise TypeError("is_volatile must be bool")
+    ann["lsu_cache_hint"] = True
+    ann["inner_cache_policy"] = _normalize_lsu_hint(4 if inner is None else inner, "inner_cache_policy", _LSU_INNER_PERSISTENCE, 5)
+    ann["outer_cache_policy"] = _normalize_lsu_hint(2 if outer is None else outer, "outer_cache_policy", _LSU_OUTER_PERSISTENCE, 3)
+    ann["lsu_chrnt"] = _normalize_lsu_hint(0 if chrnt is None else chrnt, "chrnt", _LSU_CHRNT, 1)
+    ann["lsu_l2"] = _normalize_lsu_hint(0 if l2 is None else l2, "l2", _LSU_L2_POLICY, 1)
+    ann["lsu_volatile"] = bool(is_volatile)
+    return True
+
+
 def copy(
     src: BufferLikeType,
     dst: BufferLikeType,
@@ -66,8 +101,11 @@ def copy(
     disable_tma: bool = False,
     prefer_instruction: str | None = None,
     src_robust_desc: tirx.PrimExpr | None = None,
-    inner_cache_policy: CachePolicy | int | None = None,
+    inner_cache_policy: LsuInnerCachePolicy | int | None = None,
     outer_cache_policy: CachePolicy | int | None = None,
+    chrnt: str | int | None = None,
+    l2: str | int | None = None,
+    is_volatile: bool | None = None,
     annotations: dict | None = None,
     loop_layout: Any | None = None,
 ) -> tirx.PrimExpr | tirx.Stmt:
@@ -85,6 +123,13 @@ def copy(
     ``inner_cache_policy`` and ``outer_cache_policy`` select MP31 TME cache
     hints and require a TME copy. Omitted policies use ``cache_normal``.
     Annotation values take precedence over the corresponding keywords.
+
+    Supplying ``chrnt``, ``l2`` or ``is_volatile`` (even False), selecting
+    inner ``no_override``/``last_use``, or setting annotation
+    ``lsu_cache_hint=True`` selects synchronous MP31 LSU loads instead.
+    LSU defaults are inner=no_override, outer=cache_normal, chrnt=mcu,
+    l2=new_alloc. Only global source reads are hinted; stores are unchanged.
+    LSU hints cannot be combined with TME, cp_async or robust descriptors.
     """
 
     ann: dict = dict(annotations) if annotations is not None else {}
@@ -93,7 +138,11 @@ def copy(
     if "prefer_instruction" not in ann and prefer_instruction is not None:
         ann["prefer_instruction"] = tirx.StringImm(prefer_instruction)
     _annotate_robust_source(src, dst, ann, src_robust_desc)
-    _annotate_tme_cache(ann, inner_cache_policy, outer_cache_policy)
+    if _annotate_lsu_cache(ann, inner_cache_policy, outer_cache_policy, chrnt, l2, is_volatile):
+        if isinstance(src, tirx.BufferLoad) and isinstance(dst, tirx.BufferLoad):
+            ann["musa.scalar_lsu_copy"] = True
+    else:
+        _annotate_tme_cache(ann, inner_cache_policy, outer_cache_policy)
 
     return _common_copy(
         src,

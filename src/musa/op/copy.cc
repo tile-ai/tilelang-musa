@@ -97,9 +97,24 @@ bool DisableTmaCopy(const CopyNode &op) {
   return false;
 }
 
+bool HasLsuCacheHint(const CopyNode &op) {
+  if (auto value = op.annotations.Get("lsu_cache_hint")) {
+    const auto *flag = value->as<IntImmNode>();
+    ICHECK(flag && (flag->value == 0 || flag->value == 1))
+        << "lsu_cache_hint must be a boolean immediate";
+    return flag->value != 0;
+  }
+  return false;
+}
+
+bool IsScalarLsuCopy(const CopyNode &op) {
+  auto value = op.annotations.Get("musa.scalar_lsu_copy");
+  return value && is_const_int(Downcast<PrimExpr>(value.value()), 1);
+}
+
 bool HasTmeCachePolicy(const CopyNode &op) {
-  return op.annotations.count("inner_cache_policy") ||
-         op.annotations.count("outer_cache_policy");
+  return !HasLsuCacheHint(op) && (op.annotations.count("inner_cache_policy") ||
+                                  op.annotations.count("outer_cache_policy"));
 }
 
 int GetTmeCachePolicy(const CopyNode &op, const char *key) {
@@ -110,6 +125,30 @@ int GetTmeCachePolicy(const CopyNode &op, const char *key) {
     return static_cast<int>(policy->value);
   }
   return 2; // __musa::CACHE_NORMAL
+}
+
+int GetLsuPolicy(const CopyNode &op, const char *key, int maximum,
+                 int default_value) {
+  if (auto value = op.annotations.Get(key)) {
+    const auto *hint = value->as<IntImmNode>();
+    ICHECK(hint && hint->value >= 0 && hint->value <= maximum)
+        << key << " must be an integer immediate in [0, " << maximum << "]";
+    return static_cast<int>(hint->value);
+  }
+  return default_value;
+}
+
+Stmt WithCopyLoadHints(const CopyNode &op, Stmt body) {
+  if (HasLsuCacheHint(op)) {
+    Array<PrimExpr> fields{
+        op.src->data, Integer(GetLsuPolicy(op, "inner_cache_policy", 5, 4)),
+        Integer(GetLsuPolicy(op, "outer_cache_policy", 3, 2)),
+        Integer(GetLsuPolicy(op, "lsu_chrnt", 1, 0)),
+        Integer(GetLsuPolicy(op, "lsu_l2", 1, 0)),
+        Integer(GetLsuPolicy(op, "lsu_volatile", 1, 0))};
+    return AttrStmt(fields, kLsuCopyHints, Integer(1), body);
+  }
+  return WithSourceRobustDesc(op, body);
 }
 
 bool CanLowerTmeTensorCopy(const Buffer &global_buffer,
@@ -1028,6 +1067,34 @@ bool CopyInstIsAsync(CopyInst inst) { return inst == CopyInst::kAsync; }
 CopyInstSelection SelectCopyInstForLowering(const CopyNode &op,
                                             const CopyAnalysisContext &ctx) {
   const std::string preference = GetCopyPreference(op);
+  if (HasLsuCacheHint(op)) {
+    if (!TargetIsMP31(ctx.target)) {
+      return {CopyInst::kInvalid, false, "LSU copy cache hints require MP31"};
+    }
+    if (!IsGlobalBuffer(op.src)) {
+      return {CopyInst::kInvalid, false,
+              "LSU cache hints require a global-memory source"};
+    }
+    const DataType dtype = op.src->dtype;
+    const bool integer = (dtype.is_int() || dtype.is_uint()) &&
+                         (dtype.bits() == 8 || dtype.bits() == 16 ||
+                          dtype.bits() == 32 || dtype.bits() == 64);
+    const bool floating =
+        dtype.is_float16() || dtype.is_bfloat16() ||
+        (dtype.is_float() && (dtype.bits() == 32 || dtype.bits() == 64));
+    if (!dtype.is_scalar() || !(integer || floating)) {
+      return {CopyInst::kInvalid, false,
+              "LSU copy cache hints require a supported scalar source dtype"};
+    }
+    if (IsExplicitTmaCopy(op) || IsExplicitAsyncCopy(op) ||
+        (!preference.empty() && preference != "sync") ||
+        GetSourceRobustDesc(op).defined()) {
+      return {CopyInst::kInvalid, false,
+              "LSU cache hints require synchronous copy without TME, "
+              "cp_async or src_robust_desc"};
+    }
+    return {CopyInst::kNormal, true, {}};
+  }
   if (HasTmeCachePolicy(op) &&
       (DisableTmaCopy(op) || PreferSyncCopy(op) || PreferAsyncCopy(op) ||
        IsExplicitAsyncCopy(op) || GetSourceRobustDesc(op).defined())) {
@@ -1108,6 +1175,10 @@ CopyInstSelection SelectCopyInstForLowering(const CopyNode &op,
 
 CopyInstSelection ClassifyWarpSpecializedProducerCopy(const CopyNode &op,
                                                       Target target) {
+  if (HasLsuCacheHint(op)) {
+    CopyAnalysisContext ctx{target, nullptr, nullptr, false};
+    return SelectCopyInstForLowering(op, ctx);
+  }
   if (HasTmeCachePolicy(op) &&
       (DisableTmaCopy(op) || PreferSyncCopy(op) || PreferAsyncCopy(op) ||
        IsExplicitAsyncCopy(op) || GetSourceRobustDesc(op).defined())) {
@@ -1162,10 +1233,10 @@ CopyInstSelection ClassifyWarpSpecializedProducerCopy(const CopyNode &op,
 
 bool IsPipelineManagedAsyncCopy(const CopyNode &op, Target target) {
   const std::string preference = GetCopyPreference(op);
-  return !IsExplicitTmaCopy(op) && !IsExplicitAsyncCopy(op) &&
-         preference.empty() && IsGlobalBuffer(op.src) &&
-         IsSharedBuffer(op.dst) && op.src->dtype == op.dst->dtype &&
-         TargetMUSAHasAsyncCopy(target);
+  return !HasLsuCacheHint(op) && !IsExplicitTmaCopy(op) &&
+         !IsExplicitAsyncCopy(op) && preference.empty() &&
+         IsGlobalBuffer(op.src) && IsSharedBuffer(op.dst) &&
+         op.src->dtype == op.dst->dtype && TargetMUSAHasAsyncCopy(target);
 }
 
 struct Copy {
@@ -1176,7 +1247,7 @@ struct Copy {
                             layout_args.analyzer, true};
     CopyInstSelection selection = SelectCopyInstForLowering(op, ctx);
     ICHECK(selection.supported) << selection.reason;
-    if (IsScalarRobustCopy(op)) {
+    if (IsScalarRobustCopy(op) || IsScalarLsuCopy(op)) {
       return {};
     }
     return op.InferSIMTLayout(layout_args, level);
@@ -1188,10 +1259,10 @@ struct Copy {
                             true};
     CopyInstSelection selection = SelectCopyInstForLowering(op, ctx);
     ICHECK(selection.supported) << selection.reason;
-    if (IsScalarRobustCopy(op)) {
+    if (IsScalarRobustCopy(op) || IsScalarLsuCopy(op)) {
       return CopyInstIsAsync(selection.inst)
                  ? LowerAsyncCopy(op, lower_args, analyzer)
-                 : WithSourceRobustDesc(op, op.MakeSIMTLoop(analyzer));
+                 : WithCopyLoadHints(op, op.MakeSIMTLoop(analyzer));
     }
     if (CopyInstIsTMEStore(selection.inst)) {
       return LowerTmaStore(op, lower_args, analyzer);
@@ -1205,15 +1276,14 @@ struct Copy {
       if (CopyInstIsAsync(selection.inst)) {
         return LowerAsyncCopy(op, lower_args, analyzer);
       }
-      return WithSourceRobustDesc(op,
-                                  LowerNormalCopy(op, lower_args, analyzer));
+      return WithCopyLoadHints(op, LowerNormalCopy(op, lower_args, analyzer));
     }
     Array<Stmt> lowered;
     for (const ObjectPtr<CopyNode> &part : splits) {
       lowered.push_back(
           CopyInstIsAsync(selection.inst)
               ? LowerAsyncCopy(*part, lower_args, analyzer)
-              : WithSourceRobustDesc(
+              : WithCopyLoadHints(
                     *part, LowerNormalCopy(*part, lower_args, analyzer)));
     }
     return lowered.size() == 1 ? lowered[0] : SeqStmt(lowered);

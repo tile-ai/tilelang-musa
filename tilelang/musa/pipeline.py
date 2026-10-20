@@ -82,6 +82,7 @@ def MUSAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     # the other one's source bounds. Host descriptors are prepared before
     # host/device splitting, just like the existing TME descriptor path.
     mod = tilelang.musa.transform.LowerRobustCopy()(mod)
+    mod = tilelang.musa.transform.LowerLSUCopyHints()(mod)
     mod = tilelang.musa.transform.LowerLDGSTG()(mod)
     # Run immediately before host/device splitting. Public fast-div markers
     # remain opaque until here so a fast_divmod pair can share its quotient;
