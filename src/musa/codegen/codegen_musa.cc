@@ -1534,7 +1534,69 @@ std::string CodeGenMUSA::CurrentRandomState() {
   return random_state_;
 }
 
+bool CodeGenMUSA::PrintIEEEMath(const CallNode *op, std::ostream &os) {
+  std::string name;
+  size_t operands = 2;
+  bool implicit_rn = false;
+  if (op->op.same_as(tl::ieee_add()))
+    name = "ieee_add";
+  else if (op->op.same_as(tl::ieee_sub()))
+    name = "ieee_sub";
+  else if (op->op.same_as(tl::ieee_mul()))
+    name = "ieee_mul";
+  else if (op->op.same_as(tl::ieee_fmaf())) {
+    name = "ieee_fmaf";
+    operands = 3;
+  } else if (op->op.same_as(tl::ieee_fdiv()))
+    name = "ieee_fdiv";
+  else if (op->op.same_as(tl::ieee_frcp())) {
+    name = "ieee_frcp";
+    operands = 1;
+  } else if (op->op.same_as(tl::ieee_fsqrt())) {
+    name = "ieee_fsqrt";
+    operands = 1;
+  } else if (op->op.same_as(tl::ieee_frsqrt())) {
+    name = "ieee_frsqrt";
+    operands = 1;
+    implicit_rn = true;
+  } else
+    return false;
+
+  ICHECK_EQ(op->args.size(), operands + (implicit_rn ? 0U : 1U));
+  const DataType scalar = op->dtype.element_of();
+  ICHECK(scalar == DataType::Float(32) || scalar == DataType::Float(64))
+      << "MUSA IEEE math requires float32/float64, got " << op->dtype;
+  ffi::Array<PrimExpr> values;
+  for (size_t i = 0; i < operands; ++i) {
+    ICHECK(op->args[i].dtype() == op->dtype)
+        << "MUSA IEEE math requires matching operand dtypes";
+    values.push_back(op->args[i]);
+  }
+  std::string mode = "rn";
+  if (!implicit_rn) {
+    const auto *rounding = op->args[operands].as<StringImmNode>();
+    ICHECK(rounding) << "MUSA IEEE rounding mode must be a constant string";
+    mode = rounding->value;
+  }
+  ICHECK(mode == "rn" || mode == "rz" || mode == "ru" || mode == "rd")
+      << "MUSA IEEE rounding mode must be rn/rz/ru/rd";
+  ICHECK(
+      !(scalar.bits() == 32 && name == "ieee_sub" && mode != "rn") &&
+      !(scalar.bits() == 64 && (name == "ieee_fdiv" || name == "ieee_frcp" ||
+                                name == "ieee_fsqrt" || name == "ieee_frsqrt")))
+      << "No public MUSA SDK IEEE binding for " << name << "(" << scalar << ", "
+      << mode << ")";
+  need_math_h_ = true;
+  // Reuse MUSA's existing per-lane extern emission, including auto-vectorized
+  // calls. Do not invent packed rounding instructions or lower the precision.
+  PrintCallExtern(GetType(ffi::GetRef<PrimExpr>(op)),
+                  "tl::" + name + "_" + mode, values, false, os);
+  return true;
+}
+
 void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
+  if (PrintIEEEMath(op, os))
+    return;
   if (auto opt_call_opt = op->op.as<Op>()) {
     Op call_op = opt_call_opt.value();
     // This is only for backward compatibility with __shfl_{up/down}.

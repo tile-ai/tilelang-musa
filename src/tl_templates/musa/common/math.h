@@ -3,6 +3,7 @@
 #include "intrin.h"
 
 #include <math.h>
+#include <musa_runtime.h>
 
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
 #include <musa_burst.h>
@@ -226,6 +227,54 @@ template <typename T> TL_DEVICE T abs2(T a) { return __habs2(a); }
 #endif
 
 TL_DEVICE float fast_rcp(float x) { return __frcp_rn(x); }
+
+// Public SDK IEEE operations. Keep the supported dtype/mode matrix explicit:
+// SDK 5.3 provides no FP32 fsub_{rz,ru,rd}, or FP64 div/rcp/sqrt/rsqrt
+// wrappers. Codegen rejects those combinations rather than converting types
+// or synthesizing different arithmetic. Ordinary math expressions are untouched.
+#define TL_MUSA_IEEE_BINARY_MODE(name, sdk, type, mode)                       \
+  TL_DEVICE type name##_##mode(type x, type y) { return ::sdk##_##mode(x, y); }
+#define TL_MUSA_IEEE_BINARY(name, sdk, type)                                  \
+  TL_MUSA_IEEE_BINARY_MODE(name, sdk, type, rn)                               \
+  TL_MUSA_IEEE_BINARY_MODE(name, sdk, type, rz)                               \
+  TL_MUSA_IEEE_BINARY_MODE(name, sdk, type, ru)                               \
+  TL_MUSA_IEEE_BINARY_MODE(name, sdk, type, rd)
+#define TL_MUSA_IEEE_UNARY_MODE(name, sdk, type, mode)                        \
+  TL_DEVICE type name##_##mode(type x) { return ::sdk##_##mode(x); }
+#define TL_MUSA_IEEE_UNARY(name, sdk, type)                                   \
+  TL_MUSA_IEEE_UNARY_MODE(name, sdk, type, rn)                                \
+  TL_MUSA_IEEE_UNARY_MODE(name, sdk, type, rz)                                \
+  TL_MUSA_IEEE_UNARY_MODE(name, sdk, type, ru)                                \
+  TL_MUSA_IEEE_UNARY_MODE(name, sdk, type, rd)
+#define TL_MUSA_IEEE_FMA_MODE(sdk, type, mode)                                \
+  TL_DEVICE type ieee_fmaf_##mode(type x, type y, type z) {                   \
+    return ::sdk##_##mode(x, y, z);                                          \
+  }
+#define TL_MUSA_IEEE_FMA(sdk, type)                                          \
+  TL_MUSA_IEEE_FMA_MODE(sdk, type, rn)                                       \
+  TL_MUSA_IEEE_FMA_MODE(sdk, type, rz)                                       \
+  TL_MUSA_IEEE_FMA_MODE(sdk, type, ru)                                       \
+  TL_MUSA_IEEE_FMA_MODE(sdk, type, rd)
+
+TL_MUSA_IEEE_BINARY(ieee_add, __fadd, float)
+TL_MUSA_IEEE_BINARY_MODE(ieee_sub, __fsub, float, rn)
+TL_MUSA_IEEE_BINARY(ieee_mul, __fmul, float)
+TL_MUSA_IEEE_BINARY(ieee_fdiv, __fdiv, float)
+TL_MUSA_IEEE_UNARY(ieee_frcp, __frcp, float)
+TL_MUSA_IEEE_UNARY(ieee_fsqrt, __fsqrt, float)
+TL_MUSA_IEEE_UNARY_MODE(ieee_frsqrt, __frsqrt, float, rn)
+TL_MUSA_IEEE_FMA(__fmaf, float)
+TL_MUSA_IEEE_BINARY(ieee_add, __dadd, double)
+TL_MUSA_IEEE_BINARY(ieee_sub, __dsub, double)
+TL_MUSA_IEEE_BINARY(ieee_mul, __dmul, double)
+TL_MUSA_IEEE_FMA(__fma, double)
+
+#undef TL_MUSA_IEEE_BINARY_MODE
+#undef TL_MUSA_IEEE_BINARY
+#undef TL_MUSA_IEEE_UNARY_MODE
+#undef TL_MUSA_IEEE_UNARY
+#undef TL_MUSA_IEEE_FMA_MODE
+#undef TL_MUSA_IEEE_FMA
 
 TL_DEVICE float RoundTiesAwayFromZero(float x) { return roundf(x); }
 

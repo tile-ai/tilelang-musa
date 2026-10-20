@@ -98,6 +98,7 @@ private:
   std::string random_state_;
   std::string CurrentRandomState();
   bool need_random_h_{false};
+  bool PrintIEEEMath(const CallNode *op, std::ostream &os);
 
   // Handle volatile loads
   void HandleVolatileLoads(const std::string &value, const BufferLoadNode *op,
