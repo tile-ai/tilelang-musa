@@ -63,6 +63,8 @@ from .copy_op import *  # noqa: F401,F403
 from .copy_op import __all__ as _COPY_ALL
 from .robust import *  # noqa: F401,F403
 from .robust import __all__ as _ROBUST_ALL
+from .random import *  # noqa: F401,F403
+from .random import __all__ as _RANDOM_ALL
 
 _MUSA_API_ALL = (
     "Kernel",
@@ -120,8 +122,21 @@ __all__ = tuple(
             *_COPY_ALL,
             *_ROBUST_ALL,
             *_REDUCE_ALL,
+            *_RANDOM_ALL,
         )
     )
 )
 
-del _COMMON_ALL, _MUSA_API_ALL, _BUILTIN_ALL, _PRINT_ALL, _FAST_DIVMOD_ALL, _SQMMA_ALL, _WMMA_ALL, _COPY_ALL, _ROBUST_ALL, _REDUCE_ALL
+del (
+    _COMMON_ALL,
+    _MUSA_API_ALL,
+    _BUILTIN_ALL,
+    _PRINT_ALL,
+    _FAST_DIVMOD_ALL,
+    _SQMMA_ALL,
+    _WMMA_ALL,
+    _COPY_ALL,
+    _ROBUST_ALL,
+    _REDUCE_ALL,
+    _RANDOM_ALL,
+)

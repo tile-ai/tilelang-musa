@@ -30,6 +30,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "target/source/codegen_c.h"
 
@@ -49,7 +50,7 @@ public:
             need_ldg_stg_h_ || need_cvt_h_ || need_threadblock_swizzle_h_ ||
             need_dp4a_h_ || need_mp31_tme_h_ || need_mp31_sqmma_h_ ||
             need_mp31_wmma_h_ || need_robust_copy_h_ || need_builtin_h_ ||
-            need_mp31_builtin_h_ || need_vector_h_);
+            need_mp31_builtin_h_ || need_vector_h_ || need_random_h_);
   }
   // override behavior
   void PrintFunctionSignature(const ffi::String &function_name,
@@ -93,6 +94,10 @@ protected:
 private:
   // Exact shared-base requirements recorded by MUSA lowering, per function.
   std::unordered_map<std::string, int> shared_alignments_;
+
+  std::string random_state_;
+  std::string CurrentRandomState();
+  bool need_random_h_{false};
 
   // Handle volatile loads
   void HandleVolatileLoads(const std::string &value, const BufferLoadNode *op,

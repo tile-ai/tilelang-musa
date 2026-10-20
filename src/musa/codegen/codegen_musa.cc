@@ -268,6 +268,7 @@ void CodeGenMUSA::PrintFunctionSignature(const ffi::String &function_name,
                                          std::ostream &os) {
   // Pools are allocated per device function, not per generated source module.
   barrier_count_ = -1;
+  random_state_.clear();
   shared_alignments_.clear();
   if (auto alignment_map = func->GetAttr<ffi::Map<ffi::String, IntImm>>(
           tl::kSmemAlignmentMap)) {
@@ -479,6 +480,9 @@ std::string CodeGenMUSA::Finish() {
 
   if (need_builtin_h_) {
     decl_stream << "#include <tl_templates/musa/common/builtin.h>\n";
+  }
+  if (need_random_h_) {
+    decl_stream << "#include <tl_templates/musa/common/random.h>\n";
   }
   if (need_mp31_reduce_h_) {
     decl_stream << "#include <tl_templates/musa/mp31/reduce.h>\n";
@@ -1523,6 +1527,13 @@ void CodeGenMUSA::VisitStmt_(const EvaluateNode *op) {
   }
 }
 
+std::string CodeGenMUSA::CurrentRandomState() {
+  ICHECK(!random_state_.empty())
+      << "Call rng_init in the current or an enclosing scope before drawing "
+         "random values";
+  return random_state_;
+}
+
 void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
   if (auto opt_call_opt = op->op.as<Op>()) {
     Op call_op = opt_call_opt.value();
@@ -1533,7 +1544,56 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     }
   }
 
-  if (op->op.same_as(builtin::call_extern()) && !op->args.empty()) {
+  if (op->op.same_as(tl::rng_init())) {
+    ICHECK_EQ(op->args.size(), 4U);
+    ICHECK(op->dtype.is_void()) << "rng_init returns void";
+    const auto *generator_node = op->args[3].as<StringImmNode>();
+    ICHECK(generator_node) << "rng_init requires a constant generator name";
+    std::string generator = generator_node->value;
+    if (generator == "curandStatePhilox4_32_10_t")
+      generator = "murandStatePhilox4_32_10_t";
+    else if (generator == "curandStateMRG32k3a_t")
+      generator = "murandStateMRG32k3a_t";
+    else if (generator == "curandStateXORWOW_t")
+      generator = "murandStateXORWOW_t";
+    ICHECK(generator == "murandStatePhilox4_32_10_t" ||
+           generator == "murandStateMRG32k3a_t" ||
+           generator == "murandStateXORWOW_t")
+        << "Unsupported MUSA random generator: " << generator;
+    std::vector<std::string> counters;
+    for (size_t i = 0; i < 3; ++i) {
+      const DataType dtype = op->args[i].dtype();
+      ICHECK(dtype.lanes() == 1 && (dtype.is_int() || dtype.is_uint()) &&
+             dtype.bits() <= 64)
+          << "rng_init seed, seq and off must be scalar integers";
+      counters.push_back(PrintExpr(op->args[i]));
+    }
+    need_random_h_ = true;
+    const std::string state = name_supply_->FreshName("musa_rng_state");
+    random_state_ = state;
+    PrintIndent();
+    stream << generator << ' ' << state << ";\n";
+    os << "tl::rng_init(" << counters[0] << ", " << counters[1] << ", "
+       << counters[2] << ", &" << state << ')';
+    return;
+  } else if (op->op.same_as(tl::rng_rand())) {
+    ICHECK(op->args.empty() && op->dtype == DataType::UInt(32));
+    need_random_h_ = true;
+    os << "tl::rng_rand(&" << CurrentRandomState() << ')';
+    return;
+  } else if (op->op.same_as(tl::rng_rand_float())) {
+    ICHECK_EQ(op->args.size(), 1U);
+    ICHECK(op->dtype == DataType::Float(32) || op->dtype == DataType::Float(64))
+        << "rng_rand_float supports scalar float32/float64";
+    const auto *dist = op->args[0].as<StringImmNode>();
+    ICHECK(dist && (dist->value == "uniform" || dist->value == "normal"))
+        << "rng_rand_float supports uniform or normal distributions";
+    need_random_h_ = true;
+    os << "tl::rng_rand_float<" << op->dtype.bits() << ", "
+       << (dist->value == "normal" ? "true" : "false") << ">(&"
+       << CurrentRandomState() << ')';
+    return;
+  } else if (op->op.same_as(builtin::call_extern()) && !op->args.empty()) {
     const auto *name = op->args[0].as<StringImmNode>();
     if (name && name->value == "DP4A") {
       ICHECK_EQ(op->args.size(), 4U);
@@ -2662,6 +2722,12 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
 }
 
 void CodeGenMUSA::VisitStmt_(const AttrStmtNode *op) {
+  if (op->attr_key == "musa.rng_scope") {
+    const std::string outer_state = random_state_;
+    VisitStmt(op->body);
+    random_state_ = outer_state;
+    return;
+  }
   if (op->attr_key == "pragma_unroll_factor") {
     const auto *factor = op->value.as<IntImmNode>();
     const auto *loop_var = op->node.as<VarNode>();

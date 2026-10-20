@@ -16,6 +16,7 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
 from tilelang.musa.target import target_get_arch
 from tilelang.musa.transform.legalize_tf32 import LegalizeTF32Constants
 from tilelang.musa.transform.shared_alignment import RecordSQMMAAlignment
+from tilelang.musa.transform.random_scope import PreserveRandomScopes
 
 
 def _allow_warp_specialized(target: Target) -> bool:
@@ -29,6 +30,7 @@ def MUSAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = LegalizeTF32Constants(mod)
     mod = tirx.transform.BindTarget(target)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+    mod = PreserveRandomScopes(mod)
     mod = tilelang.musa.transform.AnnotateRuntimePointerTMECopies()(mod)
     pass_ctx = tilelang.transform.get_pass_context()
 
