@@ -3,6 +3,7 @@
 #include "intrin.h"
 
 #include <limits>
+#include <math.h>
 
 namespace tl {
 
@@ -15,19 +16,25 @@ struct ScanSumOp {
 };
 
 template <typename T> struct ScanMaxIdentity {
-  TL_DEVICE static T value() { return std::numeric_limits<T>::lowest(); }
+  TL_DEVICE static T value() {
+    return std::numeric_limits<T>::has_infinity
+               ? -std::numeric_limits<T>::infinity()
+               : std::numeric_limits<T>::lowest();
+  }
 };
 
 #ifdef TL_MUSA_ENABLE_FP16
 template <> struct ScanMaxIdentity<half> {
-  TL_DEVICE static half value() { return half(-65504.0f); }
+  TL_DEVICE static half value() {
+    return half(-std::numeric_limits<float>::infinity());
+  }
 };
 #endif
 
 #ifdef TL_MUSA_ENABLE_BF16
 template <> struct ScanMaxIdentity<mt_bfloat16> {
   TL_DEVICE static mt_bfloat16 value() {
-    return mt_bfloat16(-3.3895313892515355e38f);
+    return mt_bfloat16(-std::numeric_limits<float>::infinity());
   }
 };
 #endif
@@ -35,6 +42,14 @@ template <> struct ScanMaxIdentity<mt_bfloat16> {
 struct ScanMaxOp {
   template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
     return x > y ? x : y;
+  }
+
+  TL_DEVICE float operator()(float const &x, float const &y) {
+    return fmaxf(x, y);
+  }
+
+  TL_DEVICE double operator()(double const &x, double const &y) {
+    return fmax(x, y);
   }
 
 #ifdef TL_MUSA_ENABLE_FP16

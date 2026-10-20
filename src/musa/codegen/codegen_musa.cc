@@ -355,9 +355,9 @@ std::string CodeGenMUSA::Finish() {
     decl_stream << "#include <musa_fp16.h>\n";
     decl_stream << "__device__ half max"
                 << "(half a, half b)\n"
-                << "{\n  return __hgt(__half(a), __half(b)) ? a : b;\n}\n";
+                << "{\n  return __hmax(a, b);\n}\n";
     decl_stream << "__device__ half min(half a, half b)\n"
-                << "{\n  return __hlt(__half(a), __half(b)) ? a : b;\n}\n";
+                << "{\n  return __hmin(a, b);\n}\n";
     decl_stream << "#else\n";
     decl_stream << _musa_half_t_def;
     decl_stream << "#endif\n\n";
@@ -370,9 +370,9 @@ std::string CodeGenMUSA::Finish() {
     decl_stream << "#include <musa_bf16.h>\n";
     decl_stream << "__device__ mt_bfloat16 max"
                 << "(mt_bfloat16 a, mt_bfloat16 b)\n"
-                << "{\n  return __hgt(a, b) ? a : b;\n}\n";
+                << "{\n  return __hmax(a, b);\n}\n";
     decl_stream << "__device__ mt_bfloat16 min(mt_bfloat16 a, mt_bfloat16 b)\n"
-                << "{\n  return __hlt(a, b) ? a : b;\n}\n";
+                << "{\n  return __hmin(a, b);\n}\n";
     decl_stream << "#endif\n\n";
     decl_stream << _musa_bfloat16_util;
   }

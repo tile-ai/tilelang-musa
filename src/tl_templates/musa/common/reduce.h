@@ -38,6 +38,14 @@ struct MaxOp {
     return x > y ? x : y;
   }
 
+  TL_DEVICE float operator()(float const &x, float const &y) {
+    return fmaxf(x, y);
+  }
+
+  TL_DEVICE double operator()(double const &x, double const &y) {
+    return fmax(x, y);
+  }
+
 #ifdef TL_MUSA_ENABLE_FP16
   TL_DEVICE half operator()(half const &x, half const &y) {
     return __hmax(x, y);
@@ -54,6 +62,14 @@ struct MaxOp {
 struct MinOp {
   template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
     return x < y ? x : y;
+  }
+
+  TL_DEVICE float operator()(float const &x, float const &y) {
+    return fminf(x, y);
+  }
+
+  TL_DEVICE double operator()(double const &x, double const &y) {
+    return fmin(x, y);
   }
 
 #ifdef TL_MUSA_ENABLE_FP16
