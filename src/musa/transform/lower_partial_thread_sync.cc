@@ -4,14 +4,17 @@
  */
 
 #include "musa/op/builtin.h"
+#include "musa/target_utils.h"
 
 #include "op/utils.h"
 
+#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/tirx/builtin.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
+#include <algorithm>
 #include <map>
 #include <vector>
 
@@ -25,20 +28,39 @@ public:
   void VisitExpr_(const CallNode *op) final {
     if (op->op.same_as(builtin::create_barriers())) {
       ICHECK_EQ(op->args.size(), 1U);
+      ICHECK_LT(base_count_, 0)
+          << "MUSA partial sync requires a single existing barrier pool";
       base_count_ = Downcast<IntImm>(op->args[0])->value;
+      ICHECK_GE(base_count_, 0);
     } else if (op->op.same_as(builtin::tvm_storage_sync()) &&
-               op->args.size() == 3U) {
+               op->args.size() == 3U && IsSharedSync(op)) {
       const auto *barrier_id = op->args[1].as<IntImmNode>();
-      ICHECK(barrier_id)
-          << "MUSA partial storage sync requires a constant barrier id";
-      partial_counts_.emplace(static_cast<int>(barrier_id->value), op->args[2]);
+      ICHECK(barrier_id && barrier_id->value >= 0 &&
+             barrier_id->value <= INT32_MAX)
+          << "MUSA partial storage sync requires a non-negative int32 barrier "
+             "id";
+      PrimExpr count = arith::Analyzer().Simplify(op->args[2]);
+      const auto *n = count.as<IntImmNode>();
+      ICHECK(n && n->value > 0 && n->value <= INT32_MAX && n->value % 32 == 0)
+          << "MP31 partial sync requires a positive compile-time thread count "
+             "that is a multiple of 32 (whole native warps)";
+      auto [it, inserted] =
+          partial_counts_.emplace(static_cast<int>(barrier_id->value), count);
+      ICHECK(inserted || is_const_int(it->second, n->value))
+          << "MUSA partial sync reuses a barrier id with different thread "
+             "counts";
     }
     StmtExprVisitor::VisitExpr_(op);
   }
 
-  int base_count() const { return base_count_; }
+  int base_count() const { return std::max(base_count_, 0); }
   const std::map<int, PrimExpr> &partial_counts() const {
     return partial_counts_;
+  }
+
+  static bool IsSharedSync(const CallNode *op) {
+    const auto *scope = op->args[0].as<StringImmNode>();
+    return scope && (scope->value == "shared" || scope->value == "shared.dyn");
   }
 
 private:
@@ -53,6 +75,25 @@ public:
 
   Stmt Rewrite(Stmt body) {
     body = VisitStmt(std::move(body));
+    // One CTA-wide pool, whether or not a TME/WS pool existed. Compact sparse
+    // user-visible ids into distinct slots after every existing hardware id;
+    // logical id 0 must not collide with the last TME barrier or reserved id 0.
+    ffi::Array<Stmt> prefix;
+    prefix.push_back(Evaluate(Call(
+        DataType::Handle(), builtin::create_barriers(),
+        {Integer(base_count_ + static_cast<int>(partial_counts_.size()))})));
+    for (const auto &[partial_id, thread_count] : partial_counts_) {
+      prefix.push_back(Evaluate(
+          Call(DataType::Handle(), builtin::ptx_init_barrier_thread_count(),
+               {Integer(HardwareId(partial_id)), thread_count})));
+    }
+    // All threads must see leader initialization before any subgroup arrives.
+    // This prologue barrier is outside users' divergent participant branches.
+    prefix.push_back(
+        Evaluate(Call(DataType::Handle(), builtin::tvm_storage_sync(),
+                      {StringImm("shared")})));
+    prefix.push_back(body);
+    body = SeqStmt(prefix);
     ffi::Map<ffi::String, ffi::Any> annotations = {
         {attr::kLocalVarInit, Integer(0)},
     };
@@ -63,13 +104,11 @@ public:
   }
 
 private:
-  PrimExpr VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(builtin::create_barriers())) {
-      int max_partial_id =
-          partial_counts_.empty() ? 0 : partial_counts_.rbegin()->first;
-      return Call(op->dtype, op->op, {Integer(base_count_ + max_partial_id)});
-    }
-    return StmtExprMutator::VisitExpr_(op);
+  int HardwareId(int partial_id) const {
+    auto entry = partial_counts_.find(partial_id);
+    ICHECK(entry != partial_counts_.end());
+    return base_count_ +
+           static_cast<int>(std::distance(partial_counts_.begin(), entry)) + 1;
   }
 
   Stmt VisitStmt_(const EvaluateNode *op) final {
@@ -79,24 +118,16 @@ private:
     }
 
     if (call->op.same_as(builtin::create_barriers())) {
-      Stmt create = Evaluate(VisitExpr(op->value));
-      ffi::Array<Stmt> seq{create};
-      for (const auto &[partial_id, thread_count] : partial_counts_) {
-        PrimExpr barrier = Integer(base_count_ + partial_id);
-        seq.push_back(Evaluate(Call(DataType::Handle(),
-                                    builtin::ptx_init_barrier_thread_count(),
-                                    {barrier, thread_count})));
-      }
-      return SeqStmt(seq);
+      return Evaluate(Integer(0)); // A unified pool is emitted in the prologue.
     }
 
     if (!call->op.same_as(builtin::tvm_storage_sync()) ||
-        call->args.size() != 3U) {
+        call->args.size() != 3U || !PartialSyncCollector::IsSharedSync(call)) {
       return StmtExprMutator::VisitStmt_(op);
     }
 
     int partial_id = Downcast<IntImm>(call->args[1])->value;
-    PrimExpr barrier = Integer(base_count_ + partial_id);
+    PrimExpr barrier = Integer(HardwareId(partial_id));
     Buffer phase = GetOrCreatePhaseVar(partial_id);
     ffi::Array<PrimExpr> index{Integer(0)};
     PrimExpr parity = BufferLoad(phase, index);
@@ -136,8 +167,6 @@ PrimFunc LowerPartialThreadSync(PrimFunc func) {
   if (collector.partial_counts().empty()) {
     return func;
   }
-  ICHECK_GE(collector.base_count(), 0)
-      << "MUSA partial thread sync requires an existing TME barrier pool";
   auto *node = func.CopyOnWrite();
   node->body =
       PartialSyncLowerer(collector.base_count(), collector.partial_counts())
@@ -151,6 +180,10 @@ tvm::transform::Pass LowerPartialThreadSync() {
   auto pass_func = [](PrimFunc func, IRModule mod,
                       const tvm::transform::PassContext &ctx) {
     if (!func->HasNonzeroAttr(tirx::attr::kIsGlobalFunc)) {
+      return func;
+    }
+    auto target = func->GetAttr<Target>(tvm::attr::kTarget);
+    if (!target.defined() || !TargetIsMP31(target.value())) {
       return func;
     }
     return tl::LowerPartialThreadSync(std::move(func));

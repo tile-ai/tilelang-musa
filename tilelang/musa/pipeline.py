@@ -102,7 +102,7 @@ def MUSAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
 
     mod = tilelang.transform.ThreadSync("shared")(mod)
     mod = tilelang.transform.ThreadSync("shared.dyn")(mod)
-    if _allow_warp_specialized(target):
+    if target_get_arch(target) == "mp_31":
         mod = tilelang.musa.transform.LowerPartialThreadSync()(mod)
     mod = tilelang.transform.MergeIfStmt()(mod)
     mod = tilelang.transform.MakePackedAPI()(mod)
