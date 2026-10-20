@@ -100,6 +100,27 @@ __device__ __forceinline__ void issue(int *dst, const int *a, const int *b,
 
 } // namespace wmma
 
+// Read raw storage rather than converting numeric values. WMMA instruction
+// tags interpret signed and floating-point operands.
+template <int Bits>
+__device__ __forceinline__ unsigned wmma_load_bits(const void *base, int index) {
+  static_assert(Bits == 8 || Bits == 16 || Bits == 32,
+                "Unsupported WMMA operand storage width");
+  if constexpr (Bits == 32) {
+    unsigned value;
+    __builtin_memcpy(&value,
+                     static_cast<const unsigned char *>(base) + index * 4, 4);
+    return value;
+  } else if constexpr (Bits == 16) {
+    unsigned short value;
+    __builtin_memcpy(&value,
+                     static_cast<const unsigned char *>(base) + index * 2, 2);
+    return value;
+  } else {
+    return reinterpret_cast<const unsigned char *>(base)[index];
+  }
+}
+
 template <int M, int N, int K, int NumWarpM, int NumWarpN, int InstM, int InstN,
           int InstK, typename ATag, typename BTag, typename CTag, bool TransA,
           bool TransB>

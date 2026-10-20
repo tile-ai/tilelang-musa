@@ -126,7 +126,8 @@ bool UsePackedVectorStorage(DataType t) {
   return ((t.is_float16() || t.is_bfloat16()) &&
           ((lanes > 4 && lanes <= 8 && lanes % 2 == 0) || lanes == 12 ||
            lanes == 16)) ||
-         (t == DataType::Float(32, 6) || t == DataType::Float(32, 8)) ||
+         (((t.is_float() && t.bits() == 32) || t.is_tfloat32()) &&
+          (lanes == 6 || lanes == 8)) ||
          (t.is_float8() && (lanes == 2 || lanes == 4 || lanes == 8 ||
                            lanes == 16 || lanes == 32)) ||
          ((t.is_int() || t.is_uint()) && t.bits() == 8 && lanes == 32) ||
@@ -137,6 +138,8 @@ bool UsePackedVectorStorage(DataType t) {
 
 // Wide predicates match byte-addressable scalar bool Buffer storage.
 DataType VectorStorageElementType(DataType t) {
+  if (t.is_tfloat32())
+    return DataType::Float(32);
   return t.is_vector_bool() ? DataType::UInt(8) : t.element_of();
 }
 
@@ -636,6 +639,12 @@ void CodeGenMUSA::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
     return;
   }
 
+  // TF32 uses FP32-width storage; explicit casts round with the SDK helper.
+  // Do not introduce a MUTLASS numeric type merely to carry these bits.
+  if (t.is_tfloat32()) {
+    PrintType(DataType::Float(32, lanes), os);
+    return;
+  }
   bool fail = false;
   if (t.is_float()) {
     switch (t.bits()) {
@@ -909,6 +918,10 @@ void CodeGenMUSA::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
 }
 
 void CodeGenMUSA::PrintVecConstructor(DataType t, std::ostream &os) {
+  if (t.is_tfloat32()) {
+    PrintVecConstructor(DataType::Float(32, t.lanes()), os);
+    return;
+  }
   if (UsePackedVectorStorage(t)) {
     need_vector_h_ = true;
     os << "tl::make_vector<";
@@ -1034,6 +1047,10 @@ void CodeGenMUSA::PrintVecBinaryOp(const std::string &op, DataType t,
 
 void CodeGenMUSA::PrintVecElemLoad(const std::string &vec, DataType t, int i,
                                    std::ostream &os) { // NOLINT(*)
+  if (t.is_tfloat32()) {
+    PrintVecElemLoad(vec, DataType::Float(32, t.lanes()), i, os);
+    return;
+  }
   if (t.is_scalar()) {
     os << vec;
     return;
@@ -1105,6 +1122,10 @@ void CodeGenMUSA::PrintVecElemLoad(const std::string &vec, DataType t, int i,
 
 void CodeGenMUSA::PrintVecElemStore(const std::string &vec, DataType t, int i,
                                     const std::string &value) {
+  if (t.is_tfloat32()) {
+    PrintVecElemStore(vec, DataType::Float(32, t.lanes()), i, value);
+    return;
+  }
   this->PrintIndent();
   if (UsePackedVectorStorage(t)) {
     ICHECK(i >= 0 && i < t.lanes());
@@ -1207,6 +1228,11 @@ std::string CodeGenMUSA::CastFromTo(std::string value, DataType from,
                                     DataType target) {
   if (from == target)
     return value;
+  if (target.is_tfloat32()) {
+    ICHECK(target.is_scalar() && from.is_scalar());
+    need_mma_h_ = true;
+    return "mtmusa::wmma::__float_to_tf32(static_cast<float>(" + value + "))";
+  }
   std::ostringstream os;
   os << "((";
   this->PrintType(target, os);
@@ -1227,6 +1253,24 @@ void CodeGenMUSA::VisitExpr_(const CastNode *op, std::ostream &os) {
   DataType from_ty = op->value.dtype();
   DataType target_ty = op->dtype;
   ICHECK_EQ(target_ty.lanes(), from_ty.lanes());
+
+  if ((from_ty.is_tfloat32() || target_ty.is_tfloat32()) &&
+      !target_ty.is_scalar()) {
+    std::string source = SSAGetID(PrintExpr(op->value), from_ty);
+    std::string result = name_supply_->FreshName("tf32_cast");
+    PrintIndent();
+    PrintType(target_ty, stream);
+    stream << " " << result << "{};\n";
+    for (int i = 0; i < target_ty.lanes(); ++i) {
+      std::ostringstream lane;
+      PrintVecElemLoad(source, from_ty, i, lane);
+      PrintVecElemStore(result, target_ty, i,
+                        CastFromTo(lane.str(), from_ty.element_of(),
+                                   target_ty.element_of()));
+    }
+    os << result;
+    return;
+  }
 
   // Emit simple C-style type conversion.
   if (from_ty.is_scalar())
@@ -1382,6 +1426,9 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
   }
   if (static_cast<std::string>(global_symbol).rfind("tl::wmma_", 0) == 0) {
     need_mp31_wmma_h_ = true;
+  }
+  if (global_symbol == "mtmusa::wmma::__float_to_tf32") {
+    need_mma_h_ = true;
   }
   DataType ret_dtype = GetRuntimeDataType(ret_type);
   if (global_symbol == "tl::vec_exp2_f2" ||
@@ -3054,6 +3101,14 @@ inline void PrintConst(const FloatImmNode *op, std::ostream &os,
 
 void CodeGenMUSA::VisitExpr_(const FloatImmNode *op,
                              std::ostream &os) { // NOLINT(*)
+  if (op->dtype.is_tfloat32()) {
+    need_mma_h_ = true;
+    os << "mtmusa::wmma::__float_to_tf32(";
+    FloatImm value(DataType::Float(32), op->value);
+    PrintConst(value.get(), os, this);
+    os << ')';
+    return;
+  }
   PrintConst(op, os, this);
 }
 

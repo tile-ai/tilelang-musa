@@ -149,9 +149,17 @@ const std::vector<WMMAShapeMNK> &GetWMMACandidates(WMMATypeClass type) {
 WMMATile GetWMMATile(const GemmNode &op, int block_size, int warp_m, int warp_n,
                      const Target &target) {
   ICHECK(TargetIsMP31(target)) << "WMMA is only supported on MP31";
-  ICHECK(IsFragmentBuffer(op.a_) && IsFragmentBuffer(op.b_) &&
+  ICHECK(((IsFragmentBuffer(op.a_) && IsFragmentBuffer(op.b_)) ||
+          (IsSharedBuffer(op.a_) && IsSharedBuffer(op.b_))) &&
          IsFragmentBuffer(op.c_))
-      << "MP31 WMMA requires A/B/C to be local fragments (rr path)";
+      << "MP31 WMMA requires shared/shared or fragment/fragment operands "
+         "and fragment C";
+  if (IsSharedBuffer(op.a_)) {
+    ICHECK_EQ(op.c_->dtype.bits(), 32)
+        << "MP31 WMMA shared/shared requires a 32-bit accumulator";
+    ICHECK_GE(op.a_->dtype.bits(), 8);
+    ICHECK_GE(op.b_->dtype.bits(), 8);
+  }
   const int warp_size = TargetMUSAGetWarpSize(target);
   ICHECK_GT(block_size, 0);
   ICHECK_EQ(block_size % warp_size, 0)

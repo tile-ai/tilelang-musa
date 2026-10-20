@@ -15,11 +15,13 @@ def wmma_gemm(
     policy: GemmWarpPolicy = GemmWarpPolicy.Square,
     clear_accum: bool = False,
 ) -> tirx.Call:
-    """Perform explicit MP31 WMMA GEMM on A/B fragments.
+    """Perform explicit MP31 WMMA GEMM on shared/shared or fragment operands.
 
-    The operation intentionally exposes only the register-register path and
-    uses 32-thread warps; larger warp-local tiles are tiled by the runtime
-    helper. It never changes the target selection behavior of ``T.gemm``.
+    A and B must both be shared buffers or both be fragments; C must be a
+    fragment. Shared operands are loaded into WMMA registers before executing
+    the synchronous instruction. The shared/shared path requires a full 2D
+    32-bit accumulator and uses linear shared layouts. The operation uses
+    32-thread warps and never silently falls back to scalar GEMM.
     """
     return _gemm_impl(
         "tl.tileop.wmma_gemm",

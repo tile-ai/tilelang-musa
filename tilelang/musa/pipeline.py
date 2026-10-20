@@ -14,6 +14,7 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
     should_force_let_inline,
 )
 from tilelang.musa.target import target_get_arch
+from tilelang.musa.transform.legalize_tf32 import LegalizeTF32Constants
 
 
 def _allow_warp_specialized(target: Target) -> bool:
@@ -24,6 +25,7 @@ def _allow_warp_specialized(target: Target) -> bool:
 
 
 def MUSAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
+    mod = LegalizeTF32Constants(mod)
     mod = tirx.transform.BindTarget(target)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
     mod = tilelang.musa.transform.AnnotateRuntimePointerTMECopies()(mod)
