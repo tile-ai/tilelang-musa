@@ -51,7 +51,7 @@ struct MUSAMath {
       case 16: {
         if (name == "fabs") {
           return "__habs";
-        } else if (name == "round") {
+        } else if (name == "round" || name == "nearbyint") {
           return "hrint";
         } else {
           return "h" + name;
@@ -67,7 +67,7 @@ struct MUSAMath {
     } else if (t.is_bfloat16()) {
       if (name == "fabs") {
         return "__habs";
-      } else if (name == "round") {
+      } else if (name == "round" || name == "nearbyint") {
         return "hrint";
       } else {
         return "h" + name;

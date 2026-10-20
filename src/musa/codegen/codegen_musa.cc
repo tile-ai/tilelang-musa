@@ -1265,6 +1265,7 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
   }
   if (global_symbol == "tl::RoundTiesAwayFromZero" ||
       global_symbol == "RoundTiesAwayFromZero" ||
+      global_symbol == "htan" ||
       global_symbol == "tl::max_nan" || global_symbol == "tl::min_nan") {
     need_math_h_ = true;
   }
