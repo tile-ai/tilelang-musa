@@ -1,4 +1,4 @@
-"""Explicit FP32 x4 FMA, isolated from automatic contraction and other dtypes."""
+"""Explicit FP32 x4 FMA and signature validation, without auto contraction."""
 
 import os
 
@@ -97,10 +97,10 @@ def _assert_bits(actual, expected):
 def test_fma4_dialect_and_ir():
     assert T.fma4 is M.fma4 and "fma4" in M.__all__
     assert not hasattr(common_math, "fma4")
-    for types in (("float32x4",) * 3, ("float32", "float32x4", "float32")):
+    for types in (("float16x4",) * 3, ("bfloat16x4",) * 3, ("float32x4",) * 3, ("float32", "float32x4", "float32")):
         args = [tirx.Var(name, dtype) for name, dtype in zip("abc", types)]
         call = T.fma4(*args)
-        assert call.op.name == "tl.musa.fma4" and call.dtype == "float32x4"
+        assert call.op.name == "tl.musa.fma4" and call.dtype == types[1]
         assert all(x.same_as(y) for x, y in zip(call.args, args))
     call = T.fma4(1.25, tirx.Var("b", "float32x4"), -0.5)
     assert [str(arg.dtype) for arg in call.args] == ["float32", "float32x4", "float32"]
@@ -109,8 +109,8 @@ def test_fma4_dialect_and_ir():
 @pytest.mark.parametrize(
     "types",
     [
-        ("float16x4",) * 3,
-        ("bfloat16x4",) * 3,
+        ("float16", "float16x4", "float16"),
+        ("bfloat16", "bfloat16x4", "bfloat16"),
         ("float64x4",) * 3,
         ("float32x2",) * 3,
         ("float32x8",) * 3,

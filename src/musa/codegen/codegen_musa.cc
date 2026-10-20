@@ -1422,16 +1422,28 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
 
   if (op->op.same_as(tl::musa::fma4())) {
     ICHECK_EQ(op->args.size(), 3U);
-    const DataType vector = DataType::Float(32, 4);
+    const DataType vector = op->dtype;
     const DataType scalar = DataType::Float(32);
-    ICHECK(op->dtype == vector && op->args[1].dtype() == vector &&
+    const bool is_fp32 = vector == DataType::Float(32, 4);
+    ICHECK(vector.lanes() == 4 &&
+           (vector.is_float16() || vector.is_bfloat16() || is_fp32) &&
+           op->args[1].dtype() == vector &&
            ((op->args[0].dtype() == vector &&
              op->args[2].dtype() == vector) ||
-            (op->args[0].dtype() == scalar &&
+            (is_fp32 && op->args[0].dtype() == scalar &&
              op->args[2].dtype() == scalar)))
-        << "MUSA fma4 requires FP32 x4 VVV or FP32 SVS operands";
+        << "MUSA fma4 requires matching FP16/BF16/FP32 x4 VVV or FP32 SVS "
+           "operands";
     need_math_h_ = true;
-    os << "tl::fma4(" << PrintExpr(op->args[0]) << ", "
+    os << "tl::fma4";
+    if (vector.is_float16()) {
+      enable_fp16_ = true;
+      os << "<__half4>";
+    } else if (vector.is_bfloat16()) {
+      enable_bf16_ = true;
+      os << "<__mt_bfloat164>";
+    }
+    os << "(" << PrintExpr(op->args[0]) << ", "
        << PrintExpr(op->args[1]) << ", " << PrintExpr(op->args[2]) << ")";
     return;
   }

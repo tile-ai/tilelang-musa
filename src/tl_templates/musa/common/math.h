@@ -65,6 +65,46 @@ TL_DEVICE float4 vec_exp2_f4(float4 a) {
 }
 
 namespace detail {
+#if defined(TL_MUSA_ENABLE_FP16)
+TL_DEVICE __half4 fma4_native(__half4 a, __half4 b, __half4 c) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  // The SDK's native FP16 x4 FMA preserves develop's RTZ rounding.
+  return ::fma(a, b, c);
+#else
+  // Match develop's MP22 fallback: retain fusion and the FP16 accumulator.
+  __half av[4], bv[4], cv[4];
+  __builtin_memcpy(av, &a, sizeof(a));
+  __builtin_memcpy(bv, &b, sizeof(b));
+  __builtin_memcpy(cv, &c, sizeof(c));
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    av[i] = __hfma(av[i], bv[i], cv[i]);
+  }
+  __half4 result;
+  __builtin_memcpy(&result, av, sizeof(result));
+  return result;
+#endif
+}
+#endif
+
+#if defined(TL_MUSA_ENABLE_BF16)
+TL_DEVICE __mt_bfloat164 fma4_native(__mt_bfloat164 a, __mt_bfloat164 b,
+                                    __mt_bfloat164 c) {
+  // Like develop, BF16 x4 consists of two public SDK x2 FMAs.
+  __mt_bfloat162 av[2], bv[2], cv[2];
+  __builtin_memcpy(av, &a, sizeof(a));
+  __builtin_memcpy(bv, &b, sizeof(b));
+  __builtin_memcpy(cv, &c, sizeof(c));
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    av[i] = __hfma2(av[i], bv[i], cv[i]);
+  }
+  __mt_bfloat164 result;
+  __builtin_memcpy(&result, av, sizeof(result));
+  return result;
+}
+#endif
+
 using PackedFloat2 = float __attribute__((ext_vector_type(2)));
 static_assert(sizeof(PackedFloat2) == sizeof(float2));
 
@@ -82,6 +122,24 @@ TL_DEVICE float2 from_packed_float2(PackedFloat2 value) {
   return result;
 }
 } // namespace detail
+
+#if defined(TL_MUSA_ENABLE_FP16) || defined(TL_MUSA_ENABLE_BF16)
+// Codegen's half4/bfloat164 storage structs differ from the SDK structs.
+// Bind the selected native type explicitly and preserve lane bits, without
+// depending on codegen declarations or pointer aliasing.
+template <typename Native4, typename Vec4>
+TL_DEVICE Vec4 fma4(Vec4 a, Vec4 b, Vec4 c) {
+  static_assert(sizeof(Native4) == 8 && sizeof(Vec4) == sizeof(Native4));
+  Native4 av, bv, cv;
+  __builtin_memcpy(&av, &a, sizeof(av));
+  __builtin_memcpy(&bv, &b, sizeof(bv));
+  __builtin_memcpy(&cv, &c, sizeof(cv));
+  const Native4 native = detail::fma4_native(av, bv, cv);
+  Vec4 result;
+  __builtin_memcpy(&result, &native, sizeof(result));
+  return result;
+}
+#endif
 
 // MTCC 5.3 has no public FP32 x2 SDK wrappers usable on MP22/MP31. Public
 // __fadd2_rn/__fmul2_rn/__ffma2_rn require __MUSA_ARCH__ >= 1000, so
