@@ -76,6 +76,7 @@ list(APPEND TILE_LANG_SRCS
   src/musa/op/fill.cc
   src/musa/op/finalize_reducer.cc
   src/musa/op/gemm.cc
+  src/musa/op/gemm_sp.cc
   src/musa/op/gemm/mp31_sqmma.cc
   src/musa/op/gemm/mp31_wmma.cc
   src/musa/op/reduce.cc
