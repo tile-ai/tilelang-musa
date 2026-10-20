@@ -171,4 +171,20 @@ TL_MUSA_DEFINE_FP8_HALF_CASTS(fp8e5m2, __mt_fp8x2_e5m2, __mt_fp8x4_e5m2)
 
 #undef TL_MUSA_DEFINE_FP8_HALF_CASTS
 
+__device__ inline __mt_fp8x2_e8m0 cvt_bfloat16_to_fp8e8m0_x2(mt_bfloat162 in) {
+  return cvt_float_to_fp8e8m0_x2(cvt_bfloat16_to_float_x2(in));
+}
+
+__device__ inline __mt_fp8x4_e8m0 cvt_bfloat16_to_fp8e8m0_x4(mt_bfloat164 in) {
+  return cvt_float_to_fp8e8m0_x4(cvt_bfloat16_to_float_x4(in));
+}
+
+__device__ inline mt_bfloat162 cvt_fp8e8m0_to_bfloat16_x2(__mt_fp8x2_e8m0 in) {
+  return cvt_float_to_bfloat16_x2(cvt_fp8e8m0_to_float_x2(in));
+}
+
+__device__ inline mt_bfloat164 cvt_fp8e8m0_to_bfloat16_x4(__mt_fp8x4_e8m0 in) {
+  return cvt_float_to_bfloat16_x4(cvt_fp8e8m0_to_float_x4(in));
+}
+
 } // namespace tl

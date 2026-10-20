@@ -1226,6 +1226,10 @@ void CodeGenMUSA::VisitExpr_(const CastNode *op, std::ostream &os) {
   // Emit simple C-style type conversion.
   if (from_ty.is_scalar())
     return CodeGenC::VisitExpr_(op, os);
+  if (from_ty == target_ty) {
+    os << PrintExpr(op->value);
+    return;
+  }
 
   auto cvt_type_name = [](DataType type) -> std::string {
     if (type.code() == DataType::kFloat && type.bits() == 32)
@@ -1250,44 +1254,53 @@ void CodeGenMUSA::VisitExpr_(const CastNode *op, std::ostream &os) {
        (target_name == "fp8e4m3" || target_name == "fp8e5m2")) ||
       (target_name == "half" &&
        (from_name == "fp8e4m3" || from_name == "fp8e5m2"));
+  const bool bfloat16_e8m0_pair =
+      (from_name == "bfloat16" && target_name == "fp8e8m0") ||
+      (target_name == "bfloat16" && from_name == "fp8e8m0");
   if (!from_name.empty() && !target_name.empty() &&
-      (float_pair || half_fp8_pair)) {
+      (float_pair || half_fp8_pair || bfloat16_e8m0_pair)) {
     const int lanes = target_ty.lanes();
     const int max_lanes =
         (from_ty.is_float8() || target_ty.is_float8()) ? 4 : 8;
     ICHECK_EQ(lanes % 2, 0)
         << "MUSA vectorized cast requires an even lane count.";
-    ICHECK_LE(lanes, max_lanes)
-        << "MUSA vectorized cast from " << from_ty << " to " << target_ty
-        << " supports up to " << max_lanes << " lanes.";
     need_cvt_h_ = true;
     enable_fp16_ = true;
     enable_bf16_ = true;
     enable_fp8_ = true;
-    os << "tl::cvt_" << from_name << "_to_" << target_name << "_x"
-       << lanes << "(" << PrintExpr(op->value) << ")";
+    if (lanes > max_lanes) {
+      // Keep SDK conversion/rounding semantics, but copy chunks by value
+      // instead of aliasing packed storage through unrelated pointer types.
+      ICHECK_EQ(lanes % 4, 0);
+      need_vector_h_ = true;
+      std::string result = name_supply_->FreshName("cast_result");
+      PrintIndent();
+      PrintType(target_ty, stream);
+      stream << " " << result << ";\n";
+      std::string src = SSAGetID(PrintExpr(op->value), from_ty);
+      std::ostringstream src_chunk, dst_chunk;
+      PrintType(from_ty.with_lanes(4), src_chunk);
+      PrintType(target_ty.with_lanes(4), dst_chunk);
+      for (int i = 0; i < lanes / 4; ++i) {
+        PrintIndent();
+        stream << "tl::vector_set<" << dst_chunk.str() << ">(" << result << ", "
+               << i << ", tl::cvt_" << from_name << "_to_" << target_name
+               << "_x4(tl::vector_get<" << src_chunk.str() << ">(" << src
+               << ", " << i << ")));\n";
+      }
+      os << result;
+      return;
+    }
+    os << "tl::cvt_" << from_name << "_to_" << target_name << "_x" << lanes
+       << "(" << PrintExpr(op->value) << ")";
     return;
   }
 
-  if (target_ty.code() == DataType::kFloat8_e3m4 ||
-      target_ty.code() == DataType::kFloat8_e4m3 ||
-      target_ty.code() == DataType::kFloat8_e4m3b11fnuz ||
-      target_ty.code() == DataType::kFloat8_e4m3fn ||
-      target_ty.code() == DataType::kFloat8_e4m3fnuz ||
-      target_ty.code() == DataType::kFloat8_e5m2 ||
-      target_ty.code() == DataType::kFloat8_e5m2fnuz ||
-      target_ty.code() == DataType::kFloat8_e8m0fnu ||
-      target_ty.code() == DataType::kFloat4_e2m1fn ||
-
-      from_ty.code() == DataType::kFloat8_e3m4 ||
-      from_ty.code() == DataType::kFloat8_e4m3 ||
-      from_ty.code() == DataType::kFloat8_e4m3b11fnuz ||
-      from_ty.code() == DataType::kFloat8_e4m3fn ||
-      from_ty.code() == DataType::kFloat8_e4m3fnuz ||
-      from_ty.code() == DataType::kFloat8_e5m2 ||
-      from_ty.code() == DataType::kFloat8_e5m2fnuz ||
-      from_ty.code() == DataType::kFloat8_e8m0fnu ||
-      from_ty.code() == DataType::kFloat4_e2m1fn) {
+  const bool scalar_fp8_cast = (from_ty.is_float8() || target_ty.is_float8()) &&
+                               !from_name.empty() && !target_name.empty();
+  if (!scalar_fp8_cast &&
+      (target_ty.is_float8() || from_ty.is_float8() ||
+       target_ty.is_float4_e2m1fn() || from_ty.is_float4_e2m1fn())) {
     std::ostringstream val;
     if (target_ty.code() == DataType::kBFloat && target_ty.lanes() == 2) {
       val << "cast_to_mt_bfloat162(" << PrintExpr(op->value) << ")";
@@ -1313,6 +1326,11 @@ void CodeGenMUSA::VisitExpr_(const CastNode *op, std::ostream &os) {
       val << "(";
       PrintType(target_ty.element_of(), val);
       val << ")(";
+      if (from_ty.is_float8() && target_ty.is_float8()) {
+        // SDK fp8 types have explicit conversion operators. Float is exact
+        // for every finite fp8 source and bridges distinct fp8 formats.
+        val << "(float)";
+      }
       PrintVecElemLoad(src, from_ty, i, val);
       val << ")";
       PrintVecElemStore(sret, target_ty, i, val.str());

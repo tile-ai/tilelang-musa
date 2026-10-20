@@ -156,13 +156,16 @@ def test_musa_common_wide_float_cast(src_dtype, dst_dtype, lanes):
 
 @pytest.mark.parametrize("src_dtype,dst_dtype", [(T.float32, T.float8_e4m3fn), (T.float8_e4m3fn, T.float32)])
 @tilelang.testing.requires_musa
-def test_musa_common_wide_fp8_cast_rejected(src_dtype, dst_dtype):
-    with pytest.raises(tvm.error.InternalError, match="MUSA vectorized cast .*supports up to 4 lanes"):
-        tilelang.lower(
-            _make_vector_cast_kernel(src_dtype, dst_dtype, 8),
-            target={"kind": "musa"},
-            enable_device_compile=False,
-        )
+def test_musa_common_wide_fp8_cast(src_dtype, dst_dtype):
+    kernel = tilelang.compile(
+        _make_vector_cast_kernel(src_dtype, dst_dtype, 8),
+        out_idx=[1],
+        target={"kind": "musa"},
+        execution_backend="tvm_ffi",
+    )
+    values = torch.linspace(-2, 2, 8).to(_torch_dtype(src_dtype))
+    out = kernel(values.to("musa"))
+    torch.testing.assert_close(out.cpu().float(), values.to(_torch_dtype(dst_dtype)).float(), atol=0, rtol=0)
 
 
 if __name__ == "__main__":
