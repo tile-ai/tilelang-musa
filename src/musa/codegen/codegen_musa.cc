@@ -120,6 +120,26 @@ int GetAsyncCopyTransferBytes(const CallNode *op) {
   return static_cast<int>(bytes);
 }
 
+// Keep the existing narrow SDK types and packed arithmetic ABI unchanged.
+bool UsePackedVectorStorage(DataType t) {
+  const int lanes = t.lanes();
+  return ((t.is_float16() || t.is_bfloat16()) &&
+          ((lanes > 4 && lanes <= 8 && lanes % 2 == 0) || lanes == 12 ||
+           lanes == 16)) ||
+         (t == DataType::Float(32, 6) || t == DataType::Float(32, 8)) ||
+         (t.is_float8() && (lanes == 2 || lanes == 4 || lanes == 8 ||
+                           lanes == 16 || lanes == 32)) ||
+         ((t.is_int() || t.is_uint()) && t.bits() == 8 && lanes == 32) ||
+         (t.is_int() && t.bits() == 32 && (lanes == 16 || lanes == 32)) ||
+         (t.is_vector_bool() && (lanes == 6 || lanes == 8 || lanes == 12 ||
+                                lanes == 16 || lanes == 32));
+}
+
+// Wide predicates match byte-addressable scalar bool Buffer storage.
+DataType VectorStorageElementType(DataType t) {
+  return t.is_vector_bool() ? DataType::UInt(8) : t.element_of();
+}
+
 } // namespace
 
 struct MUSAFastMath {
@@ -427,6 +447,10 @@ std::string CodeGenMUSA::Finish() {
   musa_declare_vector_type_extensions(decl_stream, enable_fp16_, enable_bf16_,
                                       enable_fp8_, enable_fp4_);
 
+  if (need_vector_h_) {
+    decl_stream << "#include <tl_templates/musa/common/vector.h>\n";
+  }
+
   if (enable_warp_shuffle_) {
     decl_stream << _musa_warp_intrinsic_util;
   }
@@ -622,6 +646,8 @@ void CodeGenMUSA::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
         } else {
           os << "uint" << lanes / 2;
         }
+      } else if (lanes == 12 || lanes == 16) {
+        os << "ulonglong" << lanes / 4;
       } else {
         fail = true;
       }
@@ -670,6 +696,8 @@ void CodeGenMUSA::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
       } else {
         os << "uint" << lanes / 2;
       }
+    } else if (lanes == 12 || lanes == 16) {
+      os << "ulonglong" << lanes / 4;
     } else {
       fail = true;
     }
@@ -679,6 +707,8 @@ void CodeGenMUSA::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
     enable_fp8_ = true;
     if (t.lanes() <= 4) {
       os << MUSAGetFP8Type(t);
+    } else if (t.lanes() == 32) {
+      os << "ulonglong4";
     } else {
       os << "uint" << t.lanes() / 4;
     }
@@ -703,11 +733,15 @@ void CodeGenMUSA::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
     os << "bool";
     return;
   } else if (t.is_vector_bool()) {
-    // MUSA does not support bool vectors.
-    // Use ushort vectors to represent instead.
+    // Preserve narrow SDK ushort predicates; wide predicates use bytes to
+    // match scalar bool Buffer storage without compiler bit-packed vectors.
     int n = t.lanes();
     if (n <= 4) {
       os << "ushort" << n;
+      return;
+    } else if (UsePackedVectorStorage(t)) {
+      need_vector_h_ = true;
+      os << "tl::predicate_vector<" << n << ">";
       return;
     }
   } else if (t.is_uint() || t.is_int()) {
@@ -776,6 +810,10 @@ void CodeGenMUSA::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
         enable_int8_ = true;
         os << "int4";
         return;
+      } else if (t.lanes() == 32) {
+        enable_int8_ = true;
+        os << "longlong4";
+        return;
       } else if (!t.is_uint() && t.is_scalar()) {
         os << "signed char";
         break;
@@ -811,7 +849,10 @@ void CodeGenMUSA::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
       break;
     }
     case 32: {
-      if (t.is_scalar()) {
+      if (t.is_int() && (lanes == 16 || lanes == 32)) {
+        need_vector_h_ = true;
+        os << "tl::int32x" << lanes;
+      } else if (t.is_scalar()) {
         os << "int";
       } else if (t.lanes() <= 4) {
         os << "int" << t.lanes();
@@ -863,6 +904,15 @@ void CodeGenMUSA::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
 }
 
 void CodeGenMUSA::PrintVecConstructor(DataType t, std::ostream &os) {
+  if (UsePackedVectorStorage(t)) {
+    need_vector_h_ = true;
+    os << "tl::make_vector<";
+    PrintType(t, os);
+    os << ", ";
+    PrintType(VectorStorageElementType(t), os);
+    os << ">";
+    return;
+  }
   if (t.is_bfloat16() && t.lanes() > 1 && t.lanes() <= 4) {
     os << "make_mt_bfloat16" << t.lanes();
     return;
@@ -984,6 +1034,15 @@ void CodeGenMUSA::PrintVecElemLoad(const std::string &vec, DataType t, int i,
     return;
   }
 
+  if (UsePackedVectorStorage(t)) {
+    ICHECK(i >= 0 && i < t.lanes());
+    need_vector_h_ = true;
+    os << "tl::vector_get<";
+    PrintType(VectorStorageElementType(t), os);
+    os << ">(" << vec << ", " << i << ")";
+    return;
+  }
+
   static const char access[] = {'x', 'y', 'z', 'w'};
   ICHECK(i >= 0 && i < (t.bits() == 8                        ? 16
                         : (t.bits() == 16 || t.bits() == 32) ? 8
@@ -1042,6 +1101,15 @@ void CodeGenMUSA::PrintVecElemLoad(const std::string &vec, DataType t, int i,
 void CodeGenMUSA::PrintVecElemStore(const std::string &vec, DataType t, int i,
                                     const std::string &value) {
   this->PrintIndent();
+  if (UsePackedVectorStorage(t)) {
+    ICHECK(i >= 0 && i < t.lanes());
+    need_vector_h_ = true;
+    std::ostringstream element;
+    PrintType(VectorStorageElementType(t), element);
+    stream << "tl::vector_set<" << element.str() << ">(" << vec << ", " << i
+           << ", static_cast<" << element.str() << ">(" << value << "));\n";
+    return;
+  }
   static const char access[] = {'x', 'y', 'z', 'w'};
   ICHECK(i >= 0 && i < (t.bits() == 8                        ? 16
                         : (t.bits() == 16 || t.bits() == 32) ? 8
@@ -2613,8 +2681,8 @@ void CodeGenMUSA::VisitStmt_(const AllocBufferNode *op) {
 
 void CodeGenMUSA::VisitExpr_(const RampNode *op, std::ostream &os) {
   int lanes = op->dtype.lanes();
-  TVM_FFI_CHECK_LE(lanes, 4, ValueError)
-      << "Ramp of more than 4 lanes is not allowed.";
+  TVM_FFI_CHECK(lanes <= 4 || UsePackedVectorStorage(op->dtype), ValueError)
+      << "Unsupported MUSA Ramp dtype: " << op->dtype;
   PrintVecConstructor(op->dtype, os);
   os << "(";
   for (int i = 0; i < lanes; i++) {
@@ -2629,6 +2697,18 @@ void CodeGenMUSA::VisitExpr_(const RampNode *op, std::ostream &os) {
 void CodeGenMUSA::VisitExpr_(const BroadcastNode *op,
                              std::ostream &os) { // NOLINT(*)
   int lanes = op->dtype.lanes();
+  if (UsePackedVectorStorage(op->dtype)) {
+    std::string value = SSAGetID(PrintExpr(op->value), op->value.dtype());
+    PrintVecConstructor(op->dtype, os);
+    os << "(";
+    for (int i = 0; i < lanes; ++i) {
+      if (i != 0)
+        os << ", ";
+      os << value;
+    }
+    os << ")";
+    return;
+  }
   if ((op->dtype.is_int() || op->dtype.is_uint()) && op->dtype.bits() == 8 &&
       lanes == 4) {
     // make_int8x4
@@ -2759,8 +2839,8 @@ void CodeGenMUSA::VisitExpr_(const BroadcastNode *op,
 }
 
 void CodeGenMUSA::VisitExpr_(const SelectNode *op, std::ostream &os) {
-  // Non-vector cases.
-  if (!op->dtype.is_fixed_length_vector()) {
+  // Scalar predicates select whole values, including vectors.
+  if (op->condition.dtype().is_scalar()) {
     CodeGenC::VisitExpr_(op, os);
     return;
   }
@@ -2775,18 +2855,18 @@ void CodeGenMUSA::VisitExpr_(const SelectNode *op, std::ostream &os) {
   this->PrintType(op->dtype, stream);
   stream << ' ' << r_var << ";\n";
   {
-    std::string c_var = SSAGetID(PrintExpr(op->condition), op->dtype);
+    std::string c_var =
+        SSAGetID(PrintExpr(op->condition), op->condition.dtype());
     std::string t_var = SSAGetID(PrintExpr(op->true_value), op->dtype);
     std::string f_var = SSAGetID(PrintExpr(op->false_value), op->dtype);
 
-    // The condition is stored as an ushort vector.
+    // Access predicate storage using its own dtype, not the result dtype.
     int lanes = op->dtype.lanes();
-    DataType memory_ty(DataType::TypeCode::kUInt, 16, lanes);
 
     for (int i = 0; i < lanes; ++i) {
       std::ostringstream item;
       item << "(bool(";
-      PrintVecElemLoad(c_var, memory_ty, i, item);
+      PrintVecElemLoad(c_var, op->condition.dtype(), i, item);
       item << ")?";
       PrintVecElemLoad(t_var, op->dtype, i, item);
       item << ':';
@@ -2796,6 +2876,47 @@ void CodeGenMUSA::VisitExpr_(const SelectNode *op, std::ostream &os) {
     }
   }
   os << r_var;
+}
+
+void CodeGenMUSA::VisitExpr_(const ShuffleNode *op, std::ostream &os) {
+  bool packed = UsePackedVectorStorage(op->dtype);
+  for (const auto &value : op->vectors) {
+    packed |= UsePackedVectorStorage(value.dtype());
+  }
+  if (!packed) {
+    CodeGenC::VisitExpr_(op, os);
+    return;
+  }
+
+  // Evaluate each operand once. SDK aggregates do not support the generic
+  // multi-vector Shuffle visitor's operator[], so use logical lane access.
+  std::vector<std::string> elements;
+  for (const auto &value : op->vectors) {
+    std::string source = SSAGetID(PrintExpr(value), value.dtype());
+    for (int i = 0; i < value.dtype().lanes(); ++i) {
+      std::ostringstream element;
+      PrintVecElemLoad(source, value.dtype(), i, element);
+      elements.push_back(element.str());
+    }
+  }
+  auto get_element = [&](size_t index) -> const std::string & {
+    const auto *lane = op->indices[index].as<IntImmNode>();
+    ICHECK(lane && lane->value >= 0 &&
+           lane->value < static_cast<int64_t>(elements.size()));
+    return elements[lane->value];
+  };
+  if (op->dtype.is_scalar()) {
+    os << get_element(0);
+    return;
+  }
+  std::string result = name_supply_->FreshName("shuffle_vec");
+  PrintIndent();
+  PrintType(op->dtype, stream);
+  stream << " " << result << "{};\n";
+  for (int i = 0; i < op->dtype.lanes(); ++i) {
+    PrintVecElemStore(result, op->dtype, i, get_element(i));
+  }
+  os << result;
 }
 
 inline void PrintConst(const FloatImmNode *op, std::ostream &os,
@@ -2952,6 +3073,18 @@ void CodeGenMUSA::PrintVecElemLoadExpr(DataType t, int i,
                                        const std::string &value,
                                        std::ostream &os) {
   ICHECK_GT(t.lanes(), 1);
+  if (UsePackedVectorStorage(t)) {
+    if (i == 0) {
+      PrintVecConstructor(t, os);
+      os << "(";
+    } else {
+      os << ", ";
+    }
+    os << value;
+    if (i == t.lanes() - 1)
+      os << ")";
+    return;
+  }
   if (t.bits() == 8 && (t.is_int() || t.is_uint())) {
     if (!(t.lanes() == 2 || t.lanes() == 3)) {
       if (i != 0) {

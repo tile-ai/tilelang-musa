@@ -49,7 +49,7 @@ public:
             need_ldg_stg_h_ || need_cvt_h_ || need_threadblock_swizzle_h_ ||
             need_dp4a_h_ || need_mp31_tme_h_ || need_mp31_sqmma_h_ ||
             need_mp31_wmma_h_ || need_robust_copy_h_ || need_builtin_h_ ||
-            need_mp31_builtin_h_);
+            need_mp31_builtin_h_ || need_vector_h_);
   }
   // override behavior
   void PrintFunctionSignature(const ffi::String &function_name,
@@ -78,6 +78,7 @@ public:
   void VisitExpr_(const RampNode *op, std::ostream &os) final;      // NOLINT(*)
   void VisitExpr_(const SelectNode *op, std::ostream &os) final;    // NOLINT(*)
   void VisitExpr_(const BroadcastNode *op, std::ostream &os) final; // NOLINT(*)
+  void VisitExpr_(const ShuffleNode *op, std::ostream &os) final;
   void VisitExpr_(const FloatImmNode *op, std::ostream &os) final;
   void VisitExpr_(const CallNode *op, std::ostream &os) final;
   void VisitExpr_(const CastNode *op, std::ostream &os) final;
@@ -108,6 +109,7 @@ private:
   // whether enable fp4
   bool enable_fp4_{false};
   bool need_cvt_h_{false};
+  bool need_vector_h_{false};
   bool need_threadblock_swizzle_h_{false};
   bool need_dp4a_h_{false};
   // whether enable int8
