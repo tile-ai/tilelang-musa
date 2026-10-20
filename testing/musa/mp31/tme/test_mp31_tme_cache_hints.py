@@ -115,9 +115,17 @@ def test_mp31_tma_copy_dialect():
 @pytest.mark.parametrize("copy_op", [T.copy, T.tma_copy])
 @pytest.mark.parametrize("name", ["inner_cache_policy", "outer_cache_policy"])
 @pytest.mark.parametrize("value", ["invalid", -1, 4, True, 1.5])
-def test_mp31_tme_cache_invalid_policy(copy_op, name, value):
+def test_mp31_cache_policy_validation(copy_op, name, value):
     src = tvm.tirx.decl_buffer((128,), "float32", scope="global")
     shared = tvm.tirx.decl_buffer((128,), "float32", scope="shared")
+    if copy_op is T.copy and name == "inner_cache_policy" and value == 4:
+        # Ordinary copy's LSU extension recognizes no_override=4. Explicit
+        # TME copies and outer policy 4 remain invalid, as checked below.
+        for options in ({name: value}, {"annotations": {name: value}}):
+            call = copy_op(src, shared, **options)
+            assert int(call.annotations["lsu_cache_hint"]) == 1
+            assert int(call.annotations[name]) == 4
+        return
     with pytest.raises(ValueError, match=name):
         copy_op(src, shared, **{name: value})
     with pytest.raises(ValueError, match=name):

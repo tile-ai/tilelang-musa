@@ -9,9 +9,9 @@
 
 #include <unordered_map>
 
+#include "musa/op/builtin.h"
 #include "musa/runtime.h"
 #include "musa/target_utils.h"
-#include "musa/op/builtin.h"
 #include "op/builtin.h"
 #include "support/check.h"
 
@@ -119,14 +119,18 @@ private:
       return StmtExprMutator::VisitStmt_(op);
     }
 
-    // MTCC MP31 reserves async barrier id 0.
-    int base = 1;
+    Array<Stmt> bindings;
     for (auto buffer : barrier_buffers) {
       ICHECK(buffer->shape.size() == 1);
       auto extent = buffer->shape[0].as<IntImmNode>();
-      ICHECK(extent) << "MP31 TME barriers require a static allocation size";
-      barrier_base_.emplace(buffer->data.get(), base);
-      base += static_cast<int>(extent->value);
+      ICHECK(extent && extent->value > 0 && extent->value <= INT32_MAX)
+          << "MP31 barriers require a positive static allocation size";
+      Var base(buffer->name + "_barrier_base", DataType::Int(32));
+      ICHECK(barrier_base_.emplace(buffer->data.get(), base).second);
+      barrier_extent_.emplace(buffer->data.get(), extent->value);
+      bindings.push_back(Bind(base, Call(DataType::Int(32), barrier_alloc(),
+                                         {Integer(next_barrier_token_++),
+                                          Integer(extent->value)})));
     }
 
     SBlock block = Downcast<SBlock>(StmtExprMutator::VisitStmt_(op));
@@ -139,25 +143,26 @@ private:
     }
     block_ptr->alloc_buffers = kept;
 
-    Array<Stmt> init;
-    init.push_back(Evaluate(
-        Call(DataType::Handle(), builtin::create_barriers(), {base - 1})));
+    // Assign contiguous, non-overlapping hardware ranges after host/device
+    // splitting, rather than restarting from 1 in every lexical SBlock.
+    Array<Stmt> init = bindings;
     for (auto buffer : barrier_buffers) {
       auto it = barrier_base_.find(buffer->data.get());
       auto ann = block->annotations.Get("barrier_init");
-      if (!ann) {
-        continue;
-      }
+      ICHECK(ann) << "MP31 barrier allocation requires barrier_init metadata";
       auto init_map = ann->as<Map<Var, Array<PrimExpr>>>();
-      if (!init_map || !init_map.value().count(buffer->data)) {
-        continue;
-      }
+      ICHECK(init_map && init_map.value().count(buffer->data))
+          << "MP31 barrier allocation is missing arrival counts";
       auto counts = init_map.value().at(buffer->data);
+      ICHECK_EQ(counts.size(), barrier_extent_.at(buffer->data.get()))
+          << "MP31 barrier allocation/count size mismatch";
       for (size_t i = 0; i < counts.size(); ++i) {
+        const auto *count = counts[i].as<IntImmNode>();
+        ICHECK(count && count->value > 0 && count->value <= INT32_MAX)
+            << "MP31 barrier arrival counts must be positive int32 constants";
         init.push_back(Evaluate(
             Call(DataType::Handle(), builtin::ptx_init_barrier_thread_count(),
-                 {IntImm(DataType::Int(32), it->second + static_cast<int>(i)),
-                  counts[i]})));
+                 {it->second + Integer(static_cast<int>(i)), counts[i]})));
       }
     }
     // Match CUDA LowerSharedBarrier: no TME transaction may observe the
@@ -176,17 +181,21 @@ private:
     }
     ICHECK_EQ(op->indices.size(), 1U);
     PrimExpr index = op->indices[0];
-    if (it->second != 0) {
-      index += it->second;
+    if (const auto *constant = index.as<IntImmNode>()) {
+      ICHECK(constant->value >= 0 &&
+             constant->value < barrier_extent_.at(op->buffer->data.get()))
+          << "MP31 barrier index out of range";
     }
-    return index;
+    return it->second + index;
   }
 
   std::unordered_map<Call, Var, StructuralHash, tirx::ExprDeepEqual>
       descriptor_map_;
   Map<Var, Array<PrimExpr>> desc_init_args_;
   std::vector<std::pair<Var, Array<PrimExpr>>> desc_inits_;
-  std::unordered_map<const VarNode *, int> barrier_base_;
+  std::unordered_map<const VarNode *, PrimExpr> barrier_base_;
+  std::unordered_map<const VarNode *, int64_t> barrier_extent_;
+  int next_barrier_token_{0};
   Array<Stmt> prefetch_calls_;
   bool enable_prefetch_{false};
 };

@@ -822,6 +822,7 @@ namespace musa {
 // Retain hints until after cast decomposition and memory/layout legalization.
 static constexpr const char *kLsuCopyHints = "musa.lsu_copy_hints";
 
+TVM_DLL const Op &barrier_alloc();
 TVM_DLL const Op &async_copy_commit_group();
 TVM_DLL const Op &async_copy_wait_group();
 TVM_DLL const Op &fma4();

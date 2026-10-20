@@ -11,6 +11,11 @@ namespace tvm {
 namespace tl {
 namespace musa {
 
+const Op &barrier_alloc() {
+  static const Op &op = Op::Get("tl.musa.barrier_alloc");
+  return op;
+}
+
 const Op &async_copy_commit_group() {
   static const Op &op = Op::Get("tl.musa.async_copy_commit_group");
   return op;
@@ -52,6 +57,13 @@ const Op &lsu_ld_volatile_cache_hint() {
 
 using namespace tvm;
 using namespace tvm::tirx;
+
+// Compiler allocation token, resolved per device function after splitting.
+// EmbedInfo prevents ordinary arithmetic CSE from merging independent pools.
+TVM_REGISTER_OP("tl.musa.barrier_alloc")
+    .set_num_inputs(2)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kEmbedInfo));
 
 TVM_REGISTER_OP("tl.musa.sched_boundary")
     .set_num_inputs(0)

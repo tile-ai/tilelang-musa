@@ -32,6 +32,15 @@ public:
           << "MUSA partial sync requires a single existing barrier pool";
       base_count_ = Downcast<IntImm>(op->args[0])->value;
       ICHECK_GE(base_count_, 0);
+    } else if (op->op.same_as(musa::barrier_alloc())) {
+      ICHECK_EQ(op->args.size(), 2U);
+      const auto *token = op->args[0].as<IntImmNode>();
+      const auto *size = op->args[1].as<IntImmNode>();
+      ICHECK(token && token->value >= 0 && token->value <= INT32_MAX);
+      ICHECK(size && size->value > 0 && size->value <= INT32_MAX);
+      auto [entry, inserted] = allocations_.emplace(
+          static_cast<int>(token->value), static_cast<int>(size->value));
+      ICHECK(inserted || entry->second == size->value);
     } else if (op->op.same_as(builtin::tvm_storage_sync()) &&
                op->args.size() == 3U && IsSharedSync(op)) {
       const auto *barrier_id = op->args[1].as<IntImmNode>();
@@ -57,6 +66,7 @@ public:
   const std::map<int, PrimExpr> &partial_counts() const {
     return partial_counts_;
   }
+  const std::map<int, int> &allocations() const { return allocations_; }
 
   static bool IsSharedSync(const CallNode *op) {
     const auto *scope = op->args[0].as<StringImmNode>();
@@ -66,12 +76,21 @@ public:
 private:
   int base_count_{-1};
   std::map<int, PrimExpr> partial_counts_;
+  std::map<int, int> allocations_;
 };
 
 class PartialSyncLowerer : public StmtExprMutator {
 public:
-  PartialSyncLowerer(int base_count, std::map<int, PrimExpr> partial_counts)
-      : base_count_(base_count), partial_counts_(std::move(partial_counts)) {}
+  PartialSyncLowerer(int base_count, std::map<int, PrimExpr> partial_counts,
+                     const std::map<int, int> &allocations)
+      : base_count_(base_count), partial_counts_(std::move(partial_counts)) {
+    for (const auto &[token, size] : allocations) {
+      ICHECK_LE(size, INT32_MAX - base_count_);
+      allocation_bases_.emplace(token, base_count_ + 1);
+      base_count_ += size;
+    }
+    ICHECK_LE(partial_counts_.size(), INT32_MAX - base_count_);
+  }
 
   Stmt Rewrite(Stmt body) {
     body = VisitStmt(std::move(body));
@@ -89,9 +108,11 @@ public:
     }
     // All threads must see leader initialization before any subgroup arrives.
     // This prologue barrier is outside users' divergent participant branches.
-    prefix.push_back(
-        Evaluate(Call(DataType::Handle(), builtin::tvm_storage_sync(),
-                      {StringImm("shared")})));
+    if (!partial_counts_.empty()) {
+      prefix.push_back(
+          Evaluate(Call(DataType::Handle(), builtin::tvm_storage_sync(),
+                        {StringImm("shared")})));
+    }
     prefix.push_back(body);
     body = SeqStmt(prefix);
     ffi::Map<ffi::String, ffi::Any> annotations = {
@@ -104,6 +125,14 @@ public:
   }
 
 private:
+  PrimExpr VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(musa::barrier_alloc())) {
+      int token = static_cast<int>(Downcast<IntImm>(op->args[0])->value);
+      return Integer(allocation_bases_.at(token));
+    }
+    return StmtExprMutator::VisitExpr_(op);
+  }
+
   int HardwareId(int partial_id) const {
     auto entry = partial_counts_.find(partial_id);
     ICHECK(entry != partial_counts_.end());
@@ -156,6 +185,7 @@ private:
   }
 
   int base_count_;
+  std::map<int, int> allocation_bases_;
   std::map<int, PrimExpr> partial_counts_;
   std::map<int, Buffer> phase_vars_by_id_;
   std::vector<Buffer> phase_vars_;
@@ -164,12 +194,13 @@ private:
 PrimFunc LowerPartialThreadSync(PrimFunc func) {
   PartialSyncCollector collector;
   collector(func->body);
-  if (collector.partial_counts().empty()) {
+  if (collector.partial_counts().empty() && collector.allocations().empty()) {
     return func;
   }
   auto *node = func.CopyOnWrite();
   node->body =
-      PartialSyncLowerer(collector.base_count(), collector.partial_counts())
+      PartialSyncLowerer(collector.base_count(), collector.partial_counts(),
+                         collector.allocations())
           .Rewrite(std::move(node->body));
   return func;
 }

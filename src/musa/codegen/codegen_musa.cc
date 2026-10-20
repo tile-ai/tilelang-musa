@@ -263,6 +263,8 @@ void CodeGenMUSA::Init(bool output_ssa) { CodeGenC::Init(output_ssa); }
 void CodeGenMUSA::PrintFunctionSignature(const ffi::String &function_name,
                                          const PrimFunc &func,
                                          std::ostream &os) {
+  // Pools are allocated per device function, not per generated source module.
+  barrier_count_ = -1;
   auto calling_conv = func->GetAttr<Integer>(
       tvm::attr::kCallingConv, Integer(tvm::CallingConv::kDefault));
   if (calling_conv == CallingConv::kDeviceKernelLaunch) {
