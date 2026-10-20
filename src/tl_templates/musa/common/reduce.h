@@ -11,20 +11,14 @@ namespace tl {
 template <typename T, typename ReduceOp>
 TL_DEVICE T warp_reduce(T value, ReduceOp op);
 
-template <typename T> struct AccType {
-  using type = T;
-};
+template <typename T> struct AccType { using type = T; };
 
 #ifdef TL_MUSA_ENABLE_FP16
-template <> struct AccType<half> {
-  using type = float;
-};
+template <> struct AccType<half> { using type = float; };
 #endif
 
 #ifdef TL_MUSA_ENABLE_BF16
-template <> struct AccType<mt_bfloat16> {
-  using type = float;
-};
+template <> struct AccType<mt_bfloat16> { using type = float; };
 #endif
 
 struct SumOp {
@@ -118,7 +112,9 @@ struct BitXorOp {
 };
 
 struct SyncThreadsBarrier {
-  template <int phase = 0> static TL_DEVICE void sync() { __syncthreads(); }
+  template <int phase = 0> static TL_DEVICE void sync(int = 0) {
+    __syncthreads();
+  }
 };
 
 template <typename T>
@@ -159,20 +155,22 @@ struct AllReduce {
   static_assert(((threads / scale) & (threads / scale - 1)) == 0,
                 "tl::AllReduce reduce width must be a power of two");
 
-  template <typename T> static TL_DEVICE T run(T x, T *red_buf = nullptr) {
+  template <typename T>
+  static TL_DEVICE T run(T x, T *red_buf = nullptr, int barrier_base = 0) {
     if constexpr (threads == scale) {
       return x;
     } else {
-      return butterfly_reduce_scalar(x, red_buf);
+      return butterfly_reduce_scalar(x, red_buf, barrier_base);
     }
   }
 
   template <typename T>
-  static TL_DEVICE void run_batch(T *x, T *red_buf = nullptr) {
+  static TL_DEVICE void run_batch(T *x, T *red_buf = nullptr,
+                                  int barrier_base = 0) {
     if constexpr (threads == scale) {
       return;
     } else {
-      butterfly_reduce_batch(x, red_buf);
+      butterfly_reduce_batch(x, red_buf, barrier_base);
     }
   }
 
@@ -181,12 +179,13 @@ private:
                          batch_size, workspace_stride>;
 
   template <typename T>
-  static TL_DEVICE T butterfly_reduce_scalar(T x, T *red_buf) {
+  static TL_DEVICE T butterfly_reduce_scalar(T x, T *red_buf,
+                                             int barrier_base) {
     constexpr int offset = threads / 2;
     if constexpr (offset >= 32) {
-      Barrier::template sync<1>();
+      Barrier::template sync<1>(barrier_base);
       red_buf[threadIdx.x - thread_offset] = x;
-      Barrier::template sync<2>();
+      Barrier::template sync<2>(barrier_base);
       x = Reducer()(x, red_buf[(threadIdx.x - thread_offset) ^ offset]);
     } else {
       x = Reducer()(x, tl::shfl_xor_sync(uint32_t(-1), x, offset));
@@ -194,20 +193,21 @@ private:
     if constexpr (offset == scale) {
       return x;
     } else {
-      return Next::run(x, red_buf);
+      return Next::run(x, red_buf, barrier_base);
     }
   }
 
   template <typename T>
-  static TL_DEVICE void butterfly_reduce_batch(T *x, T *red_buf) {
+  static TL_DEVICE void butterfly_reduce_batch(T *x, T *red_buf,
+                                               int barrier_base) {
     constexpr int offset = threads / 2;
     if constexpr (offset >= 32) {
-      Barrier::template sync<1>();
+      Barrier::template sync<1>(barrier_base);
 #pragma unroll
       for (int i = 0; i < batch_size; i++) {
         red_buf[(threadIdx.x - thread_offset) + i * workspace_stride] = x[i];
       }
-      Barrier::template sync<2>();
+      Barrier::template sync<2>(barrier_base);
 #pragma unroll
       for (int i = 0; i < batch_size; i++) {
         x[i] =
@@ -223,7 +223,7 @@ private:
     if constexpr (offset == scale) {
       return;
     } else {
-      Next::run_batch(x, red_buf);
+      Next::run_batch(x, red_buf, barrier_base);
     }
   }
 };

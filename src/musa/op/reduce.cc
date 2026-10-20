@@ -6,6 +6,7 @@
 #include "backend/common/op/reduce.h"
 
 #include "backend/common/target_utils.h"
+#include "musa/op/reduce_sync.h"
 
 #include <tvm/tirx/stmt_functor.h>
 
@@ -66,17 +67,23 @@ class NanReduceRewriter : public StmtExprMutator {
   }
 };
 
-void CheckSyncThreadsScope(int reducing_threads, PrimExpr all_threads) {
+void CheckAllReduceScope(int reducing_threads, PrimExpr all_threads,
+                         Target target) {
   if (reducing_threads <= 32) {
     return;
   }
   const int64_t *all_threads_value = as_const_int(all_threads);
   ICHECK(all_threads_value != nullptr)
-      << "MUSA tl.reduce with SyncThreadsBarrier requires a compile-time "
+      << "MUSA tl.reduce requires a compile-time "
          "constant thread extent.";
-  ICHECK_EQ(reducing_threads, *all_threads_value)
-      << "MUSA tl.reduce with SyncThreadsBarrier only supports full-block "
-         "reductions when more than 32 threads participate.";
+  if (!TargetIsMP31(target)) {
+    ICHECK_EQ(reducing_threads, *all_threads_value)
+        << "MUSA SyncThreadsBarrier requires a full-block reduction";
+    return;
+  }
+  ICHECK_LE(reducing_threads, *all_threads_value);
+  ICHECK_EQ(*all_threads_value % reducing_threads, 0)
+      << "MUSA AllReduce requires complete concurrent reduction groups";
 }
 
 struct Reduce : backend::ReduceLowerer<Reduce> {
@@ -135,17 +142,21 @@ struct Reduce : backend::ReduceLowerer<Reduce> {
 
   static Stmt Lower(const ReduceOpNode &op, const LowerArgs &lower_args,
                     arith::Analyzer *analyzer) {
+    auto scoped = ScopedReduceArgs(op, lower_args, analyzer);
     if (!op.nan_propagate ||
         !(op.type->IsMax() || op.type->IsMin() || op.type->IsAbsMax())) {
-      return backend::ReduceLowerer<Reduce>::Lower(op, lower_args, analyzer);
+      return WithReduceSync(
+          backend::ReduceLowerer<Reduce>::Lower(op, scoped, analyzer), scoped);
     }
     auto ordinary = make_object<ReduceOpNode>(op);
     ordinary->nan_propagate = false;
     if (IsLocalBuffer(op.src) && IsLocalBuffer(op.dst, /*allow_var=*/true)) {
       return NanReduceRewriter()(LowerLocalScalar(*ordinary, lower_args));
     }
-    return NanReduceRewriter()(
-        backend::ReduceLowerer<Reduce>::Lower(*ordinary, lower_args, analyzer));
+    return WithReduceSync(
+        NanReduceRewriter()(
+            backend::ReduceLowerer<Reduce>::Lower(*ordinary, scoped, analyzer)),
+        scoped);
   }
 
   static bool AllReduceNeedsWorkspace(int reducing_threads, int, Target) {
@@ -162,23 +173,30 @@ struct Reduce : backend::ReduceLowerer<Reduce> {
                                         int reducing_threads, int scale,
                                         PrimExpr thread_offset,
                                         PrimExpr all_threads, int batch,
-                                        int workspace_stride, Target) {
-    CheckSyncThreadsScope(reducing_threads, all_threads);
+                                        int workspace_stride, Target target) {
+    CheckAllReduceScope(reducing_threads, all_threads, target);
     std::stringstream ss;
     ss << "tl::AllReduce<" << reducer << ", " << reducing_threads << ", "
-       << scale << ", " << thread_offset << ", tl::SyncThreadsBarrier, "
-       << batch << ", " << workspace_stride << ">::run_batch";
+       << scale << ", " << thread_offset << ", "
+       << (TargetIsMP31(target) && reducing_threads > 32
+               ? "tl::ReduceBarrier"
+               : "tl::SyncThreadsBarrier")
+       << ", " << batch << ", " << workspace_stride << ">::run_batch";
     return ss.str();
   }
 
   static std::string MakeScalarAllReduce(std::string reducer,
                                          int reducing_threads, int scale,
                                          PrimExpr thread_offset,
-                                         PrimExpr all_threads, Target) {
-    CheckSyncThreadsScope(reducing_threads, all_threads);
+                                         PrimExpr all_threads, Target target) {
+    CheckAllReduceScope(reducing_threads, all_threads, target);
     std::stringstream ss;
     ss << "tl::AllReduce<" << reducer << ", " << reducing_threads << ", "
-       << scale << ", " << thread_offset << ">::run";
+       << scale << ", " << thread_offset;
+    if (TargetIsMP31(target) && reducing_threads > 32) {
+      ss << ", tl::ReduceBarrier";
+    }
+    ss << ">::run";
     return ss.str();
   }
 };

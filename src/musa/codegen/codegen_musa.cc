@@ -471,6 +471,9 @@ std::string CodeGenMUSA::Finish() {
   if (need_builtin_h_) {
     decl_stream << "#include <tl_templates/musa/common/builtin.h>\n";
   }
+  if (need_mp31_reduce_h_) {
+    decl_stream << "#include <tl_templates/musa/mp31/reduce.h>\n";
+  }
   if (need_mp31_builtin_h_) {
     if (enable_fp16_) {
       decl_stream << "#define TL_MUSA_ENABLE_FP16\n";
@@ -1365,6 +1368,9 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
   }
   if (static_cast<std::string>(global_symbol).rfind("tl::AllReduce<", 0) == 0) {
     need_reduce_h_ = true;
+    if (global_symbol.find("tl::ReduceBarrier") != std::string::npos) {
+      need_mp31_reduce_h_ = true;
+    }
   }
   if (static_cast<std::string>(global_symbol).rfind("tl::CumSum", 0) == 0 ||
       static_cast<std::string>(global_symbol).rfind("tl::CumMax", 0) == 0) {

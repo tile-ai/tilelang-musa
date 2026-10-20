@@ -131,6 +131,7 @@ private:
   bool need_debug_h_{false};
   // whether need tl reduce helpers
   bool need_reduce_h_{false};
+  bool need_mp31_reduce_h_{false};
   // whether need tl scan helpers
   bool need_scan_h_{false};
   // whether need tl async-copy helpers
