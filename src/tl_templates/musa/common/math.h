@@ -28,6 +28,26 @@ TL_DEVICE mt_bfloat16 htan(mt_bfloat16 x) {
 
 namespace tl {
 
+// Preserve develop's native packed RTZ behavior on MP31 and scalar fused
+// fmaf behavior on MP22; these are not identical rounding modes.
+TL_DEVICE float4 fma4(float4 a, float4 b, float4 c) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return ::fma(a, b, c);
+#else
+  return float4{fmaf(a.x, b.x, c.x), fmaf(a.y, b.y, c.y),
+                fmaf(a.z, b.z, c.z), fmaf(a.w, b.w, c.w)};
+#endif
+}
+
+TL_DEVICE float4 fma4(float a, float4 b, float c) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return ::fma(a, b, c);
+#else
+  return float4{fmaf(a, b.x, c), fmaf(a, b.y, c), fmaf(a, b.z, c),
+                fmaf(a, b.w, c)};
+#endif
+}
+
 TL_DEVICE float2 vec_exp2_f2(float2 a) {
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
   return __exp2f(a);

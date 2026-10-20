@@ -11,6 +11,11 @@ namespace tvm {
 namespace tl {
 namespace musa {
 
+const Op &fma4() {
+  static const Op &op = Op::Get("tl.musa.fma4");
+  return op;
+}
+
 const Op &ffs() {
   static const Op &op = Op::Get("tl.musa.ffs");
   return op;
@@ -37,6 +42,12 @@ const Op &lsu_ld_volatile_cache_hint() {
 
 using namespace tvm;
 using namespace tvm::tirx;
+
+TVM_REGISTER_OP("tl.musa.fma4")
+    .set_num_inputs(3)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kPure))
+    .set_attr<TScriptPrinterName>("TScriptPrinterName", "fma4");
 
 // Thread-local bit operation: no memory or execution-mask dependency.
 TVM_REGISTER_OP("tl.musa.ffs")

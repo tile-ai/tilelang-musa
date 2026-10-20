@@ -1420,6 +1420,22 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     return;
   }
 
+  if (op->op.same_as(tl::musa::fma4())) {
+    ICHECK_EQ(op->args.size(), 3U);
+    const DataType vector = DataType::Float(32, 4);
+    const DataType scalar = DataType::Float(32);
+    ICHECK(op->dtype == vector && op->args[1].dtype() == vector &&
+           ((op->args[0].dtype() == vector &&
+             op->args[2].dtype() == vector) ||
+            (op->args[0].dtype() == scalar &&
+             op->args[2].dtype() == scalar)))
+        << "MUSA fma4 requires FP32 x4 VVV or FP32 SVS operands";
+    need_math_h_ = true;
+    os << "tl::fma4(" << PrintExpr(op->args[0]) << ", "
+       << PrintExpr(op->args[1]) << ", " << PrintExpr(op->args[2]) << ")";
+    return;
+  }
+
   if (op->op.same_as(tl::add2()) || op->op.same_as(tl::sub2()) ||
       op->op.same_as(tl::mul2()) || op->op.same_as(tl::fma2()) ||
       op->op.same_as(tl::max2()) || op->op.same_as(tl::min2()) ||

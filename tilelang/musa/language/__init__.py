@@ -45,6 +45,7 @@ from tilelang.language.math_intrinsics import (  # noqa: F401
 
 from .kernel import Kernel  # noqa: F401
 from .loop import Unroll, unroll  # noqa: F401
+from .math_intrinsics import fma4  # noqa: F401
 from .reduce_op import *  # noqa: F401,F403
 from .reduce_op import __all__ as _REDUCE_ALL
 from .builtin import *  # noqa: F401,F403
@@ -77,6 +78,7 @@ _MUSA_API_ALL = (
     "barrier_arrive",
     "barrier_wait",
     "fast_rcp",
+    "fma4",
     "get_lane_idx",
     "get_warp_idx",
     "get_warp_idx_sync",
