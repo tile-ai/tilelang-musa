@@ -21,6 +21,8 @@ using namespace ffi;
 
 namespace musa {
 
+constexpr const char *kFMA = "musa.fma";
+
 struct Gemm {
 private:
   static String SelectSqmmaGemm(const GemmNode &op, int block_size,
@@ -42,6 +44,13 @@ private:
         << "MUSA T.gemm keeps synchronous semantics; use T.sqmma_gemm() "
            "and T.wait_sqmma() for explicit asynchronous SQMMA.";
     if (IsSharedBuffer(op.a_) && IsSharedBuffer(op.b_)) {
+      // Preserve FP32 precision: tensor instructions require an explicit TF32
+      // dtype. Other hardware/fallback selection remains a separate change.
+      if (TargetIsMP31(target) && op.a_->dtype == DataType::Float(32) &&
+          op.b_->dtype == DataType::Float(32) &&
+          op.c_->dtype == DataType::Float(32) && IsFragmentBuffer(op.c_)) {
+        return kFMA;
+      }
       return SelectSqmmaGemm(op, block_size, target);
     }
     if (IsFragmentBuffer(op.a_) && IsFragmentBuffer(op.b_)) {
@@ -71,6 +80,15 @@ public:
   static std::pair<int, int>
   ComputeWarpPartition(const GemmWarpPolicyNode &policy, int M, int N,
                        int block_size, Target target, String gemm_inst) {
+    if (gemm_inst == kFMA) {
+      const int warp_size = TargetMUSAGetWarpSize(target);
+      ICHECK_GT(block_size, 0);
+      ICHECK_EQ(block_size % warp_size, 0);
+      // Output elements are distributed linearly, not as an MMA warp tile.
+      policy.m_warp = 1;
+      policy.n_warp = block_size / warp_size;
+      return {policy.m_warp, policy.n_warp};
+    }
     if (mp31::WMMA::IsInstruction(gemm_inst)) {
       return mp31::WMMA::ComputeWarpPartition(policy, M, N, block_size, target,
                                               gemm_inst);
@@ -85,6 +103,9 @@ public:
   }
 
   static bool ReuseExistingSharedLayout(String gemm_inst) {
+    if (gemm_inst == kFMA) {
+      return false;
+    }
     if (mp31::WMMA::IsInstruction(gemm_inst)) {
       return mp31::WMMA::ReuseExistingSharedLayout(gemm_inst);
     }

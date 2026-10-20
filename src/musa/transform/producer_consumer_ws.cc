@@ -1852,7 +1852,11 @@ private:
     }
     if (!has_simt_producer && !has_cp_async_producer &&
         num_producer_groups > 0) {
-      for (int g = 0; g < num_producer_groups; ++g) {
+      // Merged TME copies share one forward group. Iterating over the
+      // original copy count would arrive on back-pressure slots as well,
+      // releasing shared stages before a slower consumer has finished.
+      const int forward_groups = can_merge_tma_barriers ? 1 : num_producer_groups;
+      for (int g = 0; g < forward_groups; ++g) {
         int fwd_base = g * num_stages;
         producer_stmts.push_back(MakeArriveBarrier(
             barrier_buf, IntImm(DataType::Int(32), fwd_base) + p_stage_expr));
