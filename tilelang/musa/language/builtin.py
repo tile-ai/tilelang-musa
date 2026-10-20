@@ -105,6 +105,70 @@ def fence_sys() -> tirx.Call:
     return tirx.call_intrin("handle", tirx.op.Op.get("tl.musa.fence_sys"))
 
 
+def sched_boundary() -> tirx.Call:
+    """Emit a compiler memory scheduling boundary, not a hardware fence.
+
+    MTCC 5.3+ receives an empty volatile assembly with a memory clobber.
+    Older SDKs receive no marker because their fence pass cannot handle it
+    safely. This does not wait for copies, synchronize threads, or disable
+    TileLang's automatic synchronization passes.
+    """
+    return tirx.call_intrin("void", tirx.op.Op.get("tl.musa.sched_boundary"))
+
+
+def _async_copy_group_id(group_id: int | tirx.IntImm) -> int:
+    if isinstance(group_id, tirx.IntImm) and str(group_id.dtype) != "bool":
+        group_id = int(group_id)
+    if not isinstance(group_id, int) or isinstance(group_id, bool):
+        raise TypeError("group_id must be a non-negative compile-time integer")
+    if not 0 <= group_id <= 0x7FFFFFFF:
+        raise ValueError("group_id must be in [0, 2**31 - 1]")
+    return group_id
+
+
+def async_copy_commit_group(group_id: int | tirx.IntImm) -> tirx.Call:
+    """Commit a logical asynchronous-copy group across basic blocks.
+
+    Forward to the SDK's tagged LDLMS compiler primitive on MP31+ when
+    available. Older SDKs and MP22 use an empty commit and a wait-all fallback
+    in async_copy_wait_group. IDs are compile-time, non-negative int32 values,
+    not a hardware outstanding-group count. Does not synchronize threads.
+    Every committed path must contain actual async copies: current MTCC rejects
+    an empty group, including a commit after a branch that may skip the copy.
+    """
+    return tirx.call_intrin("void", tirx.op.Op.get("tl.musa.async_copy_commit_group"), _async_copy_group_id(group_id))
+
+
+def async_copy_wait_group(group_id: int | tirx.IntImm) -> tirx.Call:
+    """Wait for a previously committed logical copy group in this thread.
+
+    MP22 and SDKs without tagged groups wait for all preceding async copies.
+    Use a separate thread barrier before consuming other threads' shared
+    writes. This explicit interface does not change ordinary T.copy waits.
+    """
+    return tirx.call_intrin("void", tirx.op.Op.get("tl.musa.async_copy_wait_group"), _async_copy_group_id(group_id))
+
+
+def ldlms_crossbb_commit_0() -> tirx.Call:
+    """Compatibility spelling for async_copy_commit_group(0)."""
+    return async_copy_commit_group(0)
+
+
+def ldlms_crossbb_wait_0() -> tirx.Call:
+    """Compatibility spelling for async_copy_wait_group(0)."""
+    return async_copy_wait_group(0)
+
+
+def ldlms_crossbb_commit_1() -> tirx.Call:
+    """Compatibility spelling for async_copy_commit_group(1)."""
+    return async_copy_commit_group(1)
+
+
+def ldlms_crossbb_wait_1() -> tirx.Call:
+    """Compatibility spelling for async_copy_wait_group(1)."""
+    return async_copy_wait_group(1)
+
+
 def sync_warp(mask: int | tirx.PrimExpr | None = None) -> tirx.Call:
     """Synchronize a native MUSA warp through the SDK's ``__syncwarp``.
 
@@ -161,4 +225,17 @@ def lsu_ld_cache_hint(
     return tirx.call_intrin(str(src.dtype), tirx.op.Op.get(name), src, inner, outer, coherence, l2_policy)
 
 
-__all__ = ["__ffs", "mul_half_float_to_bfloat16_x4", "fence_sys", "sync_warp", "lsu_ld_cache_hint"]
+__all__ = [
+    "__ffs",
+    "mul_half_float_to_bfloat16_x4",
+    "fence_sys",
+    "sched_boundary",
+    "async_copy_commit_group",
+    "async_copy_wait_group",
+    "ldlms_crossbb_commit_0",
+    "ldlms_crossbb_wait_0",
+    "ldlms_crossbb_commit_1",
+    "ldlms_crossbb_wait_1",
+    "sync_warp",
+    "lsu_ld_cache_hint",
+]

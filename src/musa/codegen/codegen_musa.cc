@@ -1343,7 +1343,8 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
                                   const ffi::Array<PrimExpr> &args,
                                   bool skip_first_arg,
                                   std::ostream &os) { // NOLINT(*)
-  if (global_symbol == "tl::fence_sys" || global_symbol == "tl::sync_warp") {
+  if (global_symbol == "tl::fence_sys" || global_symbol == "tl::sync_warp" ||
+      global_symbol == "tl::sched_boundary") {
     need_builtin_h_ = true;
   }
   if (global_symbol == "tl::fast_div" || global_symbol == "tl::fast_mod") {
@@ -1976,6 +1977,17 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
         barrier_name_ + "[" + std::to_string(barrier_id) + "]";
     this->stream << PrintCpAsyncBulkAsm(dst, dst_offset, src, src_offset, size,
                                         barrier);
+  } else if (op->op.same_as(tl::musa::async_copy_commit_group()) ||
+             op->op.same_as(tl::musa::async_copy_wait_group())) {
+    ICHECK_EQ(op->args.size(), 1U);
+    const auto *id = op->args[0].as<IntImmNode>();
+    ICHECK(id && id->value >= 0 && id->value <= INT32_MAX)
+        << "async copy group id must be a non-negative int32 immediate";
+    need_async_copy_h_ = true;
+    os << (op->op.same_as(tl::musa::async_copy_commit_group())
+               ? "tl::async_copy_commit_group<"
+               : "tl::async_copy_wait_group<")
+       << id->value << ">()";
   } else if (op->op.same_as(builtin::ptx_commit_group())) {
     need_async_copy_h_ = true;
     os << "tl::cp_async_commit()";

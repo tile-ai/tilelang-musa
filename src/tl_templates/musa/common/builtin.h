@@ -41,6 +41,16 @@ TL_DEVICE BFloat164 mul_half_float_to_bfloat16_x4(Half4 lhs, float4 rhs) {
 
 TL_DEVICE void fence_sys() { __threadfence_system(); }
 
+TL_DEVICE void sched_boundary() {
+#if defined(__MUSACC_VER_MAJOR__) &&                                    \
+    (__MUSACC_VER_MAJOR__ > 5 ||                                       \
+     (__MUSACC_VER_MAJOR__ == 5 && __MUSACC_VER_MINOR__ >= 3))
+  asm volatile("" ::: "memory");
+#endif
+  // Legacy MTCC's fence pass cannot safely handle the memory-clobber marker.
+  // Neither this marker nor its legacy no-op is a hardware synchronization.
+}
+
 // One-based position of the lowest set bit, or zero for a zero input.
 TL_DEVICE int ffs(int value) { return __ffs(value); }
 

@@ -11,6 +11,16 @@ namespace tvm {
 namespace tl {
 namespace musa {
 
+const Op &async_copy_commit_group() {
+  static const Op &op = Op::Get("tl.musa.async_copy_commit_group");
+  return op;
+}
+
+const Op &async_copy_wait_group() {
+  static const Op &op = Op::Get("tl.musa.async_copy_wait_group");
+  return op;
+}
+
 const Op &fma4() {
   static const Op &op = Op::Get("tl.musa.fma4");
   return op;
@@ -42,6 +52,22 @@ const Op &lsu_ld_volatile_cache_hint() {
 
 using namespace tvm;
 using namespace tvm::tirx;
+
+TVM_REGISTER_OP("tl.musa.sched_boundary")
+    .set_num_inputs(0)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque))
+    .set_attr<TGlobalSymbol>("TGlobalSymbol", "tl::sched_boundary");
+
+TVM_REGISTER_OP("tl.musa.async_copy_commit_group")
+    .set_num_inputs(1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TVM_REGISTER_OP("tl.musa.async_copy_wait_group")
+    .set_num_inputs(1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
 
 TVM_REGISTER_OP("tl.musa.fma4")
     .set_num_inputs(3)

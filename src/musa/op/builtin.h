@@ -818,6 +818,8 @@ TVM_DLL const Op &mvb_stage_index();
 
 namespace musa {
 
+TVM_DLL const Op &async_copy_commit_group();
+TVM_DLL const Op &async_copy_wait_group();
 TVM_DLL const Op &fma4();
 TVM_DLL const Op &ffs();
 TVM_DLL const Op &mul_half_float_to_bfloat16_x4();
