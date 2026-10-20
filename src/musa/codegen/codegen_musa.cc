@@ -1289,6 +1289,18 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
     need_mp31_wmma_h_ = true;
   }
   DataType ret_dtype = GetRuntimeDataType(ret_type);
+  if (global_symbol == "tl::vec_exp2_f2" ||
+      global_symbol == "tl::vec_exp2_f4") {
+    const int lanes = global_symbol == "tl::vec_exp2_f2" ? 2 : 4;
+    const size_t arg_begin = static_cast<size_t>(skip_first_arg);
+    ICHECK(ret_dtype == DataType::Float(32, lanes));
+    ICHECK_EQ(args.size(), arg_begin + 1U);
+    ICHECK(args[arg_begin].dtype() == ret_dtype);
+    need_math_h_ = true;
+    // These helpers consume the entire vector, unlike scalar math externs.
+    CodeGenC::PrintCallExtern(ret_type, global_symbol, args, skip_first_arg, os);
+    return;
+  }
   if (ret_dtype.is_fixed_length_vector()) {
     //
     // Emit an unsupported vector call

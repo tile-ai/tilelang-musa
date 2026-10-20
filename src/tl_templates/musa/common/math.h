@@ -4,6 +4,10 @@
 
 #include <math.h>
 
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+#include <musa_burst.h>
+#endif
+
 #if defined(TL_MUSA_ENABLE_FP16)
 #include <musa_fp16.h>
 #endif
@@ -23,6 +27,22 @@ TL_DEVICE mt_bfloat16 htan(mt_bfloat16 x) {
 #endif
 
 namespace tl {
+
+TL_DEVICE float2 vec_exp2_f2(float2 a) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return __exp2f(a);
+#else
+  return float2{exp2f(a.x), exp2f(a.y)};
+#endif
+}
+
+TL_DEVICE float4 vec_exp2_f4(float4 a) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return __exp2f(a);
+#else
+  return float4{exp2f(a.x), exp2f(a.y), exp2f(a.z), exp2f(a.w)};
+#endif
+}
 
 namespace detail {
 using PackedFloat2 = float __attribute__((ext_vector_type(2)));

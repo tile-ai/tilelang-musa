@@ -152,6 +152,21 @@ static PrimExpr DispatchMUSAWarpActiveMask(const PrimExpr &e) {
               call->annotations);
 }
 
+static PrimExpr DispatchMUSAExp2(const PrimExpr &e) {
+  const CallNode *call = e.as<CallNode>();
+  ICHECK(call != nullptr);
+  ICHECK_EQ(call->args.size(), 1U);
+  DataType dtype = call->dtype;
+  if (dtype.is_float() && dtype.bits() == 32 &&
+      (dtype.lanes() == 2 || dtype.lanes() == 4)) {
+    const char *name =
+        dtype.lanes() == 2 ? "tl::vec_exp2_f2" : "tl::vec_exp2_f4";
+    return Call(dtype, builtin::call_pure_extern(),
+                {StringImm(name), call->args[0]}, call->annotations);
+  }
+  return DispatchPureExtern<MUSAMath>(e);
+}
+
 static PrimExpr DispatchMUSAIsFinite(const PrimExpr &e) {
   const CallNode *call = e.as<CallNode>();
   ICHECK(call != nullptr);
@@ -219,8 +234,7 @@ TVM_REGISTER_OP("tirx.exp")
                                DispatchPureExtern<MUSAMath>);
 
 TVM_REGISTER_OP("tirx.exp2")
-    .set_attr<FLowerIntrinsic>("musa.FLowerIntrinsic",
-                               DispatchPureExtern<MUSAMath>);
+    .set_attr<FLowerIntrinsic>("musa.FLowerIntrinsic", DispatchMUSAExp2);
 
 TVM_REGISTER_OP("tirx.exp10")
     .set_attr<FLowerIntrinsic>("musa.FLowerIntrinsic",
