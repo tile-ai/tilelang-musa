@@ -223,6 +223,15 @@ SwizzleLayout GetSwizzleParams(const Buffer &shared_buffer,
   return AnalyzeSwizzleLayout(shared_buffer, (*layout_it).second);
 }
 
+int SwizzleBaseAlignment(const SwizzleLayout &swizzle) {
+  // The software layout XORs relative addresses. A complete hardware swizzle
+  // cycle at the allocation base makes that mapping match absolute addresses.
+  const int cycle = static_cast<int>(swizzle.swizzle_line) *
+                    static_cast<int>(swizzle.swizzle_stride) /
+                    static_cast<int>(swizzle.swizzle_granularity);
+  return std::max(256, cycle);
+}
+
 constexpr int kSQMMAMaxLeadingStrideBytes = 256;
 
 std::optional<int> GetPanelizedCols(const Buffer &shared_buffer,
@@ -806,7 +815,7 @@ Stmt LowerTmaLoad(const CopyNode &op, const LowerArgs &args,
   SwizzleLayout swizzle = GetSwizzleParams(op.dst, args);
   if (swizzle.swizzle_granularity != SwizzleGranularity::kNone &&
       args.require_smem_alignment) {
-    args.require_smem_alignment(op.dst->data, 256);
+    args.require_smem_alignment(op.dst->data, SwizzleBaseAlignment(swizzle));
   }
 
   PrimExpr barrier;
@@ -907,7 +916,7 @@ Stmt LowerTmaStore(const CopyNode &op, const LowerArgs &args,
   SwizzleLayout swizzle = GetSwizzleParams(op.src, args);
   if (swizzle.swizzle_granularity != SwizzleGranularity::kNone &&
       args.require_smem_alignment) {
-    args.require_smem_alignment(op.src->data, 256);
+    args.require_smem_alignment(op.src->data, SwizzleBaseAlignment(swizzle));
   }
 
   auto emit_store = [&](const CopyNode &part) -> Stmt {

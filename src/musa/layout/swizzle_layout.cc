@@ -16,7 +16,8 @@ constexpr int kSQMMAMaxLeadingStrideBytes = 256;
 
 PrimExpr MakeSwizzledLinearIndex(PrimExpr row, PrimExpr col, int rows, int cols,
                                  int element_size,
-                                 const SwizzleLayout &swizzle) {
+                                 const SwizzleLayout &swizzle,
+                                 PrimExpr plane_byte_offset) {
   const int element_bytes = element_size / 8;
   const int sg = static_cast<int>(swizzle.swizzle_granularity);
   const int ss = static_cast<int>(swizzle.swizzle_stride);
@@ -40,7 +41,11 @@ PrimExpr MakeSwizzledLinearIndex(PrimExpr row, PrimExpr col, int rows, int cols,
   PrimExpr addr = (row * panel_cols + col_in_panel) * element_bytes;
   PrimExpr line_id = FloorDiv(addr, sl);
   PrimExpr line_offset = FloorMod(addr, sl);
-  PrimExpr cycle_line_id = FloorMod(line_id, ss / sg);
+  // Hardware swizzles the absolute shared address. The allocation is aligned
+  // to a full cycle; leading stages and panels may still start mid-cycle.
+  PrimExpr base_line = FloorDiv(
+      plane_byte_offset + panel * rows * panel_cols * element_bytes, sl);
+  PrimExpr cycle_line_id = FloorMod(line_id + base_line, ss / sg);
   PrimExpr granule_id = FloorDiv(line_offset, sg);
   PrimExpr granule_offset = FloorMod(line_offset, sg);
   PrimExpr target_granule_id = granule_id ^ cycle_line_id;
@@ -88,8 +93,12 @@ Layout MakeSwizzleLayout(const tirx::Buffer &buffer,
     output.push_back(InputPlaceholder(i));
   }
   Var row = InputPlaceholder(rank - 2), col = InputPlaceholder(rank - 1);
+  PrimExpr leading_index = 0;
+  for (size_t i = 0; i + 2 < rank; ++i)
+    leading_index = leading_index * buffer->shape[i] + InputPlaceholder(i);
   PrimExpr target_linear =
-      MakeSwizzledLinearIndex(row, col, rows, cols, element_size, swizzle);
+      MakeSwizzledLinearIndex(row, col, rows, cols, element_size, swizzle,
+                              leading_index * rows * cols * (element_size / 8));
   output.push_back(FloorDiv(target_linear, cols));
   output.push_back(FloorMod(target_linear, cols));
   return Layout(buffer->shape, output);

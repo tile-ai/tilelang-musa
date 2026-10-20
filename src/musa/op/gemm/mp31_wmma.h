@@ -14,6 +14,7 @@ namespace musa {
 namespace mp31 {
 
 struct WMMA {
+  static bool CanImplement(const GemmNode &op, int block_size, Target target);
   static bool IsInstruction(const String &gemm_inst);
 
   static String SelectInst(const GemmNode &op, int block_size, Target target);

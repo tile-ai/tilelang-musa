@@ -137,7 +137,8 @@ template <int M, int N, int K, int NumWarpM, int NumWarpN, int InstM, int InstN,
           int WGWait = 0>
 TL_DEVICE void sqmma_ss(const void *a, const void *b, void *c,
                         unsigned stride_a, unsigned stride_b, int a_col_major,
-                        int b_col_major, bool clear_accum) {
+                        int b_col_major, bool clear_accum,
+                        int a_plane_offset = 0, int b_plane_offset = 0) {
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ == 310
   namespace mt = mtmusa::sqmma;
   using AElement = typename sqmma::type_traits<ATag>::element_type;
@@ -194,8 +195,8 @@ TL_DEVICE void sqmma_ss(const void *a, const void *b, void *c,
       (a_panelized ? a_panel_cols : stride_a) * sizeof(AStorage);
   const unsigned stride_b_bytes =
       (b_panelized ? b_panel_cols : stride_b) * sizeof(BStorage);
-  const auto *a_base = reinterpret_cast<const AStorage *>(a);
-  const auto *b_base = reinterpret_cast<const BStorage *>(b);
+  const auto *a_base = reinterpret_cast<const AStorage *>(a) + a_plane_offset;
+  const auto *b_base = reinterpret_cast<const BStorage *>(b) + b_plane_offset;
   auto *c_base = reinterpret_cast<CElement *>(c);
 
 #pragma unroll

@@ -15,6 +15,7 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
 )
 from tilelang.musa.target import target_get_arch
 from tilelang.musa.transform.legalize_tf32 import LegalizeTF32Constants
+from tilelang.musa.transform.shared_alignment import RecordSQMMAAlignment
 
 
 def _allow_warp_specialized(target: Target) -> bool:
@@ -98,6 +99,7 @@ def MUSAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.AnnotateDeviceRegions()(mod)
     mod = tilelang.transform.SplitHostDevice()(mod)
     mod = tilelang.transform.AnnotateReadOnlyParams()(mod)
+    mod = RecordSQMMAAlignment(mod)
 
     enable_aggressive_merge = should_enable_aggressive_merge(pass_ctx=pass_ctx, target=target)
     disable_reuse = should_disable_shared_memory_reuse(pass_ctx=pass_ctx)

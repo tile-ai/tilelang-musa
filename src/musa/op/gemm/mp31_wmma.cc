@@ -4,6 +4,7 @@
  */
 
 #include "musa/op/gemm/mp31_wmma.h"
+#include "musa/op/gemm/utils.h"
 
 #include "musa/target_utils.h"
 #include "op/utils.h"
@@ -189,6 +190,28 @@ std::optional<std::array<int, 3>> SelectNativeShape(const GemmNode &op,
 
 bool WMMA::IsInstruction(const String &gemm_inst) { return gemm_inst == kWMMA; }
 
+bool WMMA::CanImplement(const GemmNode &op, int block_size, Target target) {
+  const bool shared = IsSharedBuffer(op.a_) && IsSharedBuffer(op.b_);
+  const bool fragments = IsFragmentBuffer(op.a_) && IsFragmentBuffer(op.b_);
+  if (!TargetIsMP31(target) || op.k_ <= 0 || !(shared || fragments) ||
+      !IsFragmentBuffer(op.c_) || (shared && op.c_->dtype.bits() != 32) ||
+      !detail::FullAccumulator(op) ||
+      !detail::MatchMatrixRegion(op.aRegion_, op.transA_ ? op.k_ : op.m_,
+                                 op.transA_ ? op.m_ : op.k_, !shared) ||
+      !detail::MatchMatrixRegion(op.bRegion_, op.transB_ ? op.n_ : op.k_,
+                                 op.transB_ ? op.k_ : op.n_, !shared))
+    return false;
+  if ((fragments && (op.a_->shape.size() != 2 || op.b_->shape.size() != 2)) ||
+      (shared && (op.a_->dtype.bits() < 8 || op.b_->dtype.bits() < 8)))
+    return false;
+  auto warps = detail::TryWarpPartition(*op.policy_.get(), op.m_, op.n_,
+                                        block_size, target, false);
+  if (!warps)
+    return false;
+  return SelectNativeShape(op, {op.m_ / warps->first, op.n_ / warps->second})
+      .has_value();
+}
+
 String WMMA::SelectInst(const GemmNode &op, int block_size, Target target) {
   ICHECK(TargetIsMP31(target)) << "WMMA is only supported on MP31";
   auto [m_warp, n_warp] = ComputeWarpPartition(*op.policy_.get(), op.m_, op.n_,
@@ -203,55 +226,14 @@ std::pair<int, int> WMMA::ComputeWarpPartition(const GemmWarpPolicyNode &policy,
                                                String gemm_inst) {
   ICHECK(IsInstruction(gemm_inst))
       << "Unsupported MP31 WMMA instruction: " << gemm_inst;
-  ICHECK(TargetIsMP31(target)) << "WMMA is only supported on MP31";
-  const int warp_size = TargetMUSAGetWarpSize(target);
-  ICHECK_GT(block_size, 0);
-  ICHECK_EQ(block_size % warp_size, 0)
-      << "MP31 WMMA block threads must be divisible by warp size " << warp_size;
-  const int num_warps = block_size / warp_size;
-  ICHECK_EQ(M % 4, 0) << "MP31 WMMA M must be divisible by 4";
-  ICHECK_EQ(N % 8, 0) << "MP31 WMMA N must be divisible by 8";
-
-  auto valid = [&](int m_warp, int n_warp) {
-    return m_warp > 0 && n_warp > 0 && m_warp * n_warp == num_warps &&
-           M % m_warp == 0 && N % n_warp == 0;
-  };
-  int m_warp = 0;
-  int n_warp = 0;
-  if (policy.IsFullRow()) {
-    m_warp = num_warps;
-    n_warp = 1;
-    ICHECK(valid(m_warp, n_warp));
-  } else if (policy.IsFullCol()) {
-    m_warp = 1;
-    n_warp = num_warps;
-    ICHECK(valid(m_warp, n_warp));
-  } else if (policy.IsSquare()) {
-    const float ideal = N > 0 ? static_cast<float>(M) / N : 1.0f;
-    float best = std::numeric_limits<float>::max();
-    for (int m = 1; m <= num_warps; ++m) {
-      if (num_warps % m != 0)
-        continue;
-      int n = num_warps / m;
-      if (!valid(m, n))
-        continue;
-      float tile_ratio =
-          (static_cast<float>(M) / m) / (static_cast<float>(N) / n);
-      float score = std::abs(tile_ratio - ideal);
-      if (score < best) {
-        best = score;
-        m_warp = m;
-        n_warp = n;
-      }
-    }
-  } else {
-    ICHECK(0) << "MP31 WMMA does not support Free warp policy";
-  }
-  ICHECK_GT(m_warp, 0) << "No valid MP31 WMMA warp partition for M=" << M
-                       << ", N=" << N << ", threads=" << block_size;
-  policy.m_warp = m_warp;
-  policy.n_warp = n_warp;
-  return {m_warp, n_warp};
+  auto partition =
+      detail::TryWarpPartition(policy, M, N, block_size, target, false);
+  ICHECK(partition.has_value())
+      << "No valid MP31 WMMA warp partition for M=" << M << ", N=" << N
+      << ", threads=" << block_size << ", target=" << target;
+  policy.m_warp = partition->first;
+  policy.n_warp = partition->second;
+  return *partition;
 }
 
 Array<Integer> WMMA::GetInstShape(const GemmNode &op, int block_size,

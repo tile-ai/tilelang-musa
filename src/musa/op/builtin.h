@@ -818,6 +818,10 @@ TVM_DLL const Op &mvb_stage_index();
 
 namespace musa {
 
+// Automatic T.gemm selection only; explicit matrix APIs remain explicit.
+static constexpr const char *kDisableSQMMA = "tl.disable_sqmma";
+static constexpr const char *kDisableWMMA = "tl.disable_wmma";
+
 // AttrStmt node is [global data var, inner, outer, chrnt, l2, volatile].
 // Retain hints until after cast decomposition and memory/layout legalization.
 static constexpr const char *kLsuCopyHints = "musa.lsu_copy_hints";

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from math import prod
+
 from tilelang import _ffi_api
 from tilelang import language as T
-from tilelang import tvm as tvm
 from tilelang.musa.layout import make_mp31_sqmma_fragment_c, make_mp31_sqmma_shared_ab
 from tilelang.tileop.gemm.gemm_base import GemmBase
 from tilelang.transform.simplify import _Simplify
@@ -82,17 +83,11 @@ class GemmMP31SQMMA(GemmBase):
             self.A,
             k_major=not bool(self.trans_A),
         )
-        if int(a_shape[-2]) == 32 and int(a_shape[-1]) == 32:
-            a_bits = int(tvm.DataType(self.A.dtype).bits)
-            a_layout = a_layout.repeat(1, 32 // a_bits)
 
         b_layout = make_mp31_sqmma_shared_ab(
             self.B,
             k_major=bool(self.trans_B),
         )
-        if int(b_shape[-2]) == 32 and int(b_shape[-1]) == 32:
-            b_bits = int(tvm.DataType(self.B.dtype).bits)
-            b_layout = b_layout.repeat(1, 32 // b_bits)
 
         return {
             self.A: a_layout,
@@ -129,23 +124,35 @@ class GemmMP31SQMMA(GemmBase):
         b_col_major = int(bool(self.trans_B))
         A_region = self.ARegion
         B_region = self.BRegion
+        A_buffer, B_buffer = self.A, self.B
         C_region = self.CRegion
         a_stride = retrieve_stride(A_region)[-2]
         b_stride = retrieve_stride(B_region)[-2]
+
+        # Pass the aligned allocation origin, not the swizzled origin of a
+        # particular stage. The template adds the unswizzled plane offset.
+        # Full-buffer read extents conservatively cover every touched stage.
+        def plane_offset(region):
+            shape = list(region.buffer.shape)
+            return sum(r.min * prod(shape[i + 1 :]) for i, r in enumerate(region.region[:-2]))
+
+        a_plane_offset, b_plane_offset = plane_offset(A_region), plane_offset(B_region)
 
         @T.prim_func
         def _gemm_ss() -> None:
             T.call_extern(
                 "handle",
                 func,
-                T.access_ptr(A_region, "r", ignore_last_ndim=2),
-                T.access_ptr(B_region, "r", ignore_last_ndim=2),
+                T.access_ptr(A_buffer, "r"),
+                T.access_ptr(B_buffer, "r"),
                 T.access_ptr(C_region, "rw", ignore_last_ndim=2),
                 a_stride,
                 b_stride,
                 a_col_major,
                 b_col_major,
                 self.clear_accum,
+                a_plane_offset,
+                b_plane_offset,
             )
 
         return _Simplify(_gemm_ss, inline_let=True)

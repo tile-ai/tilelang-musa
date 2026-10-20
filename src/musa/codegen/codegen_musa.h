@@ -91,6 +91,9 @@ protected:
                        std::ostream &os) final; // NOLINT(*)
 
 private:
+  // Exact shared-base requirements recorded by MUSA lowering, per function.
+  std::unordered_map<std::string, int> shared_alignments_;
+
   // Handle volatile loads
   void HandleVolatileLoads(const std::string &value, const BufferLoadNode *op,
                            std::ostream &os) final;

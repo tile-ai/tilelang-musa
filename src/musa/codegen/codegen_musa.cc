@@ -268,6 +268,12 @@ void CodeGenMUSA::PrintFunctionSignature(const ffi::String &function_name,
                                          std::ostream &os) {
   // Pools are allocated per device function, not per generated source module.
   barrier_count_ = -1;
+  shared_alignments_.clear();
+  if (auto alignment_map = func->GetAttr<ffi::Map<ffi::String, IntImm>>(
+          tl::kSmemAlignmentMap)) {
+    for (const auto &[name, alignment] : alignment_map.value())
+      shared_alignments_[std::string(name)] = static_cast<int>(alignment->value);
+  }
   auto calling_conv = func->GetAttr<Integer>(
       tvm::attr::kCallingConv, Integer(tvm::CallingConv::kDefault));
   if (calling_conv == CallingConv::kDeviceKernelLaunch) {
@@ -2756,6 +2762,9 @@ void CodeGenMUSA::VisitStmt_(const AllocBufferNode *op) {
     PrintWmmaScope(scope, dtype, buffer, stream);
   } else {
     PrintStorageScope(scope, stream);
+    auto alignment = shared_alignments_.find(std::string(buffer->name_hint));
+    if (scope == "shared" && alignment != shared_alignments_.end())
+      stream << "__align__(" << alignment->second << ") ";
     PrintType(dtype, stream);
   }
 

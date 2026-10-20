@@ -20,7 +20,6 @@ GEMM_INST_FMA = "musa.fma"
 
 class GemmFMA(GemmBase):
     def __post_init__(self):
-        super().__post_init__()
         if not self.is_gemm_ss() or not is_fragment(self.C):
             raise ValueError("MUSA GEMM FMA requires shared A/B and fragment C")
         if any(len(buffer.shape) < 2 for buffer in (self.A, self.B, self.C)):

@@ -4,6 +4,7 @@
  */
 
 #include "musa/op/gemm/mp31_sqmma.h"
+#include "musa/op/gemm/utils.h"
 
 #include "musa/target_utils.h"
 #include "op/utils.h"
@@ -199,6 +200,13 @@ SQMMASquadTile GetSquadTile(const GemmNode &op, int block_size, int m_warp,
   ICHECK(IsFragmentBuffer(op.c_))
       << "MP31 SQMMA requires C in local.fragment scope, got " << op.c_.scope();
   ValidateSQMMARegions(op);
+  ICHECK(detail::FullAccumulator(op) &&
+         detail::MatchMatrixRegion(op.aRegion_, op.transA_ ? op.k_ : op.m_,
+                                   op.transA_ ? op.m_ : op.k_, true) &&
+         detail::MatchMatrixRegion(op.bRegion_, op.transB_ ? op.n_ : op.k_,
+                                   op.transB_ ? op.k_ : op.n_, true))
+      << "MP31 SQMMA requires full contiguous matrix planes and a full 2D "
+         "accumulator; use ordinary T.gemm for region-aware fallback";
 
   const int warp_size = TargetMUSAGetWarpSize(target);
   ICHECK_EQ(block_size % warp_size, 0);
@@ -240,6 +248,26 @@ bool SQMMA::IsInstruction(const String &gemm_inst) {
   return gemm_inst == kSQMMA;
 }
 
+bool SQMMA::CanImplement(const GemmNode &op, int block_size, Target target) {
+  if (!TargetIsMP31(target) || op.k_ <= 0 || !IsSharedBuffer(op.a_) ||
+      !IsSharedBuffer(op.b_) || !IsFragmentBuffer(op.c_) ||
+      !detail::FullAccumulator(op) ||
+      !detail::MatchMatrixRegion(op.aRegion_, op.transA_ ? op.k_ : op.m_,
+                                 op.transA_ ? op.m_ : op.k_, true) ||
+      !detail::MatchMatrixRegion(op.bRegion_, op.transB_ ? op.n_ : op.k_,
+                                 op.transB_ ? op.k_ : op.n_, true))
+    return false;
+  auto type = GetSQMMATypeClass(op);
+  auto warps = detail::TryWarpPartition(*op.policy_.get(), op.m_, op.n_,
+                                        block_size, target, true);
+  if (!type || !warps)
+    return false;
+  const auto [m, n] = *warps;
+  return SelectNativeShape(*type, {op.m_ / (m / 4), op.n_ / n}, op.k_,
+                           !op.transA_, op.transB_)
+      .has_value();
+}
+
 String SQMMA::SelectInst(const GemmNode &op, int block_size, Target target) {
   ICHECK(TargetIsMP31(target)) << "SQMMA is only supported on MP31";
   auto [m_warp, n_warp] = ComputeWarpPartition(*op.policy_.get(), op.m_, op.n_,
@@ -253,76 +281,14 @@ SQMMA::ComputeWarpPartition(const GemmWarpPolicyNode &policy, int M, int N,
                             int block_size, Target target, String gemm_inst) {
   ICHECK(IsInstruction(gemm_inst))
       << "Unsupported MP31 SQMMA instruction: " << gemm_inst;
-  ICHECK(TargetIsMP31(target)) << "SQMMA is only supported on MP31";
-  const int warp_size = TargetMUSAGetWarpSize(target);
-  ICHECK_EQ(block_size % warp_size, 0)
-      << "MP31 SQMMA block threads must be divisible by warp size " << warp_size
-      << ", got " << block_size;
-  const int num_warps = block_size / warp_size;
-  constexpr int kWarpGroupSize = 4;
-  constexpr int kMPerWarp = 4;
-  constexpr int kNPerWarp = 8;
-  ICHECK_EQ(num_warps % kWarpGroupSize, 0)
-      << "MP31 SQMMA requires 128*k threads, got " << block_size;
-  ICHECK_EQ(M % kMPerWarp, 0)
-      << "MP31 SQMMA M must be divisible by " << kMPerWarp << ", got " << M;
-  ICHECK_EQ(N % kNPerWarp, 0)
-      << "MP31 SQMMA N must be divisible by " << kNPerWarp << ", got " << N;
-
-  auto is_valid = [&](int m, int n) {
-    return m * n == num_warps && m % kWarpGroupSize == 0 &&
-           M % (m * kMPerWarp) == 0 && N % (n * kNPerWarp) == 0;
-  };
-
-  int m_warp = 0;
-  int n_warp = 0;
-  if (policy.IsFullRow()) {
-    for (int m = num_warps; m >= kWarpGroupSize; m -= kWarpGroupSize) {
-      if (num_warps % m != 0 || !is_valid(m, num_warps / m))
-        continue;
-      m_warp = m;
-      n_warp = num_warps / m;
-      break;
-    }
-  } else if (policy.IsFullCol()) {
-    for (int n = num_warps / kWarpGroupSize; n >= 1; --n) {
-      if (num_warps % n != 0 || !is_valid(num_warps / n, n))
-        continue;
-      m_warp = num_warps / n;
-      n_warp = n;
-      break;
-    }
-  } else if (policy.IsSquare()) {
-    const float ideal_ratio =
-        N > 0 ? static_cast<float>(M) / static_cast<float>(N) : 1.0f;
-    float best_score = std::numeric_limits<float>::max();
-    for (int m = kWarpGroupSize; m <= num_warps; m += kWarpGroupSize) {
-      if (num_warps % m != 0)
-        continue;
-      const int n = num_warps / m;
-      if (!is_valid(m, n))
-        continue;
-      const float m_per_warp =
-          static_cast<float>(M) / static_cast<float>(m * kMPerWarp);
-      const float n_per_warp =
-          static_cast<float>(N) / static_cast<float>(n * kNPerWarp);
-      const float score = std::abs(m_per_warp / n_per_warp - ideal_ratio);
-      if (score < best_score) {
-        best_score = score;
-        m_warp = m;
-        n_warp = n;
-      }
-    }
-  } else {
-    ICHECK(0) << "Unknown GemmWarpPolicy for MP31 SQMMA";
-  }
-
-  ICHECK_GT(m_warp, 0) << "No valid MP31 SQMMA warp partition for M=" << M
-                       << ", N=" << N << ", threads=" << block_size;
-  ICHECK_GT(n_warp, 0);
-  policy.m_warp = m_warp;
-  policy.n_warp = n_warp;
-  return {m_warp, n_warp};
+  auto partition =
+      detail::TryWarpPartition(policy, M, N, block_size, target, true);
+  ICHECK(partition.has_value())
+      << "No valid MP31 SQMMA warp partition for M=" << M << ", N=" << N
+      << ", threads=" << block_size << ", target=" << target;
+  policy.m_warp = partition->first;
+  policy.n_warp = partition->second;
+  return *partition;
 }
 
 Array<Integer> SQMMA::GetInstShape(const GemmNode &op, int block_size,
