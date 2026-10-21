@@ -10,7 +10,7 @@ from tilelang.musa.layout import make_mp31_sqmma_fragment_c, make_mp31_sqmma_sha
 from tilelang.tileop.gemm.gemm_base import GemmBase
 from tilelang.transform.simplify import _Simplify
 from tilelang.utils.language import retrieve_stride
-from tvm import tirx
+from tvm import DataType, arith, tirx
 from tvm.ir import Range
 from tvm.target import Target
 
@@ -45,6 +45,67 @@ def _sqmma_tag(dtype) -> str:
     if name in _DTYPE_TO_SQMMA_TAG:
         return _DTYPE_TO_SQMMA_TAG[name]
     raise ValueError(f"Unsupported MP31 SQMMA dtype: {name}")
+
+
+def _operand_storage(region, layout_map, k_major, instruction_contiguous):
+    """Describe the real backing storage, not a compact logical alias tile.
+
+    The descriptor consumes an unswizzled address. A fresh physical Buffer view
+    avoids applying the alias layout to that address a second time in
+    LowerTileOp; it shares the allocation's data Var and allocates no memory.
+    """
+    buffer = region.buffer
+    candidates = [
+        candidate
+        for candidate in layout_map
+        if candidate.data.same_as(buffer.data)
+        and not candidate.is_explicit_alias
+        and len(candidate.shape) >= 2
+        and str(candidate.dtype) == str(buffer.dtype)
+    ]
+    if not candidates:
+        raise ValueError("SQMMA operand has no compact backing buffer layout")
+    backing = max(candidates, key=lambda candidate: prod(int(dim) for dim in candidate.shape))
+    compact = list(retrieve_stride(backing))
+    expected_strides = [prod(int(dim) for dim in backing.shape[axis + 1 :]) for axis in range(len(backing.shape))]
+    if any(int(stride) != expected for stride, expected in zip(compact, expected_strides)):
+        raise ValueError("SQMMA backing storage must be compact; express pitched operands with alias_buffer")
+    expected_layout = make_mp31_sqmma_shared_ab(backing, k_major=k_major)
+    if not layout_map[backing].is_equal(expected_layout):
+        raise ValueError("SQMMA operand layout is incompatible with its MP31 descriptor swizzle")
+    strides = [int(stride) for stride in retrieve_stride(buffer)]
+    if strides[-1] != 1 or strides[-2] <= 0:
+        raise ValueError("SQMMA requires a positive leading stride and unit innermost stride")
+    rows, cols = map(int, backing.shape[-2:])
+    element_bits = DataType(buffer.dtype).bits
+    element_bytes = element_bits // 8
+    panel = min(cols, 256 // element_bytes)
+    leading = strides[-2]
+    if panel != cols:
+        if leading % cols:
+            raise ValueError("panelized SQMMA aliases require whole backing-row strides")
+        physical_leading = leading // cols * panel
+    else:
+        physical_leading = leading
+    if physical_leading * element_bytes not in (8, 16, 32, 64, 128, 256):
+        raise ValueError("SQMMA leading stride must encode 8, 16, 32, 64, 128, or 256 bytes")
+    if leading != int(buffer.shape[-1]) and element_bits != 16 and buffer.is_explicit_alias:
+        raise ValueError("custom SQMMA alias leading strides currently support FP16/BF16")
+    origin = buffer.elem_offset + sum(r.min * stride for r, stride in zip(region.region, strides))
+    analyzer = arith.Analyzer()
+    if not analyzer.can_prove(origin * element_bytes % 16 == 0):
+        raise ValueError("SQMMA operand origin must be aligned to 16 bytes")
+    if panel != cols:
+        contiguous = int(region.region[-1].extent)
+        if contiguous % instruction_contiguous or instruction_contiguous > panel:
+            raise ValueError("SQMMA instruction must fit a physical leading-stride panel")
+        for start in range(0, contiguous, instruction_contiguous):
+            if not analyzer.can_prove((origin + start) % cols % panel + instruction_contiguous <= panel):
+                raise ValueError("SQMMA instruction crosses a physical leading-stride panel")
+    storage = tirx.decl_buffer(
+        (prod(int(dim) for dim in backing.shape),), buffer.dtype, name=buffer.name + "_storage", data=buffer.data, scope=buffer.scope()
+    )
+    return storage, leading, origin, rows, cols
 
 
 class GemmMP31SQMMA(GemmBase):
@@ -103,7 +164,7 @@ class GemmMP31SQMMA(GemmBase):
         thread_index: tirx.PrimExpr,
         mbar_phase_expr: tirx.PrimExpr | None = None,
     ):
-        del layout_map, thread_index, mbar_phase_expr
+        del thread_index, mbar_phase_expr
         if not self.is_gemm_ss():
             raise ValueError(f"Unsupported SQMMA combination, A: {self.A.scope()}, B: {self.B.scope()}")
 
@@ -124,19 +185,13 @@ class GemmMP31SQMMA(GemmBase):
         b_col_major = int(bool(self.trans_B))
         A_region = self.ARegion
         B_region = self.BRegion
-        A_buffer, B_buffer = self.A, self.B
         C_region = self.CRegion
-        a_stride = retrieve_stride(A_region)[-2]
-        b_stride = retrieve_stride(B_region)[-2]
-
-        # Pass the aligned allocation origin, not the swizzled origin of a
-        # particular stage. The template adds the unswizzled plane offset.
-        # Full-buffer read extents conservatively cover every touched stage.
-        def plane_offset(region):
-            shape = list(region.buffer.shape)
-            return sum(r.min * prod(shape[i + 1 :]) for i, r in enumerate(region.region[:-2]))
-
-        a_plane_offset, b_plane_offset = plane_offset(A_region), plane_offset(B_region)
+        A_buffer, a_stride, a_plane_offset, a_rows, a_cols = _operand_storage(
+            A_region, layout_map, not bool(self.trans_A), inst_m if self.trans_A else inst_k
+        )
+        B_buffer, b_stride, b_plane_offset, b_rows, b_cols = _operand_storage(
+            B_region, layout_map, bool(self.trans_B), inst_k if self.trans_B else inst_n
+        )
 
         @T.prim_func
         def _gemm_ss() -> None:
@@ -153,6 +208,10 @@ class GemmMP31SQMMA(GemmBase):
                 self.clear_accum,
                 a_plane_offset,
                 b_plane_offset,
+                a_rows,
+                a_cols,
+                b_rows,
+                b_cols,
             )
 
         return _Simplify(_gemm_ss, inline_let=True)

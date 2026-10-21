@@ -90,6 +90,42 @@ void ValidateSQMMARegions(const GemmNode &op) {
   ValidateMatrixRegion(op.cRegion_, "C", op.m_, op.n_);
 }
 
+bool MatchSQMMAOperandRegion(const BufferRegion &region, int64_t rows,
+                             int64_t cols) {
+  if (!region.defined())
+    return false;
+  const Buffer &buffer = region->buffer;
+  if (!buffer->is_explicit_alias)
+    return detail::MatchMatrixRegion(region, rows, cols, true);
+  const auto &shape = buffer->shape;
+  const auto &ranges = region->region;
+  if (shape.size() < 2 || ranges.size() != shape.size() ||
+      buffer->strides.size() != shape.size())
+    return false;
+  arith::Analyzer analyzer;
+  auto equal = [&](const PrimExpr &value, int64_t expected) {
+    return analyzer.CanProveEqual(value, IntImm(value.dtype(), expected));
+  };
+  for (size_t axis = 0; axis + 2 < ranges.size(); ++axis)
+    if (!equal(ranges[axis]->extent, 1))
+      return false;
+  const size_t last = ranges.size() - 1;
+  if (!equal(ranges[last - 1]->extent, rows) ||
+      !equal(ranges[last]->extent, cols) || !equal(buffer->strides[last], 1))
+    return false;
+  const auto *leading = buffer->strides[last - 1].as<IntImmNode>();
+  if (!leading || leading->value < cols)
+    return false;
+  for (size_t axis = last - 1; axis <= last; ++axis)
+    if (!analyzer.CanProve(ranges[axis]->min >= 0) ||
+        !analyzer.CanProve(ranges[axis]->min + ranges[axis]->extent <=
+                           shape[axis]))
+      return false;
+  // Backing panel geometry and descriptor alignment are validated during
+  // lowering, when the active manual/propagated layout is available.
+  return true;
+}
+
 bool IsMP31FP8(DataType dtype) {
   return dtype.is_float8_e4m3() || dtype.is_float8_e4m3fn() ||
          dtype.is_float8_e5m2();
@@ -201,11 +237,12 @@ SQMMASquadTile GetSquadTile(const GemmNode &op, int block_size, int m_warp,
       << "MP31 SQMMA requires C in local.fragment scope, got " << op.c_.scope();
   ValidateSQMMARegions(op);
   ICHECK(detail::FullAccumulator(op) &&
-         detail::MatchMatrixRegion(op.aRegion_, op.transA_ ? op.k_ : op.m_,
-                                   op.transA_ ? op.m_ : op.k_, true) &&
-         detail::MatchMatrixRegion(op.bRegion_, op.transB_ ? op.n_ : op.k_,
-                                   op.transB_ ? op.k_ : op.n_, true))
-      << "MP31 SQMMA requires full contiguous matrix planes and a full 2D "
+         MatchSQMMAOperandRegion(op.aRegion_, op.transA_ ? op.k_ : op.m_,
+                                 op.transA_ ? op.m_ : op.k_) &&
+         MatchSQMMAOperandRegion(op.bRegion_, op.transB_ ? op.n_ : op.k_,
+                                 op.transB_ ? op.k_ : op.n_))
+      << "MP31 SQMMA requires full contiguous matrix planes (or supported "
+         "explicit aliases) and a full 2D "
          "accumulator; use ordinary T.gemm for region-aware fallback";
 
   const int warp_size = TargetMUSAGetWarpSize(target);
@@ -252,10 +289,10 @@ bool SQMMA::CanImplement(const GemmNode &op, int block_size, Target target) {
   if (!TargetIsMP31(target) || op.k_ <= 0 || !IsSharedBuffer(op.a_) ||
       !IsSharedBuffer(op.b_) || !IsFragmentBuffer(op.c_) ||
       !detail::FullAccumulator(op) ||
-      !detail::MatchMatrixRegion(op.aRegion_, op.transA_ ? op.k_ : op.m_,
-                                 op.transA_ ? op.m_ : op.k_, true) ||
-      !detail::MatchMatrixRegion(op.bRegion_, op.transB_ ? op.n_ : op.k_,
-                                 op.transB_ ? op.k_ : op.n_, true))
+      !MatchSQMMAOperandRegion(op.aRegion_, op.transA_ ? op.k_ : op.m_,
+                               op.transA_ ? op.m_ : op.k_) ||
+      !MatchSQMMAOperandRegion(op.bRegion_, op.transB_ ? op.n_ : op.k_,
+                               op.transB_ ? op.k_ : op.n_))
     return false;
   auto type = GetSQMMATypeClass(op);
   auto warps = detail::TryWarpPartition(*op.policy_.get(), op.m_, op.n_,
@@ -313,7 +350,9 @@ Array<Integer> SQMMA::GetInstShape(const GemmNode &op, int block_size,
 bool SQMMA::ReuseExistingSharedLayout(String gemm_inst) {
   ICHECK(IsInstruction(gemm_inst))
       << "Unsupported MP31 SQMMA instruction: " << gemm_inst;
-  return false;
+  // Lowering validates the actual backing layout/strides before constructing
+  // hardware descriptors. Preserve manual layouts and propagated aliases.
+  return true;
 }
 
 } // namespace mp31

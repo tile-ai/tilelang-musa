@@ -105,6 +105,18 @@ TL_DEVICE int panelized_offset(int outer, int contiguous, int outer_extent,
   return panel * outer_extent * panel_size + outer * panel_size + in_panel;
 }
 
+// Linear logical storage addresses can include alias offsets, leading
+// dimensions, subregions and pipeline stages. Panel pitch belongs to the
+// backing allocation, not the smaller GEMM region.
+TL_DEVICE int storage_offset(int logical, int rows, int cols, int panel) {
+  if (cols == panel) return logical;
+  const int plane_size = rows * cols;
+  const int plane = logical / plane_size;
+  const int within = logical % plane_size;
+  return plane * plane_size +
+         panelized_offset(within / cols, within % cols, rows, cols, panel);
+}
+
 template <typename Tag>
 TL_DEVICE mtmusa::sqmma::swizzle_granularity
 get_swizzle_granularity(bool k_major) {
@@ -135,10 +147,11 @@ template <int WGWait = 0> TL_DEVICE void wait_sqmma() {
 template <int M, int N, int K, int NumWarpM, int NumWarpN, int InstM, int InstN,
           int InstK, typename ATag, typename BTag, typename CTag,
           int WGWait = 0>
-TL_DEVICE void sqmma_ss(const void *a, const void *b, void *c,
-                        unsigned stride_a, unsigned stride_b, int a_col_major,
-                        int b_col_major, bool clear_accum,
-                        int a_plane_offset = 0, int b_plane_offset = 0) {
+TL_DEVICE void
+sqmma_ss(const void *a, const void *b, void *c, unsigned stride_a,
+         unsigned stride_b, int a_col_major, int b_col_major, bool clear_accum,
+         int a_plane_offset = 0, int b_plane_offset = 0, int a_root_rows = 0,
+         int a_root_cols = 0, int b_root_rows = 0, int b_root_cols = 0) {
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ == 310
   namespace mt = mtmusa::sqmma;
   using AElement = typename sqmma::type_traits<ATag>::element_type;
@@ -174,8 +187,10 @@ TL_DEVICE void sqmma_ss(const void *a, const void *b, void *c,
   static_assert(InstM * InstN % kSquadThreads == 0,
                 "SQMMA accumulator must distribute evenly over a squad");
 
-  const int a_cols = stride_a;
-  const int b_cols = stride_b;
+  const int a_cols = a_root_cols ? a_root_cols : stride_a;
+  const int b_cols = b_root_cols ? b_root_cols : stride_b;
+  const int a_rows = a_root_rows ? a_root_rows : (a_col_major ? K : M);
+  const int b_rows = b_root_rows ? b_root_rows : (b_col_major ? N : K);
   const int a_panel_cols = sqmma::panel_extent(a_cols, sizeof(AStorage));
   const int b_panel_cols = sqmma::panel_extent(b_cols, sizeof(BStorage));
 
@@ -192,11 +207,12 @@ TL_DEVICE void sqmma_ss(const void *a, const void *b, void *c,
   const bool a_panelized = a_cols > a_panel_cols;
   const bool b_panelized = b_cols > b_panel_cols;
   const unsigned stride_a_bytes =
-      (a_panelized ? a_panel_cols : stride_a) * sizeof(AStorage);
+      (a_panelized ? stride_a / a_cols * a_panel_cols : stride_a) * sizeof(AStorage);
   const unsigned stride_b_bytes =
-      (b_panelized ? b_panel_cols : stride_b) * sizeof(BStorage);
-  const auto *a_base = reinterpret_cast<const AStorage *>(a) + a_plane_offset;
-  const auto *b_base = reinterpret_cast<const BStorage *>(b) + b_plane_offset;
+      (b_panelized ? stride_b / b_cols * b_panel_cols : stride_b) *
+      sizeof(BStorage);
+  const auto *a_base = reinterpret_cast<const AStorage *>(a);
+  const auto *b_base = reinterpret_cast<const BStorage *>(b);
   auto *c_base = reinterpret_cast<CElement *>(c);
 
 #pragma unroll
@@ -216,18 +232,12 @@ TL_DEVICE void sqmma_ss(const void *a, const void *b, void *c,
         const int row = squad_row + inst_m * InstM;
         const int col = squad_col + inst_n * InstN;
         const int k = inst_k * InstK;
-        const int a_offset =
-            a_panelized
-                ? sqmma::panelized_offset(
-                      a_col_major ? k : row, a_col_major ? row : k,
-                      a_col_major ? K : M, a_cols, a_panel_cols)
-                : (a_col_major ? k * stride_a + row : row * stride_a + k);
-        const int b_offset =
-            b_panelized
-                ? sqmma::panelized_offset(
-                      b_col_major ? col : k, b_col_major ? k : col,
-                      b_col_major ? N : K, b_cols, b_panel_cols)
-                : (b_col_major ? col * stride_b + k : k * stride_b + col);
+        const int a_offset = sqmma::storage_offset(
+            a_plane_offset + (a_col_major ? k * stride_a + row : row * stride_a + k),
+            a_rows, a_cols, a_panel_cols);
+        const int b_offset = sqmma::storage_offset(
+            b_plane_offset + (b_col_major ? col * stride_b + k : k * stride_b + col),
+            b_rows, b_cols, b_panel_cols);
 
         mt::sqmmadesc<mt::desc_a, AElement> a_desc;
         mt::sqmmadesc<mt::desc_b, BElement> b_desc;
