@@ -70,6 +70,7 @@ list(APPEND TILE_LANG_SRCS
   src/musa/layout/swizzle_layout.cc
   src/musa/op/fast_divmod.cc
   src/musa/op/atomic_add.cc
+  src/musa/op/atomic_integer.cc
   src/musa/op/atomic_reduce.cc
   src/musa/op/builtin.cc
   src/musa/op/copy.cc

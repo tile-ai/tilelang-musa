@@ -65,6 +65,8 @@ from .robust import *  # noqa: F401,F403
 from .robust import __all__ as _ROBUST_ALL
 from .random import *  # noqa: F401,F403
 from .random import __all__ as _RANDOM_ALL
+from .atomic import *  # noqa: F401,F403
+from .atomic import __all__ as _ATOMIC_ALL
 
 _MUSA_API_ALL = (
     "Kernel",
@@ -123,6 +125,7 @@ __all__ = tuple(
             *_ROBUST_ALL,
             *_REDUCE_ALL,
             *_RANDOM_ALL,
+            *_ATOMIC_ALL,
         )
     )
 )
@@ -139,4 +142,5 @@ del (
     _ROBUST_ALL,
     _REDUCE_ALL,
     _RANDOM_ALL,
+    _ATOMIC_ALL,
 )

@@ -2575,6 +2575,28 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     ICHECK_EQ(op->args.size(), 3U);
     os << "tl::AtomicStore(" << PrintExpr(op->args[0]) << ", "
        << PrintExpr(op->args[1]) << ", " << PrintExpr(op->args[2]) << ")";
+  } else if (op->op.same_as(Op::Get("tl.musa.atomic_and_elem_op")) ||
+             op->op.same_as(Op::Get("tl.musa.atomic_or_elem_op")) ||
+             op->op.same_as(Op::Get("tl.musa.atomic_xor_elem_op")) ||
+             op->op.same_as(Op::Get("tl.musa.atomic_inc_elem_op")) ||
+             op->op.same_as(Op::Get("tl.musa.atomic_dec_elem_op"))) {
+    need_atomic_h_ = true;
+    ICHECK_EQ(op->args.size(), 3U);
+    const std::string name = Downcast<Op>(op->op)->name;
+    const char *function = name == "tl.musa.atomic_and_elem_op"   ? "AtomicAnd"
+                           : name == "tl.musa.atomic_or_elem_op"  ? "AtomicOr"
+                           : name == "tl.musa.atomic_xor_elem_op" ? "AtomicXor"
+                           : name == "tl.musa.atomic_inc_elem_op" ? "AtomicInc"
+                                                                  : "AtomicDec";
+    const DataType dtype = op->args[1].dtype();
+    const bool wrap = name == "tl.musa.atomic_inc_elem_op" ||
+                      name == "tl.musa.atomic_dec_elem_op";
+    ICHECK(dtype.lanes() == 1 && (dtype.is_int() || dtype.is_uint()) &&
+           (dtype.bits() == 32 || (!wrap && dtype.bits() == 64)))
+        << "MUSA " << function << " requires scalar "
+        << (wrap ? "int32/uint32" : "32-bit or 64-bit integer") << " values";
+    os << "tl::" << function << "(" << PrintExpr(op->args[0]) << ", "
+       << PrintExpr(op->args[1]) << ", " << PrintExpr(op->args[2]) << ")";
   } else if (op->op.same_as(tl::atomic_or_elem_op())) {
     need_atomic_h_ = true;
     os << "tl::AtomicOr(" << PrintExpr(op->args[0]) << ", "

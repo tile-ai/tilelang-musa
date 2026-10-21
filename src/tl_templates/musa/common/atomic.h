@@ -16,6 +16,10 @@ template <> struct normalize_atomic_type<int64_t> {
   using type = long long;
 };
 
+template <> struct normalize_atomic_type<uint64_t> {
+  using type = unsigned long long;
+};
+
 template <typename T> TL_DEVICE unsigned short BitCastToU16(T value) {
   static_assert(sizeof(T) == sizeof(unsigned short),
                 "invalid atomic bitcast size");
@@ -675,6 +679,46 @@ TL_DEVICE void AtomicStore(T1 *address, T2 value, int memory_order) {
   AtomicFenceForStore(memory_order);
   volatile T1 *volatile_address = reinterpret_cast<volatile T1 *>(address);
   *volatile_address = atomic_cast<T1>(value);
+}
+
+template <typename T1, typename T2>
+TL_DEVICE void AtomicAnd(T1 *address, T2 value, int memory_order = 0) {
+  (void)memory_order;
+  static_assert(std::is_integral<T1>::value &&
+                    (sizeof(T1) == 4 || sizeof(T1) == 8),
+                "AtomicAnd requires 32-bit or 64-bit integer storage");
+  using RawT = std::remove_cv_t<T1>;
+  using AtomicT = typename normalize_atomic_type<RawT>::type;
+  atomicAnd(reinterpret_cast<AtomicT *>(address), static_cast<AtomicT>(value));
+}
+
+template <typename T1, typename T2>
+TL_DEVICE void AtomicXor(T1 *address, T2 value, int memory_order = 0) {
+  (void)memory_order;
+  static_assert(std::is_integral<T1>::value &&
+                    (sizeof(T1) == 4 || sizeof(T1) == 8),
+                "AtomicXor requires 32-bit or 64-bit integer storage");
+  using RawT = std::remove_cv_t<T1>;
+  using AtomicT = typename normalize_atomic_type<RawT>::type;
+  atomicXor(reinterpret_cast<AtomicT *>(address), static_cast<AtomicT>(value));
+}
+
+template <typename T1, typename T2>
+TL_DEVICE void AtomicInc(T1 *address, T2 value, int memory_order = 0) {
+  (void)memory_order;
+  static_assert(sizeof(T1) == 4 && std::is_integral<T1>::value,
+                "AtomicInc requires int32/uint32 storage");
+  atomicInc(reinterpret_cast<unsigned int *>(address),
+            static_cast<unsigned int>(value));
+}
+
+template <typename T1, typename T2>
+TL_DEVICE void AtomicDec(T1 *address, T2 value, int memory_order = 0) {
+  (void)memory_order;
+  static_assert(sizeof(T1) == 4 && std::is_integral<T1>::value,
+                "AtomicDec requires int32/uint32 storage");
+  atomicDec(reinterpret_cast<unsigned int *>(address),
+            static_cast<unsigned int>(value));
 }
 
 template <typename T1, typename T2>
