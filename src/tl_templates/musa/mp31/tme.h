@@ -113,7 +113,9 @@ TL_DEVICE void prefetch_tma_descriptor(const MUtensorDescriptor &descriptor) {
   // The installed MTCC exposes descriptor prefetch through the public
   // prefetch wrapper; the newer tme_desc_prefetch wrapper is not available
   // in this toolkit yet.
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
   ::prefetch(&descriptor);
+#endif
 }
 
 TL_DEVICE void tme_load_im2col(const MUtensorDescriptor &descriptor,

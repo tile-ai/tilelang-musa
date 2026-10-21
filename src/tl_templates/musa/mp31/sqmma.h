@@ -127,7 +127,7 @@ template <int WGWait = 0> TL_DEVICE void wait_sqmma() {
   // public header does not provide the matching wait wrapper. Keep the builtin
   // isolated here until MTCC publishes that API.
   __musa_sqmma_wait();
-#else
+#elif defined(__MUSA_ARCH__)
   static_assert(WGWait != WGWait, "MP31 SQMMA requires __MUSA_ARCH__ == 310");
 #endif
 }
@@ -254,7 +254,7 @@ TL_DEVICE void sqmma_ss(const void *a, const void *b, void *c,
   if constexpr (WGWait == 0) {
     wait_sqmma<0>();
   }
-#else
+#elif defined(__MUSA_ARCH__)
   static_assert(sizeof(ATag) == 0, "MP31 SQMMA requires __MUSA_ARCH__ == 310");
 #endif
 }

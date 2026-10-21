@@ -74,6 +74,17 @@ class CythonKernelAdapter(BaseKernelAdapter):
     3. Wrapping C++ kernels for Python/PyTorch usage
     """
 
+    # Backends may replace source generation, compilation and device providers
+    # without duplicating parameter validation or the Cython call ABI.
+    def _create_source_wrapper(self):
+        return TLWrapper(self.target)
+
+    def _create_library_generator(self):
+        return LibraryGenerator(self.target, verbose=self.verbose)
+
+    def _get_device_providers(self):
+        return _device_providers()
+
     # Class attributes to store compiled kernel information
     target: str | Target = "cuda"
     ir_module: tvm.IRModule | None = None
@@ -150,8 +161,8 @@ class CythonKernelAdapter(BaseKernelAdapter):
         self.static_contiguous_list = static_buffer_infos[2]
 
         self.verbose = verbose
-        self.wrapper = TLWrapper(self.target)
-        self.lib_generator = LibraryGenerator(self.target, verbose=verbose)
+        self.wrapper = self._create_source_wrapper()
+        self.lib_generator = self._create_library_generator()
         self.lib_generator.assign_pass_configs(pass_configs)
         self.lib_generator.assign_compile_flags(compile_flags)
 
@@ -176,7 +187,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
             self.result_idx,
             self.params,
             self.lib,
-            *_device_providers(),
+            *self._get_device_providers(),
             host_mapped_indices=get_host_mapped_params(self.prim_func),
             get_host_mapped_pointer=self._get_host_mapped_pointer(),
         )
@@ -233,7 +244,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
         adapter.static_contiguous_list = static_buffer_infos[2]
 
         adapter.verbose = verbose
-        adapter.lib_generator = LibraryGenerator(adapter.target, verbose=verbose)
+        adapter.lib_generator = adapter._create_library_generator()
         adapter.lib_generator.assign_pass_configs(pass_configs)
         adapter.lib_generator.assign_compile_flags(compile_flags)
         adapter.lib = adapter.lib_generator.load_lib(lib_path=kernel_lib_path)
@@ -248,7 +259,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
             adapter.result_idx,
             adapter.params,
             adapter.lib,
-            *_device_providers(),
+            *adapter._get_device_providers(),
             host_mapped_indices=get_host_mapped_params(adapter.prim_func),
             get_host_mapped_pointer=adapter._get_host_mapped_pointer(),
         )

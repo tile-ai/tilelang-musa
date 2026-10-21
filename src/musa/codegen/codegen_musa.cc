@@ -52,6 +52,7 @@
 #include "support/process_id.h"
 #include "support/utils.h"
 #include "target/build_common.h"
+#include "target/source/codegen_source_base.h"
 #include "target/cuda/ptx.h"
 #include "tirx/transform/ir_utils.h"
 
@@ -383,13 +384,15 @@ std::string CodeGenMUSA::Finish() {
   decl_stream << "#include <tl_templates/musa/common/intrin.h>\n";
 
   if (enable_fp16_) {
-    decl_stream << "#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 220)\n";
+    decl_stream << "#if defined(__MUSA_ARCH_LIST__) && (__MUSA_ARCH_LIST__ >= 220)\n";
     decl_stream << "#include <musa_fp16.h>\n";
+    decl_stream << "#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 220)\n";
     decl_stream << "__device__ half max"
                 << "(half a, half b)\n"
                 << "{\n  return __hmax(a, b);\n}\n";
     decl_stream << "__device__ half min(half a, half b)\n"
                 << "{\n  return __hmin(a, b);\n}\n";
+    decl_stream << "#endif\n";
     decl_stream << "#else\n";
     decl_stream << _musa_half_t_def;
     decl_stream << "#endif\n\n";
@@ -398,8 +401,10 @@ std::string CodeGenMUSA::Finish() {
   }
 
   if (enable_bf16_) {
-    decl_stream << "#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 220)\n";
+    decl_stream << "#if defined(__MUSA_ARCH_LIST__) && (__MUSA_ARCH_LIST__ >= 220)\n";
     decl_stream << "#include <musa_bf16.h>\n";
+    decl_stream << "#endif\n";
+    decl_stream << "#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 220)\n";
     decl_stream << "__device__ mt_bfloat16 max"
                 << "(mt_bfloat16 a, mt_bfloat16 b)\n"
                 << "{\n  return __hmax(a, b);\n}\n";
@@ -410,7 +415,7 @@ std::string CodeGenMUSA::Finish() {
   }
 
   if (enable_fp8_) {
-    decl_stream << "#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 220)\n";
+    decl_stream << "#if defined(__MUSA_ARCH_LIST__) && (__MUSA_ARCH_LIST__ >= 220)\n";
     decl_stream << "#include <musa_fp8.h>\n";
     decl_stream << "using fp8_e4_t = __mt_fp8_e4m3;\n";
     decl_stream << "using fp8_e4x2_t = __mt_fp8x2_e4m3;\n";
@@ -3579,7 +3584,7 @@ ExtractMUSAFunctionInfo(const IRModule &mod) {
   return info_map;
 }
 
-ffi::Module BuildMUSA(IRModule mod, Target target) {
+ffi::Module BuildMUSA(IRModule mod, Target target, bool compile) {
   bool output_ssa = false;
   CodeGenMUSA cg;
   cg.Init(output_ssa);
@@ -3606,11 +3611,25 @@ ffi::Module BuildMUSA(IRModule mod, Target target) {
     cg.AddFunction(gvar, prim_func);
   }
 
-  std::string code = cg.Finish();
+  // MCC 5.3 defines __MUSA_ARCH__ only during device compilation and does
+  // not supply __MUSA_ARCH_LIST__. Publish this compilation target for SDK
+  // type/header selection in both phases, not for device execution dispatch.
+  auto arch = target->GetAttr<ffi::String>("arch");
+  ICHECK(arch.has_value());
+  const int arch_value = std::stoi(std::string(arch.value()).substr(3)) * 10;
+  std::string code = "#ifndef __MUSA_ARCH_LIST__\n#define __MUSA_ARCH_LIST__ " +
+                     std::to_string(arch_value) + "\n#endif\n" + cg.Finish();
   if (auto f = ffi::Function::GetGlobal("tvm_callback_musa_postproc")) {
     code = (*f)(code, target).cast<std::string>();
   }
 
+  if (!compile) {
+    ffi::Array<ffi::String> names;
+    for (const auto &[gvar, _] : functions) {
+      names.push_back(gvar->name_hint);
+    }
+    return CSourceModuleCreate(code, "musa", names);
+  }
   std::string mubin = MTCompile(code, target);
   ffi::Map<ffi::String, ffi::String> source_map;
   source_map.Set("musa", code);
@@ -3626,7 +3645,13 @@ ffi::Module BuildMUSA(IRModule mod, Target target) {
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
-  refl::GlobalDef().def("target.build.musa", BuildMUSA);
+  refl::GlobalDef()
+      .def("target.build.musa", [](IRModule mod, Target target) {
+        return BuildMUSA(mod, target, true);
+      })
+      .def("target.build.musa_without_compile", [](IRModule mod, Target target) {
+        return BuildMUSA(mod, target, false);
+      });
 }
 
 TVM_REGISTER_PASS_CONFIG_OPTION("musa.kernels_output_dir", ffi::String);

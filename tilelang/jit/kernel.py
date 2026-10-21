@@ -349,13 +349,15 @@ class JITKernel(Generic[_P, _T]):
         execution_backend = self.execution_backend
         target = self.target
         compile_flags = self.compile_flags
+        factory = self.execution_backend_spec.adapter_factory
+        adapter_type = factory() if factory is not None else None
 
         if execution_backend == "tvm_ffi":
             # Use TVMFFIKernelAdapter for interoperability with PyTorch via DLPack.
             # But we need to ensure that the runtime is enabled and the runtime module is not None.
             assert artifact.rt_mod is not None, "tvm_ffi backend requires a runtime module."
             adapter = create_adapter(
-                TVMFFIKernelAdapter,
+                adapter_type or TVMFFIKernelAdapter,
                 params=artifact.params,
                 result_idx=out_idx,
                 target=target,
@@ -370,7 +372,7 @@ class JITKernel(Generic[_P, _T]):
             )
         elif execution_backend == "cython":
             adapter = create_adapter(
-                CythonKernelAdapter,
+                adapter_type or CythonKernelAdapter,
                 params=artifact.params,
                 result_idx=out_idx,
                 target=target,
@@ -386,7 +388,7 @@ class JITKernel(Generic[_P, _T]):
             from tilelang.jit.adapter import NVRTCKernelAdapter
 
             adapter = create_adapter(
-                NVRTCKernelAdapter,
+                adapter_type or NVRTCKernelAdapter,
                 params=artifact.params,
                 result_idx=out_idx,
                 target=target,
@@ -401,7 +403,7 @@ class JITKernel(Generic[_P, _T]):
         elif execution_backend == "torch":
             assert is_metal_target(target)
             adapter = create_adapter(
-                MetalKernelAdapter,
+                adapter_type or MetalKernelAdapter,
                 params=artifact.params,
                 result_idx=out_idx,
                 # target=target,
@@ -416,7 +418,7 @@ class JITKernel(Generic[_P, _T]):
         elif execution_backend == "cutedsl":
             assert is_cutedsl_target(target)
             adapter = create_adapter(
-                CuTeDSLKernelAdapter,
+                adapter_type or CuTeDSLKernelAdapter,
                 params=artifact.params,
                 result_idx=out_idx,
                 target=target,
@@ -466,8 +468,10 @@ class JITKernel(Generic[_P, _T]):
         execution_backend = self.execution_backend
 
         # Create an adapter based on the specified execution backend.
+        factory = self.execution_backend_spec.adapter_factory
+        adapter_type = factory() if factory is not None else None
         if execution_backend == "tvm_ffi":
-            adapter = TVMFFIKernelAdapter.from_database(
+            adapter = (adapter_type or TVMFFIKernelAdapter).from_database(
                 params=params,
                 result_idx=result_idx,
                 target=target,
@@ -479,7 +483,7 @@ class JITKernel(Generic[_P, _T]):
                 compile_flags=compile_flags,
             )
         elif execution_backend == "cython":
-            adapter = CythonKernelAdapter.from_database(
+            adapter = (adapter_type or CythonKernelAdapter).from_database(
                 params=params,
                 result_idx=result_idx,
                 target=target,
@@ -488,11 +492,12 @@ class JITKernel(Generic[_P, _T]):
                 device_kernel_source=device_kernel_source,
                 kernel_lib_path=kernel_lib_path,
                 pass_configs=pass_configs,
+                compile_flags=compile_flags,
             )
         elif execution_backend == "nvrtc":
             from tilelang.jit.adapter import NVRTCKernelAdapter
 
-            adapter = NVRTCKernelAdapter.from_database(
+            adapter = (adapter_type or NVRTCKernelAdapter).from_database(
                 params=params,
                 result_idx=result_idx,
                 target=target,
@@ -504,7 +509,7 @@ class JITKernel(Generic[_P, _T]):
                 compile_flags=compile_flags,
             )
         elif execution_backend == "cutedsl":
-            adapter = CuTeDSLKernelAdapter.from_database(
+            adapter = (adapter_type or CuTeDSLKernelAdapter).from_database(
                 params=params,
                 result_idx=result_idx,
                 target=target,

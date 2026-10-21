@@ -167,7 +167,7 @@ __device__ __forceinline__ void wmma_rr(const void *a, const void *b, void *c,
       }
     }
   }
-#else
+#elif defined(__MUSA_ARCH__)
   static_assert(sizeof(ATag) == 0, "MP31 WMMA requires __MUSA_ARCH__ == 310");
 #endif
 }
