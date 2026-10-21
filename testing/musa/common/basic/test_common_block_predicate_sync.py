@@ -135,7 +135,11 @@ def _exchange_kernel(name, unused):
 @pytest.mark.parametrize("unused", [False, True])
 @pytest.mark.parametrize("automatic_sync", [False, True])
 def test_musa_block_predicate_sync_shared_visibility(name, unused, automatic_sync):
-    pass_configs = {} if automatic_sync else _EXPLICIT_ONLY
+    # Isolate the collective from automatic G2S conversion and its own waits.
+    # Keep the automatic ThreadSync axis independent of this copy optimization.
+    pass_configs = {tilelang.PassConfigKey.TL_ENABLE_ASYNC_COPY: False}
+    if not automatic_sync:
+        pass_configs.update(_EXPLICIT_ONLY)
     func = _exchange_kernel(name, unused)
     _check_source(_lower(func, pass_configs), name, explicit_only=not automatic_sync)
     compiled = tilelang.compile(func, out_idx=[1], target=_TARGET, execution_backend="tvm_ffi", pass_configs=pass_configs)
