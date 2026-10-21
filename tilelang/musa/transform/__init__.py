@@ -43,6 +43,11 @@ def LowerPartialThreadSync():
     return _ffi_api.LowerPartialThreadSync()  # type: ignore
 
 
+def LateVectorizePlanner():
+    """Plan develop-compatible exp2/cast vectors in elementwise loops."""
+    return _ffi_api.LateVectorizePlanner()  # type: ignore
+
+
 __all__ = [
     "LowerLDGSTG",
     "LowerLSUCopyHints",
@@ -51,5 +56,6 @@ __all__ = [
     "LowerTMEIntrin",
     "AnnotateRuntimePointerTMECopies",
     "LowerPartialThreadSync",
+    "LateVectorizePlanner",
     "ProducerConsumerWarpSpecialized",
 ]

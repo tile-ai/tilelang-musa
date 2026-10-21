@@ -90,6 +90,7 @@ list(APPEND TILE_LANG_SRCS
   src/musa/transform/lower_lsu_copy.cc
   src/musa/transform/lower_robust_copy.cc
   src/musa/transform/lower_partial_thread_sync.cc
+  src/musa/transform/late_vectorize_planner.cc
   src/musa/transform/lower_fast_divmod.cc
   src/musa/transform/lower_tme.cc
   src/musa/transform/multi_version_buffer_rewriter.cc

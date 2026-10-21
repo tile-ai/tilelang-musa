@@ -1,0 +1,101 @@
+"""Apply MUSA's fragment-only vectorization policy around common lowering."""
+
+import os
+import re
+import subprocess
+import warnings
+
+from tvm import tirx
+
+from tilelang.ir import get_stmt_span
+
+_SCALAR_SCOPE = "musa.scalar_fragment_loop"
+
+
+def disable_fragment_vectorize(pass_ctx) -> bool:
+    """Use develop's explicit override / MTCC 5.3 version default."""
+    key = "tl.disable_fragment_vectorize"
+    if key in pass_ctx.config:
+        return bool(pass_ctx.config[key])
+    try:
+        compiler = os.environ.get("TVM_MUSA_COMPILER", "mcc")
+        output = subprocess.check_output([compiler, "--version"], stderr=subprocess.STDOUT, text=True)
+        version = re.search(r"mcc version\s+(\d+)\.(\d+)", output)
+        if version is None:
+            raise ValueError("mcc version was not reported")
+        return tuple(map(int, version.groups())) < (5, 3)
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        warnings.warn(
+            f"Cannot determine MTCC version ({error}); disabling fragment-only vectorization. "
+            "Set tl.disable_fragment_vectorize explicitly to override this default.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return True
+
+
+def MarkScalarFragmentLoops(disable: bool):
+    """Keep logical fragment classification through common layout rewriting.
+
+    Do not alter partitioning, mixed-buffer loops, or explicit vectorized loops.
+    The common lowerer always plans vectorization in this version; a private
+    scope lets the matching post-pass remove only automatic fragment vectors.
+    """
+
+    @tirx.transform.prim_func_pass(opt_level=0, name="musa.MarkScalarFragmentLoops")
+    def mark(func, _mod, _ctx):
+        if not disable or func.body is None:
+            return func
+
+        def rewrite(node):
+            if not isinstance(node, tirx.For) or node.kind != tirx.ForKind.PARALLEL:
+                return None
+            fragment = False
+            other = False
+            explicit_vector = False
+
+            def inspect(child):
+                nonlocal fragment, other, explicit_vector
+                if isinstance(child, (tirx.BufferLoad, tirx.BufferStore)):
+                    if child.buffer.scope() == "local.fragment":
+                        fragment = True
+                    else:
+                        other = True
+                if isinstance(child, tirx.For) and child.kind == tirx.ForKind.VECTORIZED:
+                    explicit_vector = True
+
+            tirx.stmt_functor.post_order_visit(node, inspect)
+            if fragment and not other and not explicit_vector:
+                return tirx.AttrStmt(tirx.IntImm("int32", 0), _SCALAR_SCOPE, 1, node)
+            return None
+
+        # Preorder marks only the outermost parallel nest. Inserting a scope
+        # between nested Parallel loops would break the common loop fuser.
+        return func.with_body(tirx.stmt_functor.ir_transform(func.body, rewrite, None))
+
+    return mark
+
+
+@tirx.transform.prim_func_pass(opt_level=0, name="musa.LowerScalarFragmentLoops")
+def LowerScalarFragmentLoops(func, _mod, _ctx):
+    def scalarize(node):
+        if isinstance(node, tirx.For) and node.kind == tirx.ForKind.VECTORIZED:
+            return tirx.For(
+                node.loop_var,
+                node.min,
+                node.extent,
+                tirx.ForKind.SERIAL,
+                node.body,
+                node.thread_binding,
+                node.annotations,
+                node.step,
+                get_stmt_span(node),
+            )
+        return None
+
+    def rewrite(node):
+        if isinstance(node, tirx.AttrStmt) and node.attr_key == _SCALAR_SCOPE:
+            return tirx.stmt_functor.ir_transform(node.body, None, scalarize)
+        return None
+
+    return func.with_body(tirx.stmt_functor.ir_transform(func.body, None, rewrite))

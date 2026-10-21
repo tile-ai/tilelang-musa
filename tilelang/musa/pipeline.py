@@ -17,6 +17,11 @@ from tilelang.musa.target import target_get_arch
 from tilelang.musa.transform.legalize_tf32 import LegalizeTF32Constants
 from tilelang.musa.transform.shared_alignment import RecordSQMMAAlignment
 from tilelang.musa.transform.random_scope import PreserveRandomScopes
+from tilelang.musa.transform.fragment_vectorize import (
+    LowerScalarFragmentLoops,
+    MarkScalarFragmentLoops,
+    disable_fragment_vectorize,
+)
 
 
 def _allow_warp_specialized(target: Target) -> bool:
@@ -55,7 +60,9 @@ def MUSAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.LayoutInference()(mod)
     mod = tilelang.transform.ReducerPlanAndMaterialize()(mod)
     LayoutVisual(mod)
+    mod = MarkScalarFragmentLoops(disable_fragment_vectorize(pass_ctx))(mod)
     mod = tilelang.transform.LowerTileOp()(mod)
+    mod = LowerScalarFragmentLoops(mod)
     mod = tilelang.transform.VerifyReducerConsumed()(mod)
     mod = tilelang.musa.transform.LowerTMEIntrin()(mod)
 
@@ -64,6 +71,8 @@ def MUSAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.LegalizeSafeMemoryAccess()(mod)
     mod = tilelang.transform.LowerAccessPtr()(mod)
     mod = tilelang.transform.Simplify()(mod)
+    if pass_ctx.config.get("tl.enable_musa_burst", False):
+        mod = tilelang.musa.transform.LateVectorizePlanner()(mod)
     mod = tilelang.transform.HoistNonRestrictParams()(mod)
 
     mod = tilelang.transform.PlanAndUpdateBufferAllocationLocation()(mod)
