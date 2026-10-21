@@ -12,10 +12,12 @@ from tilelang.jit.kernel import JITKernel
 from tilelang.musa.adapter import MUSACythonKernelAdapter
 
 
-def _copy(dtype="float32"):
+def _copy(dtype="float32", require_device_fast_math=False):
     @T.prim_func
     def program(A: T.Tensor((128,), dtype), B: T.Tensor((128,), dtype)):
         with T.Kernel(1, threads=32):
+            if require_device_fast_math:
+                T.import_source("#if defined(__MUSA_ARCH__) && !defined(__FAST_MATH__)\n#error missing device fast math\n#endif\n")
             shared = T.alloc_shared((128,), dtype)
             T.copy(A, shared, prefer_instruction="cp_async")
             T.copy(shared, B, prefer_instruction="sync")
@@ -324,10 +326,57 @@ def test_cython_pass_compile_flags():
     @T.prim_func
     def program(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), T.float32)):
         with T.Kernel(1, threads=32):
-            T.import_source("#if !defined(MUSA_CONFIG_FLAG) || !defined(__FAST_MATH__)\n#error missing MUSA compile flags\n#endif\n")
+            T.import_source(
+                "#if !defined(MUSA_CONFIG_FLAG) || (defined(__MUSA_ARCH__) && !defined(__FAST_MATH__))\n"
+                "#error missing MUSA compile flags\n#endif\n"
+            )
             for i in T.Parallel(128):
                 B[i] = A[i]
 
     kernel = _compile(program, pass_configs={"tl.enable_fast_math": True, "tl.device_compile_flags": ["-DMUSA_CONFIG_FLAG=1"]})
     values = torch.arange(128, dtype=torch.float32, device="musa")
     assert torch.equal(kernel(values), values)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("flag_source", ["pass_config", "device_flags", "compile_flags", "environment"])
+def test_cython_fast_math_keeps_host_fp_mode(flag_source):
+    repo = Path(__file__).resolve().parents[4]
+    script = """
+import os
+import sys
+sys.meta_path = [f for f in sys.meta_path if type(f).__name__ != 'ScikitBuildRedirectingFinder']
+import tilelang
+import torch
+from testing.musa.common.basic.test_common_cython_adapter import _copy
+tilelang.disable_cache()
+torch.set_flush_denormal(False)
+tiny = torch.tensor([torch.finfo(torch.float32).tiny])
+expected = (tiny * 0.5).view(torch.int32).clone()
+assert expected.item() != 0
+kwargs = {'compile_flags': ['-Werror']}
+if sys.argv[1] == 'pass_config':
+    kwargs['pass_configs'] = {'tl.enable_fast_math': True}
+elif sys.argv[1] == 'device_flags':
+    kwargs['pass_configs'] = {'tl.device_compile_flags': ['-ffast-math']}
+elif sys.argv[1] == 'compile_flags':
+    kwargs['compile_flags'].append('-ffast-math')
+else:
+    os.environ['TVM_MUSA_FLAGS'] = os.environ.get('TVM_MUSA_FLAGS', '') + ' -ffast-math'
+kernel = tilelang.compile(_copy(require_device_fast_math=True), out_idx=[1], target='musa', execution_backend='cython', **kwargs)
+assert torch.equal((tiny * 0.5).view(torch.int32), expected), 'launcher changed host FP mode'
+values = torch.arange(128, dtype=torch.float32, device='musa')
+assert torch.equal(kernel(values), values)
+assert torch.equal((tiny * 0.5).view(torch.int32), expected), 'launch changed host FP mode'
+print('HOST_FP_MODE_OK')
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, flag_source],
+        cwd=repo,
+        env={**os.environ, "PYTHONPATH": str(repo)},
+        text=True,
+        capture_output=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "HOST_FP_MODE_OK" in result.stdout

@@ -49,6 +49,9 @@ class MUSALibraryGenerator(LibraryGenerator):
             command.extend(shlex.split(str(flag)))
         for flag in self.compile_flags or []:
             command.extend(shlex.split(str(flag)))
+        # Device fast-math must not link crtfastmath.o into the launcher:
+        # its constructor changes the importing Python thread's FP mode.
+        command.extend(["-Xarch_host", "-fno-unsafe-math-optimizations"])
         command.extend([str(source), "-o", str(library)])
         if self.verbose:
             print("MUSA Cython compile:", shlex.join(command))
