@@ -4,6 +4,10 @@
 
 #include <musa.h>
 
+#include <algorithm>
+#include <cmath>
+#include <tvm/ffi/extra/c_env_api.h>
+
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/runtime/logging.h>
 
@@ -13,6 +17,106 @@ namespace tvm {
 namespace tl {
 
 using namespace ffi;
+
+namespace {
+void CheckL2Result(MUresult result, const char *operation) {
+  ICHECK_EQ(result, MUSA_SUCCESS)
+      << "MUSA L2 " << operation << " failed, error=" << result;
+}
+
+MUstream CurrentL2Stream() {
+  MUdevice device;
+  CheckL2Result(muCtxGetDevice(&device), "current device");
+  return static_cast<MUstream>(TVMFFIEnvGetStream(kDLExtDev, device));
+}
+
+int ResetL2Window(int64_t previous) {
+  ICHECK_GE(previous, 0);
+  MUstreamAttrValue attribute{};
+  MUresult window_result = muStreamSetAttribute(
+      CurrentL2Stream(), MU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW, &attribute);
+  MUresult cache_result = muCtxResetPersistingL2Cache();
+  MUresult limit_result = muCtxSetLimit(MU_LIMIT_PERSISTING_L2_CACHE_SIZE,
+                                        static_cast<size_t>(previous));
+  // Restore capacity even when the preceding reset reports an SDK error.
+  CheckL2Result(window_result, "reset window");
+  CheckL2Result(cache_result, "reset cache");
+  CheckL2Result(limit_result, "restore limit");
+  return 0;
+}
+} // namespace
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  reflection::GlobalDef()
+      .def(tvm_musa_l2_scope_begin,
+           [](void *state) {
+             ICHECK(state != nullptr);
+             size_t previous = 0;
+             CheckL2Result(
+                 muCtxGetLimit(&previous, MU_LIMIT_PERSISTING_L2_CACHE_SIZE),
+                 "get limit");
+             *static_cast<uint64_t *>(state) = previous;
+             return 0;
+           })
+      .def(tvm_musa_l2_scope_end,
+           [](void *state) {
+             ICHECK(state != nullptr);
+             return ResetL2Window(*static_cast<uint64_t *>(state));
+           })
+      .def(tvm_musa_l2_get_limit,
+           []() -> int64_t {
+             size_t previous = 0;
+             CheckL2Result(
+                 muCtxGetLimit(&previous, MU_LIMIT_PERSISTING_L2_CACHE_SIZE),
+                 "get limit");
+             return static_cast<int64_t>(previous);
+           })
+      .def(
+          tvm_musa_l2_set_window,
+          [](void *base, int64_t bytes, double hit_ratio) {
+            ICHECK_GE(bytes, 0);
+            ICHECK(std::isfinite(hit_ratio) && hit_ratio >= 0 && hit_ratio <= 1)
+                << "MUSA L2 hit_ratio must be finite and in [0, 1]";
+            MUdevice device;
+            CheckL2Result(muCtxGetDevice(&device), "current device");
+            int max_persisting = 0, max_window = 0;
+            CheckL2Result(muDeviceGetAttribute(
+                              &max_persisting,
+                              MU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
+                              device),
+                          "capacity query");
+            CheckL2Result(muDeviceGetAttribute(
+                              &max_window,
+                              MU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE,
+                              device),
+                          "window query");
+            ICHECK_GT(max_persisting, 0)
+                << "MUSA L2 persistence is unsupported";
+            ICHECK_GT(max_window, 0)
+                << "MUSA L2 access windows are unsupported";
+            size_t capacity = std::min<uint64_t>(bytes, max_persisting);
+            CheckL2Result(
+                muCtxSetLimit(MU_LIMIT_PERSISTING_L2_CACHE_SIZE, capacity),
+                "set limit");
+            MUstreamAttrValue attribute{};
+            attribute.accessPolicyWindow.base_ptr = base;
+            attribute.accessPolicyWindow.num_bytes =
+                std::min<uint64_t>(bytes, max_window);
+            attribute.accessPolicyWindow.hitRatio =
+                static_cast<float>(hit_ratio);
+            attribute.accessPolicyWindow.hitProp =
+                MU_ACCESS_PROPERTY_PERSISTING;
+            attribute.accessPolicyWindow.missProp =
+                MU_ACCESS_PROPERTY_STREAMING;
+            CheckL2Result(
+                muStreamSetAttribute(CurrentL2Stream(),
+                                     MU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                                     &attribute),
+                "set window");
+            return 0;
+          })
+      .def(tvm_musa_l2_reset_window, ResetL2Window);
+}
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;

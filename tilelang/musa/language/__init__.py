@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from tilelang.language.common import *  # noqa: F401,F403
 from tilelang.language.common import __all__ as _COMMON_ALL
+from tilelang.language.annotations import annotate_l2_hit_ratio  # noqa: F401
 from tilelang.language.builtin import (  # noqa: F401
     barrier_arrive,
     barrier_wait,
@@ -69,6 +70,7 @@ from .atomic import *  # noqa: F401,F403
 from .atomic import __all__ as _ATOMIC_ALL
 
 _MUSA_API_ALL = (
+    "annotate_l2_hit_ratio",
     "Kernel",
     "cast",
     "Unroll",

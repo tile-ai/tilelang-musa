@@ -65,6 +65,7 @@ def MUSAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = LowerScalarFragmentLoops(mod)
     mod = tilelang.transform.VerifyReducerConsumed()(mod)
     mod = tilelang.musa.transform.LowerTMEIntrin()(mod)
+    mod = tilelang.musa.transform.LowerL2Persistent()(mod)
 
     mod = tilelang.transform.DecoupleTypeCast()(mod)
     mod = tilelang.transform.LegalizeVectorizedLoop()(mod)

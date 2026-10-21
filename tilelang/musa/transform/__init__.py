@@ -48,6 +48,11 @@ def LateVectorizePlanner():
     return _ffi_api.LateVectorizePlanner()  # type: ignore
 
 
+def LowerL2Persistent():
+    """Prepare per-invocation L2 access-policy windows on the launch stream."""
+    return _ffi_api.LowerL2Persistent()  # type: ignore
+
+
 __all__ = [
     "LowerLDGSTG",
     "LowerLSUCopyHints",
@@ -57,5 +62,6 @@ __all__ = [
     "AnnotateRuntimePointerTMECopies",
     "LowerPartialThreadSync",
     "LateVectorizePlanner",
+    "LowerL2Persistent",
     "ProducerConsumerWarpSpecialized",
 ]
