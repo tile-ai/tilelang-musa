@@ -1,5 +1,6 @@
 import operator
 import os
+import re
 
 import pytest
 import torch
@@ -9,6 +10,7 @@ import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
 from tvm import tirx
+from testing.musa.common.basic.packed_math_utils import sdk_math
 
 
 _DTYPES = ("float16", "bfloat16", "float32")
@@ -60,9 +62,13 @@ def _assert_bits(actual, expected):
     torch.testing.assert_close(actual.cpu().contiguous().view(integer), expected.cpu().contiguous().view(integer), atol=0, rtol=0)
 
 
+def _packed_calls(source, name):
+    return len(re.findall(r"tl::" + name + r"[24](?:<[^>]+>)?\(", source))
+
+
 def _check_packed_source(source, name):
     assert source.count("#include <tl_templates/musa/common/math.h>") == 1
-    assert "tl::" + name + "2(" in source
+    assert _packed_calls(source, name) > 0
     assert "tl::fma2(" not in source
     assert "__syncthreads" not in source
     assert "tl::sync_warp" not in source
@@ -77,9 +83,9 @@ def test_auto_packed_codegen_and_values(dtype, name, lanes, form):
     func = _kernel(name, dtype, form, lanes=lanes)
     source = _lower(func)
     _check_packed_source(source, name)
-    calls = source.count("tl::" + name + "2(")
+    calls = _packed_calls(source, name)
     if form == "ramp":
-        assert calls == lanes // 2
+        assert calls == lanes // (2 if lanes == 2 else 4)
     else:
         # Existing vectorization may keep a loop over smaller vectors, e.g.
         # two float32x4 iterations for vectorized(8). Do not change that policy.
@@ -280,25 +286,21 @@ def test_auto_packed_wide_nested_arithmetic_and_broadcast(dtype, lanes):
     size = 128 * lanes
 
     @T.prim_func
-    def kernel(a: T.Tensor((size,), dtype), b: T.Tensor((size,), dtype), out: T.Tensor((size,), dtype)):
+    def kernel(a: T.Tensor((size,), dtype), b: T.Tensor((size,), dtype), out: T.Tensor((2, size), dtype)):
         with T.Kernel(1, threads=128):
-            idx = T.Ramp(T.get_thread_binding() * lanes, 1, lanes)
-            out[idx] = (a[idx] + T.cast(1.5, dtype)) * b[idx] - a[idx]
-
-    @T.prim_func
-    def reference(a: T.Tensor((size,), dtype), b: T.Tensor((size,), dtype), out: T.Tensor((size,), dtype)):
-        with T.Kernel(1, threads=128):
-            for pair in T.serial(lanes // 2):
-                idx = T.Ramp(T.get_thread_binding() * lanes + pair * 2, 1, 2)
-                value = T.add2(a[idx], T.Broadcast(T.cast(1.5, dtype), 2))
-                out[idx] = T.sub2(T.mul2(value, b[idx]), a[idx])
+            base = T.get_thread_binding() * lanes
+            idx = T.Ramp(base, 1, lanes)
+            out[0, idx] = (a[idx] + T.cast(1.5, dtype)) * b[idx] - a[idx]
+            T.import_source(sdk_math(dtype, lanes, "nested"))
+            T.call_extern("handle", "packed_math_sdk", a.data, b.data, b.data, out.data, base, 1, size)
 
     source = _lower(kernel)
     for name in _OPS:
         _check_packed_source(source, name)
-        assert source.count("tl::" + name + "2(") == lanes // 2
+        assert _packed_calls(source, name) == lanes // 4
     a, b = _inputs(dtype, size)
-    _assert_bits(_compile(kernel)(a.to("musa"), b.to("musa")), _compile(reference)(a.to("musa"), b.to("musa")))
+    actual = _compile(kernel)(a.to("musa"), b.to("musa"))
+    _assert_bits(actual[0], actual[1])
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -342,10 +344,10 @@ def test_auto_packed_wide_preserves_other_dtypes(dtype, lanes, name):
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("name", _OPS)
 @tilelang.testing.requires_musa
-def test_auto_packed_wide_preserves_x6(dtype, name):
+def test_auto_packed_wide_x6_uses_pairs(dtype, name):
     func = _kernel(name, dtype, lanes=6)
     source = _lower(func)
-    assert "tl::" + name + "2(" not in source
+    assert source.count("tl::" + name + "2(") == 3
     a, b = _inputs(dtype, size=128 * 6)
     torch.testing.assert_close(
         _compile(func)(a.to("musa"), b.to("musa")).cpu(), _OPS[name](a.double(), b.double()).to(a.dtype), atol=0, rtol=0
@@ -359,27 +361,24 @@ def test_auto_packed_wide_does_not_introduce_fma(dtype, lanes):
     size = 128 * lanes
 
     @T.prim_func
-    def kernel(a: T.Tensor((size,), dtype), b: T.Tensor((size,), dtype), c: T.Tensor((size,), dtype), out: T.Tensor((size,), dtype)):
+    def kernel(a: T.Tensor((size,), dtype), b: T.Tensor((size,), dtype), c: T.Tensor((size,), dtype), out: T.Tensor((2, size), dtype)):
         with T.Kernel(1, threads=128):
-            idx = T.Ramp(T.get_thread_binding() * lanes, 1, lanes)
-            out[idx] = a[idx] * b[idx] + c[idx]
-
-    @T.prim_func
-    def reference(a: T.Tensor((size,), dtype), b: T.Tensor((size,), dtype), c: T.Tensor((size,), dtype), out: T.Tensor((size,), dtype)):
-        with T.Kernel(1, threads=128):
-            for pair in T.serial(lanes // 2):
-                idx = T.Ramp(T.get_thread_binding() * lanes + pair * 2, 1, 2)
-                out[idx] = T.add2(T.mul2(a[idx], b[idx]), c[idx])
+            base = T.get_thread_binding() * lanes
+            idx = T.Ramp(base, 1, lanes)
+            out[0, idx] = a[idx] * b[idx] + c[idx]
+            T.import_source(sdk_math(dtype, lanes, "mul_add"))
+            T.call_extern("handle", "packed_math_sdk", a.data, b.data, c.data, out.data, base, 1, size)
 
     source = _lower(kernel)
+    assert "tl::fma" not in source
     for name in ("add", "mul"):
         _check_packed_source(source, name)
-        assert source.count("tl::" + name + "2(") == lanes // 2
+        assert _packed_calls(source, name) == lanes // 4
     delta = 2 ** -{"float16": 10, "bfloat16": 7, "float32": 23}[dtype]
     values = [torch.full((size,), v, dtype=getattr(torch, dtype), device="musa") for v in (1 + delta, 1 - delta, -1)]
-    # Preserve the SDK/compiler's composition, including native BF16 fusion;
-    # codegen itself must still emit separate add2 and mul2 calls.
-    _assert_bits(_compile(kernel, out_idx=(3,))(*values), _compile(reference, out_idx=(3,))(*values))
+    # Match the same-width native SDK composition, not the older x2 path.
+    actual = _compile(kernel, out_idx=(3,))(*values)
+    _assert_bits(actual[0], actual[1])
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)

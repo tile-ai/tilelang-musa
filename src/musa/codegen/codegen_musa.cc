@@ -952,69 +952,81 @@ void CodeGenMUSA::PrintVecConstructor(DataType t, std::ostream &os) {
 void CodeGenMUSA::PrintVecBinaryOp(const std::string &op, DataType t,
                                    PrimExpr lhs, PrimExpr rhs,
                                    std::ostream &os) { // NOLINT(*)
-  // Consume existing x2/x4/x8 arithmetic without changing vectorization or
-  // introducing multiply-add contraction.
-  if ((t.lanes() == 2 || t.lanes() == 4 || t.lanes() == 8) &&
+  // Consume existing expressions only: no vectorization policy, min/max
+  // substitution, or multiply-add contraction is introduced here.
+  const int lanes = t.lanes();
+  const bool lowp = t.is_float16() || t.is_bfloat16();
+  if ((lanes == 2 || lanes == 4 || lanes == 6 || lanes == 8 ||
+       (lowp && (lanes == 12 || lanes == 16))) &&
       lhs.dtype() == t && rhs.dtype() == t &&
-      (t.is_float16() || t.is_bfloat16() || (t.is_float() && t.bits() == 32))) {
-    const char *name = op == "+"   ? "add2"
-                       : op == "-" ? "sub2"
-                       : op == "*" ? "mul2"
+      (lowp || (t.is_float() && t.bits() == 32))) {
+    const char *name = op == "+"   ? "add"
+                       : op == "-" ? "sub"
+                       : op == "*" ? "mul"
                                    : nullptr;
     if (name != nullptr) {
       need_math_h_ = true;
-      if (t.lanes() == 2) {
-        os << "tl::" << name << "(" << PrintExpr(lhs) << ", " << PrintExpr(rhs)
-           << ")";
-        return;
+      const int chunk_lanes = lanes % 4 == 0 ? 4 : 2;
+      DataType chunk_dtype = t.with_lanes(chunk_lanes);
+      std::ostringstream chunk_type;
+      PrintType(chunk_dtype, chunk_type);
+      std::string callee =
+          "tl::" + std::string(name) + std::to_string(chunk_lanes);
+      if (lowp && chunk_lanes == 4) {
+        callee += t.is_float16() ? "<__half4>" : "<__mt_bfloat164>";
       }
-
+      // Preserve a scalar FP32 multiply source instead of materializing a
+      // broadcast vector. Other operations retain their vector operands.
+      const auto *lhs_bcast = lhs.as<BroadcastNode>();
+      const auto *rhs_bcast = rhs.as<BroadcastNode>();
+      const bool scalar_lhs = !lowp && op == "*" && lhs_bcast && !rhs_bcast;
+      const bool scalar_rhs = !lowp && op == "*" && rhs_bcast && !lhs_bcast;
       std::string result = name_supply_->FreshName("packed_result");
       PrintIndent();
       PrintType(t, stream);
       stream << ' ' << result << ";\n";
+      // Operand SSA caches must not survive this expression: a later store
+      // can change the same BufferLoad before the next arithmetic operation.
       int scope = BeginScope();
-      {
-        // Evaluate each operand once. Bit copies handle both SDK structs and
-        // integer-backed wide vectors without numeric casts or type punning.
-        std::string a_pairs = name_supply_->FreshName("packed_a");
-        std::string b_pairs = name_supply_->FreshName("packed_b");
-        const int pairs = t.lanes() / 2;
-        PrintIndent();
-        PrintType(t.with_lanes(2), stream);
-        stream << ' ' << a_pairs << '[' << pairs << "], " << b_pairs << '['
-               << pairs << "];\n";
-        PrintIndent();
-        stream << "static_assert(sizeof(" << a_pairs << ") == sizeof(" << result
-               << "));\n";
-        auto unpack = [&](PrimExpr value, const std::string &dst) {
-          if (const auto *broadcast = value.as<BroadcastNode>()) {
-            // Construct x2 directly: wide storage types (e.g. ulonglong4)
-            // do not have one constructor argument per logical lane.
-            DataType pair_type = t.with_lanes(2);
-            std::string pair =
-                SSAGetID(PrintExpr(Broadcast(broadcast->value, 2)), pair_type);
-            for (int i = 0; i < pairs; ++i) {
-              PrintIndent();
-              stream << dst << '[' << i << "] = " << pair << ";\n";
-            }
-          } else {
-            std::string src = SSAGetID(PrintExpr(value), t);
-            PrintIndent();
-            stream << "__builtin_memcpy(" << dst << ", &(" << src
-                   << "), sizeof(" << dst << "));\n";
+      auto operand = [&](PrimExpr value, bool scalar) {
+        if (const auto *bcast = value.as<BroadcastNode>()) {
+          std::string element =
+              SSAGetID(PrintExpr(bcast->value), bcast->value.dtype());
+          if (scalar)
+            return element;
+          std::ostringstream broadcast;
+          PrintVecConstructor(value.dtype(), broadcast);
+          broadcast << "(";
+          for (int i = 0; i < lanes; ++i) {
+            if (i != 0)
+              broadcast << ", ";
+            broadcast << element;
           }
-        };
-        unpack(lhs, a_pairs);
-        unpack(rhs, b_pairs);
-        for (int i = 0; i < pairs; ++i) {
-          PrintIndent();
-          stream << a_pairs << '[' << i << "] = tl::" << name << '(' << a_pairs
-                 << '[' << i << "], " << b_pairs << '[' << i << "]);\n";
+          broadcast << ")";
+          return SSAGetID(broadcast.str(), value.dtype());
         }
+        return SSAGetID(PrintExpr(value), value.dtype());
+      };
+      std::string a = operand(lhs, scalar_lhs);
+      std::string b = operand(rhs, scalar_rhs);
+      if (lanes == chunk_lanes) {
         PrintIndent();
-        stream << "__builtin_memcpy(&" << result << ", " << a_pairs
-               << ", sizeof(" << result << "));\n";
+        stream << result << " = " << callee << "(" << a << ", " << b << ");\n";
+        EndScope(scope);
+        os << result;
+        return;
+      }
+      need_vector_h_ = true;
+      auto chunk = [&](const std::string &value, bool scalar, int index) {
+        return scalar ? value
+                      : "tl::vector_get<" + chunk_type.str() + ">(" + value +
+                            ", " + std::to_string(index) + ")";
+      };
+      for (int i = 0; i < lanes / chunk_lanes; ++i) {
+        PrintIndent();
+        stream << "tl::vector_set<" << chunk_type.str() << ">(" << result
+               << ", " << i << ", " << callee << "(" << chunk(a, scalar_lhs, i)
+               << ", " << chunk(b, scalar_rhs, i) << "));\n";
       }
       EndScope(scope);
       os << result;

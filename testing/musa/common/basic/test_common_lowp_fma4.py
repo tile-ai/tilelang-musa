@@ -10,6 +10,7 @@ import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
 from tvm import tirx
+from testing.musa.common.basic.packed_math_utils import sdk_math
 
 
 _DTYPES = ("float16", "bfloat16")
@@ -20,18 +21,10 @@ def _compile(func, outputs=(3,), configs=None):
 
 
 def _sdk_reference(dtype, ordinary=False):
-    scalar = "__half" if dtype == "float16" else "__mt_bfloat16"
     if ordinary:
-        pair = "__half2" if dtype == "float16" else "__mt_bfloat162"
-        operation = f"""
-  auto lo = __hadd2(__hmul2({pair}(a[i0], a[i1]), {pair}(b[i0], b[i1])),
-                   {pair}(c[i0], c[i1]));
-  auto hi = __hadd2(__hmul2({pair}(a[i2], a[i3]), {pair}(b[i2], b[i3])),
-                   {pair}(c[i2], c[i3]));
-  out[i0] = lo.x; out[i1] = lo.y;
-  out[i2] = hi.x; out[i3] = hi.y;
-"""
-    elif dtype == "float16":
+        return sdk_math(dtype, 4, "mul_add", symbol="lowp_fma4_sdk")
+    scalar = "__half" if dtype == "float16" else "__mt_bfloat16"
+    if dtype == "float16":
         operation = """
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
   __half4 av(a[i0], a[i1], a[i2], a[i3]);

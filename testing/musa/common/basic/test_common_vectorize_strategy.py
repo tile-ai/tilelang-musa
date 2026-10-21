@@ -82,8 +82,8 @@ def test_fragment_vectorize_policy(kind, burst):
         sources[disabled] = func.get_kernel_source()
         assert "musa.scalar_fragment_loop" not in sources[disabled]
     if kind == "fragment":
-        assert "tl::mul2" in sources[False]
-        assert "tl::mul2" not in sources[True]
+        assert "tl::mul2" in sources[False] or "tl::mul4" in sources[False]
+        assert "tl::mul2" not in sources[True] and "tl::mul4" not in sources[True]
     else:
         assert sources[False] == sources[True]
 

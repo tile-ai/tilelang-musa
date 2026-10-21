@@ -1,9 +1,11 @@
 #pragma once
 
 #include "intrin.h"
+#include "vector.h"
 
 #include <math.h>
 #include <musa_runtime.h>
+#include <type_traits>
 
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
 #include <musa_burst.h>
@@ -28,6 +30,36 @@ TL_DEVICE mt_bfloat16 htan(mt_bfloat16 x) {
 #endif
 
 namespace tl {
+
+TL_DEVICE float4 add4(float4 a, float4 b) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return ::add(a, b);
+#else
+  return float4{a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w};
+#endif
+}
+
+TL_DEVICE float4 sub4(float4 a, float4 b) {
+  return float4{a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w};
+}
+
+TL_DEVICE float4 mul4(float4 a, float4 b) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return ::mul(a, b);
+#else
+  return float4{a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w};
+#endif
+}
+
+TL_DEVICE float4 mul4(float a, float4 b) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return ::mul(a, b);
+#else
+  return float4{a * b.x, a * b.y, a * b.z, a * b.w};
+#endif
+}
+
+TL_DEVICE float4 mul4(float4 a, float b) { return mul4(b, a); }
 
 // Preserve develop's native packed RTZ behavior on MP31 and scalar fused
 // fmaf behavior on MP22; these are not identical rounding modes.
@@ -66,6 +98,73 @@ TL_DEVICE float4 vec_exp2_f4(float4 a) {
 }
 
 namespace detail {
+#if defined(TL_MUSA_ENABLE_FP16) || defined(TL_MUSA_ENABLE_BF16)
+template <typename Native4> struct pair_type;
+#if defined(TL_MUSA_ENABLE_FP16)
+template <> struct pair_type<__half4> { using type = __half2; };
+#endif
+#if defined(TL_MUSA_ENABLE_BF16)
+template <> struct pair_type<__mt_bfloat164> { using type = __mt_bfloat162; };
+#endif
+
+// SDK pair arithmetic is also the MP22 fallback. Fixed-size bit copies
+// bridge codegen storage and native SDK vectors without aliasing.
+#define TL_MUSA_DEFINE_PAIR_BINARY4(name, instruction)                         \
+  template <typename Native4> TL_DEVICE Native4 name(Native4 a, Native4 b) {   \
+    using Pair = typename pair_type<Native4>::type;                            \
+    Native4 result;                                                            \
+    _Pragma("unroll") for (int i = 0; i < 2; ++i) {                            \
+      vector_set<Pair>(                                                        \
+          result, i,                                                           \
+          instruction(vector_get<Pair>(a, i), vector_get<Pair>(b, i)));        \
+    }                                                                          \
+    return result;                                                             \
+  }
+TL_MUSA_DEFINE_PAIR_BINARY4(pair_add4, __hadd2)
+TL_MUSA_DEFINE_PAIR_BINARY4(pair_mul4, __hmul2)
+#undef TL_MUSA_DEFINE_PAIR_BINARY4
+
+template <typename Native4>
+TL_DEVICE Native4 sub4_native(Native4 a, Native4 b) {
+  return Native4{__hsub(a.x, b.x), __hsub(a.y, b.y),
+                 __hsub(a.z, b.z), __hsub(a.w, b.w)};
+}
+
+template <typename Native4>
+TL_DEVICE Native4 add4_native(Native4 a, Native4 b) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return ::add(a, b);
+#else
+  return pair_add4(a, b);
+#endif
+}
+
+template <typename Native4>
+TL_DEVICE Native4 mul4_native(Native4 a, Native4 b) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+#if defined(TL_MUSA_ENABLE_FP16)
+  if constexpr (std::is_same<Native4, __half4>::value) {
+    return ::mul(a, b);
+  } else
+#endif
+  {
+#if __has_builtin(__musa_mul_b_bst4_vv)
+    // MTCC 5.3 has no public BF16 x4 multiply wrapper in musa_burst.h.
+    // Temporarily use the native builtin; retain pair fallback if absent.
+    using PackedBF4 = __bf16 __attribute__((ext_vector_type(4)));
+    const auto value = __musa_mul_b_bst4_vv(vector_get<PackedBF4>(a, 0),
+                                            vector_get<PackedBF4>(b, 0));
+    return vector_get<Native4>(value, 0);
+#else
+    return pair_mul4(a, b);
+#endif
+  }
+#else
+  return pair_mul4(a, b);
+#endif
+}
+#endif
+
 #if defined(TL_MUSA_ENABLE_FP16)
 TL_DEVICE __half4 fma4_native(__half4 a, __half4 b, __half4 c) {
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
@@ -125,6 +224,27 @@ TL_DEVICE float2 from_packed_float2(PackedFloat2 value) {
 } // namespace detail
 
 #if defined(TL_MUSA_ENABLE_FP16) || defined(TL_MUSA_ENABLE_BF16)
+template <typename Native4, typename Vec4> TL_DEVICE Vec4 add4(Vec4 a, Vec4 b) {
+  static_assert(sizeof(Native4) == sizeof(Vec4));
+  return vector_get<Vec4>(
+      detail::add4_native(vector_get<Native4>(a, 0), vector_get<Native4>(b, 0)),
+      0);
+}
+
+template <typename Native4, typename Vec4> TL_DEVICE Vec4 sub4(Vec4 a, Vec4 b) {
+  static_assert(sizeof(Native4) == sizeof(Vec4));
+  return vector_get<Vec4>(
+      detail::sub4_native(vector_get<Native4>(a, 0), vector_get<Native4>(b, 0)),
+      0);
+}
+
+template <typename Native4, typename Vec4> TL_DEVICE Vec4 mul4(Vec4 a, Vec4 b) {
+  static_assert(sizeof(Native4) == sizeof(Vec4));
+  return vector_get<Vec4>(
+      detail::mul4_native(vector_get<Native4>(a, 0), vector_get<Native4>(b, 0)),
+      0);
+}
+
 // Codegen's half4/bfloat164 storage structs differ from the SDK structs.
 // Bind the selected native type explicitly and preserve lane bits, without
 // depending on codegen declarations or pointer aliasing.
@@ -142,14 +262,11 @@ TL_DEVICE Vec4 fma4(Vec4 a, Vec4 b, Vec4 c) {
 }
 #endif
 
-// MTCC 5.3 has no public FP32 x2 SDK wrappers usable on MP22/MP31. Public
-// __fadd2_rn/__fmul2_rn/__ffma2_rn require __MUSA_ARCH__ >= 1000, so
-// temporarily use compiler builtins on MP31 and newer, and scalar operations on
-// MP22.
+// Public burst wrappers cover MP31 add/multiply; the remaining packed
+// operations below use builtins where the SDK has no MP22/MP31 wrapper.
 TL_DEVICE float2 add2(float2 a, float2 b) {
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
-  return detail::from_packed_float2(__musa_add_f_bst2_vv(
-      detail::to_packed_float2(a), detail::to_packed_float2(b)));
+  return ::add(a, b);
 #else
   return float2{a.x + b.x, a.y + b.y};
 #endif
@@ -162,12 +279,21 @@ TL_DEVICE float2 sub2(float2 a, float2 b) {
 
 TL_DEVICE float2 mul2(float2 a, float2 b) {
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
-  return detail::from_packed_float2(__musa_mul_f_bst2_vv(
-      detail::to_packed_float2(a), detail::to_packed_float2(b)));
+  return ::mul(a, b);
 #else
   return float2{a.x * b.x, a.y * b.y};
 #endif
 }
+
+TL_DEVICE float2 mul2(float a, float2 b) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return ::mul(a, b);
+#else
+  return float2{a * b.x, a * b.y};
+#endif
+}
+
+TL_DEVICE float2 mul2(float2 a, float b) { return mul2(b, a); }
 
 TL_DEVICE float2 fma2(float2 a, float2 b, float2 c) {
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
