@@ -93,6 +93,54 @@ struct MinOpNan {
 };
 #endif
 
+#if defined(TL_MUSA_ENABLE_FP16) || defined(TL_MUSA_ENABLE_BF16)
+struct PackedSumOp {
+  template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
+    return tl::add2(x, y);
+  }
+};
+
+struct PackedMaxOp {
+  template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
+    return tl::max2(x, y);
+  }
+};
+
+struct PackedMinOp {
+  template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
+    return tl::min2(x, y);
+  }
+};
+
+struct PackedMaxOpNan {
+  template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
+    return tl::max2_nan(x, y);
+  }
+};
+
+struct PackedMinOpNan {
+  template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
+    return tl::min2_nan(x, y);
+  }
+};
+#endif
+
+#ifdef TL_MUSA_ENABLE_FP16
+using SumOp_fp16x2 = PackedSumOp;
+using MaxOp_fp16x2 = PackedMaxOp;
+using MinOp_fp16x2 = PackedMinOp;
+using MaxOpNan_fp16x2 = PackedMaxOpNan;
+using MinOpNan_fp16x2 = PackedMinOpNan;
+#endif
+
+#ifdef TL_MUSA_ENABLE_BF16
+using SumOp_bf16x2 = PackedSumOp;
+using MaxOp_bf16x2 = PackedMaxOp;
+using MinOp_bf16x2 = PackedMinOp;
+using MaxOpNan_bf16x2 = PackedMaxOpNan;
+using MinOpNan_bf16x2 = PackedMinOpNan;
+#endif
+
 struct BitAndOp {
   template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
     return x & y;
@@ -134,6 +182,12 @@ TL_DEVICE half shfl_xor_sync(unsigned mask, half val, int lane_mask) {
   float raw = static_cast<float>(val);
   return half(__shfl_xor_sync(mask, raw, lane_mask));
 }
+
+TL_DEVICE half2 shfl_xor_sync(unsigned mask, half2 value, int lane_mask) {
+  const unsigned bits = tl::vector_get<unsigned>(value, 0);
+  const unsigned shuffled = __shfl_xor_sync(mask, bits, lane_mask);
+  return tl::vector_get<half2>(shuffled, 0);
+}
 #endif
 
 #ifdef TL_MUSA_ENABLE_BF16
@@ -141,6 +195,13 @@ TL_DEVICE mt_bfloat16 shfl_xor_sync(unsigned mask, mt_bfloat16 val,
                                     int lane_mask) {
   float raw = static_cast<float>(val);
   return mt_bfloat16(__shfl_xor_sync(mask, raw, lane_mask));
+}
+
+TL_DEVICE mt_bfloat162 shfl_xor_sync(unsigned mask, mt_bfloat162 value,
+                                     int lane_mask) {
+  const unsigned bits = tl::vector_get<unsigned>(value, 0);
+  const unsigned shuffled = __shfl_xor_sync(mask, bits, lane_mask);
+  return tl::vector_get<mt_bfloat162>(shuffled, 0);
 }
 #endif
 

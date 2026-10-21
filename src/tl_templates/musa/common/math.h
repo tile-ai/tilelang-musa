@@ -333,6 +333,14 @@ template <typename T> TL_DEVICE T max_nan(T a, T b) { return __hmax_nan(a, b); }
 
 template <typename T> TL_DEVICE T min_nan(T a, T b) { return __hmin_nan(a, b); }
 
+template <typename T> TL_DEVICE T max2_nan(T a, T b) {
+  return __hmax2_nan(a, b);
+}
+
+template <typename T> TL_DEVICE T min2_nan(T a, T b) {
+  return __hmin2_nan(a, b);
+}
+
 // Codegen restricts T to the SDK's half2/mt_bfloat162 types. Preserve SDK
 // rounding, fused FMA, NaN and signed-zero behavior; do not scalarize here.
 template <typename T> TL_DEVICE T add2(T a, T b) { return __hadd2(a, b); }

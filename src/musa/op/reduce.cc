@@ -44,6 +44,13 @@ class NanReduceRewriter : public StmtExprMutator {
   PrimExpr VisitExpr_(const CallNode *op) final {
     PrimExpr result = StmtExprMutator::VisitExpr_(op);
     const auto *call = result.as<CallNode>();
+    if (call->op.same_as(tl::max2()) || call->op.same_as(tl::min2())) {
+      return Call(call->dtype, builtin::call_pure_extern(),
+                  {StringImm(call->op.same_as(tl::max2())
+                                 ? "tl::max2_nan"
+                                 : "tl::min2_nan"),
+                   call->args[0], call->args[1]});
+    }
     if (!call->op.same_as(builtin::call_extern()) || call->args.empty()) {
       return result;
     }
@@ -55,12 +62,14 @@ class NanReduceRewriter : public StmtExprMutator {
     // only its reducer type, retaining all thread/barrier/batch arguments.
     std::string name = symbol->value;
     for (const char *reducer : {"MaxOp", "MinOp"}) {
-      std::string prefix = std::string("tl::AllReduce<tl::") + reducer;
-      if (name.rfind(prefix + ",", 0) == 0) {
-        name.insert(prefix.size(), "Nan");
-        auto args = call->args;
-        args.Set(0, StringImm(name));
-        return Call(call->dtype, call->op, args, call->annotations, call->span);
+      for (const char *suffix : {"", "_fp16x2", "_bf16x2"}) {
+        std::string prefix = std::string("tl::AllReduce<tl::") + reducer;
+        if (name.rfind(prefix + suffix + ",", 0) == 0) {
+          name.insert(prefix.size(), "Nan");
+          auto args = call->args;
+          args.Set(0, StringImm(name));
+          return Call(call->dtype, call->op, args, call->annotations, call->span);
+        }
       }
     }
     return result;
@@ -90,8 +99,8 @@ struct Reduce : backend::ReduceLowerer<Reduce> {
   static Stmt LowerLocalScalar(const ReduceOpNode &op,
                                const LowerArgs &lower_args) {
     // The common scalar local lowerer constructs SeqStmt({loop}) when
-    // clear=false, which TIR rejects. Keep this fix in the MUSA NaN path;
-    // do not alter ordinary reductions or add packed local lowering here.
+    // clear=false, which TIR rejects. Retain the scalar fallback for this
+    // case; clear=true uses the common packed local lowerer.
     ICHECK_EQ(op.batch, 1)
         << "ReduceOp: local reduction does not support batch";
     ICHECK_EQ(op.src->dtype, op.dst->dtype)
@@ -145,12 +154,17 @@ struct Reduce : backend::ReduceLowerer<Reduce> {
     auto scoped = ScopedReduceArgs(op, lower_args, analyzer);
     if (!op.nan_propagate ||
         !(op.type->IsMax() || op.type->IsMin() || op.type->IsAbsMax())) {
+      if (!op.clear && IsLocalBuffer(op.src) &&
+          IsLocalBuffer(op.dst, /*allow_var=*/true)) {
+        return LowerLocalScalar(op, lower_args);
+      }
       return WithReduceSync(
           backend::ReduceLowerer<Reduce>::Lower(op, scoped, analyzer), scoped);
     }
     auto ordinary = make_object<ReduceOpNode>(op);
     ordinary->nan_propagate = false;
-    if (IsLocalBuffer(op.src) && IsLocalBuffer(op.dst, /*allow_var=*/true)) {
+    if (!op.clear && IsLocalBuffer(op.src) &&
+        IsLocalBuffer(op.dst, /*allow_var=*/true)) {
       return NanReduceRewriter()(LowerLocalScalar(*ordinary, lower_args));
     }
     return WithReduceSync(
@@ -165,8 +179,8 @@ struct Reduce : backend::ReduceLowerer<Reduce> {
 
   static bool SupportsFp16Bf16NanReduce(Target) { return true; }
 
-  static int GetPreferredVectorizedSize(const ReduceOpNode &, Target) {
-    return 1;
+  static int GetPreferredVectorizedSize(const ReduceOpNode &op, Target) {
+    return backend::reduce::GetPreferredVectorizedSize(op.dst->dtype);
   }
 
   static std::string MakeBatchAllReduce(std::string reducer,

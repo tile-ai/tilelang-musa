@@ -1424,7 +1424,8 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
   if (global_symbol == "tl::RoundTiesAwayFromZero" ||
       global_symbol == "RoundTiesAwayFromZero" ||
       global_symbol == "htan" ||
-      global_symbol == "tl::max_nan" || global_symbol == "tl::min_nan") {
+      global_symbol == "tl::max_nan" || global_symbol == "tl::min_nan" ||
+      global_symbol == "tl::max2_nan" || global_symbol == "tl::min2_nan") {
     need_math_h_ = true;
   }
   if (global_symbol == "debug_print_var" ||
@@ -1453,6 +1454,16 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
     need_mma_h_ = true;
   }
   DataType ret_dtype = GetRuntimeDataType(ret_type);
+  if (global_symbol == "tl::max2_nan" || global_symbol == "tl::min2_nan") {
+    const size_t arg_begin = static_cast<size_t>(skip_first_arg);
+    ICHECK(ret_dtype.lanes() == 2 &&
+           (ret_dtype.is_float16() || ret_dtype.is_bfloat16()));
+    ICHECK_EQ(args.size(), arg_begin + 2U);
+    ICHECK(args[arg_begin].dtype() == ret_dtype &&
+           args[arg_begin + 1].dtype() == ret_dtype);
+    CodeGenC::PrintCallExtern(ret_type, global_symbol, args, skip_first_arg, os);
+    return;
+  }
   if (global_symbol == "tl::vec_exp2_f2" ||
       global_symbol == "tl::vec_exp2_f4") {
     const int lanes = global_symbol == "tl::vec_exp2_f2" ? 2 : 4;
