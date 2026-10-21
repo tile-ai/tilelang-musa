@@ -27,6 +27,40 @@ struct SumOp {
   }
 };
 
+TL_DEVICE float2 reduce_burst_sum2(float2 a, float2 b) {
+  return tl::add2(a, b);
+}
+
+TL_DEVICE float4 reduce_burst_sum4(float4 a, float4 b) {
+  return tl::add4(a, b);
+}
+
+TL_DEVICE float2 reduce_burst_max2(float2 a, float2 b) {
+  return tl::max2(a, b);
+}
+
+TL_DEVICE float4 reduce_burst_max4(float4 a, float4 b) {
+  return tl::max4(a, b);
+}
+
+struct ReduceBurstSumOp {
+  TL_DEVICE float2 operator()(float2 a, float2 b) {
+    return reduce_burst_sum2(a, b);
+  }
+  TL_DEVICE float4 operator()(float4 a, float4 b) {
+    return reduce_burst_sum4(a, b);
+  }
+};
+
+struct ReduceBurstMaxOp {
+  TL_DEVICE float2 operator()(float2 a, float2 b) {
+    return reduce_burst_max2(a, b);
+  }
+  TL_DEVICE float4 operator()(float4 a, float4 b) {
+    return reduce_burst_max4(a, b);
+  }
+};
+
 struct MaxOp {
   template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
     return x > y ? x : y;
@@ -175,6 +209,13 @@ TL_DEVICE float2 shfl_xor_sync(unsigned mask, float2 val, int lane_mask) {
   out.x = __shfl_xor_sync(mask, val.x, lane_mask);
   out.y = __shfl_xor_sync(mask, val.y, lane_mask);
   return out;
+}
+
+TL_DEVICE float4 shfl_xor_sync(unsigned mask, float4 value, int lane_mask) {
+  return float4{__shfl_xor_sync(mask, value.x, lane_mask),
+                __shfl_xor_sync(mask, value.y, lane_mask),
+                __shfl_xor_sync(mask, value.z, lane_mask),
+                __shfl_xor_sync(mask, value.w, lane_mask)};
 }
 
 #ifdef TL_MUSA_ENABLE_FP16

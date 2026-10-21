@@ -6,11 +6,14 @@
 #include "backend/common/op/reduce.h"
 
 #include "backend/common/target_utils.h"
+#include "musa/op/reduce_burst.h"
 #include "musa/op/reduce_sync.h"
 
 #include <tvm/tirx/stmt_functor.h>
 
 #include <sstream>
+
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.enable_reduce_burst", tvm::Bool);
 
 namespace tvm {
 namespace tl {
@@ -159,7 +162,10 @@ struct Reduce : backend::ReduceLowerer<Reduce> {
         return LowerLocalScalar(op, lower_args);
       }
       return WithReduceSync(
-          backend::ReduceLowerer<Reduce>::Lower(op, scoped, analyzer), scoped);
+          WithReduceBurst(
+              backend::ReduceLowerer<Reduce>::Lower(op, scoped, analyzer), op,
+              scoped, analyzer),
+          scoped);
     }
     auto ordinary = make_object<ReduceOpNode>(op);
     ordinary->nan_propagate = false;

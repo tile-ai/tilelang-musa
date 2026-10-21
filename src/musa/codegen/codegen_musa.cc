@@ -1454,6 +1454,20 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
     need_mma_h_ = true;
   }
   DataType ret_dtype = GetRuntimeDataType(ret_type);
+  if (global_symbol.find("tl::reduce_burst_") == 0 ||
+      global_symbol.find("tl::AllReduce<tl::ReduceBurst") == 0) {
+    const size_t arg_begin = static_cast<size_t>(skip_first_arg);
+    const size_t arity = global_symbol.find("tl::AllReduce<") == 0 ? 1U : 2U;
+    ICHECK(ret_dtype.is_float() && ret_dtype.bits() == 32 &&
+           (ret_dtype.lanes() == 2 || ret_dtype.lanes() == 4));
+    ICHECK_EQ(args.size(), arg_begin + arity);
+    for (size_t i = arg_begin; i < args.size(); ++i) {
+      ICHECK(args[i].dtype() == ret_dtype);
+    }
+    need_reduce_h_ = true;
+    CodeGenC::PrintCallExtern(ret_type, global_symbol, args, skip_first_arg, os);
+    return;
+  }
   if (global_symbol == "tl::max2_nan" || global_symbol == "tl::min2_nan") {
     const size_t arg_begin = static_cast<size_t>(skip_first_arg);
     ICHECK(ret_dtype.lanes() == 2 &&

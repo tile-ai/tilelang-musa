@@ -43,6 +43,21 @@ TL_DEVICE float4 sub4(float4 a, float4 b) {
   return float4{a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w};
 }
 
+TL_DEVICE float4 max4(float4 a, float4 b) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310 && \
+    __has_builtin(__musa_max_f_bst4_vv)
+  // MTCC 5.3 has no public MP31 FP32 x4 max wrapper. Temporarily use the
+  // native builtin, as for the existing FP32 x2 max helper.
+  using Packed = float __attribute__((ext_vector_type(4)));
+  const auto value = __musa_max_f_bst4_vv(vector_get<Packed>(a, 0),
+                                         vector_get<Packed>(b, 0));
+  return vector_get<float4>(value, 0);
+#else
+  return float4{fmaxf(a.x, b.x), fmaxf(a.y, b.y),
+                fmaxf(a.z, b.z), fmaxf(a.w, b.w)};
+#endif
+}
+
 TL_DEVICE float4 mul4(float4 a, float4 b) {
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
   return ::mul(a, b);
