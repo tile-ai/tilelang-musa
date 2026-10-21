@@ -419,39 +419,37 @@ BufferSet CollectPipelineWriteBuffers(const Array<SBlock> &blocks) {
 bool UpdateExpandedLayoutMapForRemappedAllocs(
     const std::vector<std::pair<Buffer, Buffer>> &remapped_allocs,
     Map<String, Any> *annotations) {
-  if (remapped_allocs.empty() || !annotations->count(attr::kLayoutMap)) {
+  if (remapped_allocs.empty()) {
     return false;
   }
 
-  auto layout_map_ref = annotations->Get(attr::kLayoutMap);
-  if (!layout_map_ref.has_value()) {
-    return false;
-  }
-  auto layout_map = layout_map_ref.value().as<Map<Var, Layout>>();
-  if (!layout_map.has_value()) {
-    return false;
-  }
-
-  Map<Var, Layout> updated_layout_map = layout_map.value();
-  VarSet visited;
   bool changed = false;
-  for (const auto &[old_buffer, new_buffer] : remapped_allocs) {
-    if (!visited.insert(old_buffer->data).second ||
-        !updated_layout_map.count(old_buffer->data)) {
-      continue;
+  auto expand = [&](Map<Var, Layout> layouts) {
+    VarSet visited;
+    for (const auto &[old_buffer, new_buffer] : remapped_allocs) {
+      if (!visited.insert(old_buffer->data).second ||
+          !layouts.count(old_buffer->data))
+        continue;
+      Layout expanded = ExpandAnnotatedLayoutForMultiVersionedBuffer(
+          layouts[old_buffer->data], old_buffer, new_buffer);
+      if (expanded.defined()) {
+        layouts.Set(old_buffer->data, expanded);
+        changed = true;
+      }
     }
-    Layout layout = updated_layout_map[old_buffer->data];
-    Layout expanded = ExpandAnnotatedLayoutForMultiVersionedBuffer(
-        layout, old_buffer, new_buffer);
-    if (!expanded.defined()) {
-      continue;
+    return layouts;
+  };
+  if (auto layout_map_ref = annotations->Get(attr::kLayoutMap)) {
+    if (auto layout_map = layout_map_ref.value().as<Map<Var, Layout>>()) {
+      annotations->Set(attr::kLayoutMap, expand(layout_map.value()));
     }
-    updated_layout_map.Set(old_buffer->data, expanded);
-    changed = true;
   }
-
-  if (changed) {
-    annotations->Set(attr::kLayoutMap, updated_layout_map);
+  if (auto steps_ref = annotations->Get("layout_override_seq")) {
+    auto steps = Downcast<Map<String, Map<Var, Layout>>>(steps_ref.value());
+    Map<String, Map<Var, Layout>> expanded_steps;
+    for (const auto &[step, layouts] : steps)
+      expanded_steps.Set(step, expand(layouts));
+    annotations->Set("layout_override_seq", expanded_steps);
   }
   return changed;
 }

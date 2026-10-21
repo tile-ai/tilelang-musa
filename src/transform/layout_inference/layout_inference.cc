@@ -108,6 +108,7 @@ struct LayoutInferenceResult {
   Map<For, Fragment> for_map;
   Map<For, PrimExpr> predicate_map;
   Map<For, Bool> padding_guard_map;
+  Map<String, LayoutMap> layout_overrides;
 };
 
 /*! \brief Everything the inference engine knows about reducer dst-steering,
@@ -242,17 +243,27 @@ public:
         << "thread_bounds->extent is not a constant integer, which is "
            "required for layout inference.";
 
+    // A BFS revisit can move backwards in source order. Reconstruct this
+    // operator's manual overlay instead of advancing a shared mutable cursor.
+    LayoutMap active_layouts = manual_layouts_by_op_[cur_infer_id];
+    LayoutMap effective_layouts = layout_map;
+    LayoutMap effective_strict = strict_layout_map;
+    for (const auto &[buffer, layout] : active_layouts) {
+      effective_layouts.Set(buffer, layout);
+      effective_strict.Set(buffer, layout);
+    }
+
     // Run InferLayout
     LayoutMap updates;
     try {
       updates = next->InferLayout(LayoutInferArgs{target_,
                                                   thread_bounds,
-                                                  layout_map,
+                                                  effective_layouts,
                                                   cur_analyzer,
                                                   {},
                                                   bind_var_to_expr_,
                                                   false,
-                                                  strict_layout_map,
+                                                  effective_strict,
                                                   candidate_vector_size_limit},
                                   level);
     } catch (const std::bad_optional_access &e) {
@@ -268,6 +279,12 @@ public:
       // Basic validity checks
       ICHECK(buffer.defined()) << "InferLayout returned an undefined buffer.";
       ICHECK(layout.defined()) << "InferLayout returned an undefined layout.";
+
+      // A manual declaration owns this interval only, not the global storage
+      // layout or earlier/later operators' inference state.
+      if (active_layouts.count(buffer)) {
+        continue;
+      }
 
       // Gate 1 of the global map: only closed layouts may enter (see
       // IsOpenFragmentLayout).
@@ -285,6 +302,8 @@ public:
         const auto &siblings = buffer_data_to_buffers_[src_buffer->data];
         for (const auto &sib : siblings) {
           if (sib.same_as(src_buffer))
+            continue;
+          if (active_layouts.count(sib))
             continue;
           Layout target_layout =
               ReshapeLayoutForAlias(src_layout, src_buffer, sib, &analyzer_);
@@ -485,6 +504,7 @@ public:
   };
 
   LayoutInferenceResult Run() {
+    BuildManualLayoutOverlays();
     // Basic consistency check: infer_list_ and thread_index_vec_ should have
     // the same size
     ICHECK_EQ(infer_list_.size(), thread_index_vec_.size())
@@ -567,6 +587,34 @@ public:
                      in_queue);
     // step 3: relax constraints to free and re-run
     InferInFreeMode(layout_map, strict_layout_map);
+    // Buffers used only in manually annotated intervals still need a baseline
+    // physical allocation. Keep inferred pre-marker layouts when present.
+    for (const auto &[_, layouts] : ordered_manual_steps_) {
+      for (const auto &[buffer, layout] : layouts) {
+        if (layout_map.count(buffer))
+          continue;
+        if (IsFragmentBuffer(buffer) || IsReducerV2Buffer(buffer)) {
+          layout_map.Set(buffer, layout);
+          continue;
+        }
+        Buffer backing = buffer;
+        for (const auto &candidate : buffer_data_to_buffers_[buffer->data]) {
+          if (!candidate->is_explicit_alias) {
+            backing = candidate;
+            break;
+          }
+        }
+        if (!layout_map.count(backing)) {
+          Array<PrimExpr> coordinates;
+          for (size_t axis = 0; axis < backing->shape.size(); ++axis)
+            coordinates.push_back(InputPlaceholder(axis));
+          layout_map.Set(backing, Layout(backing->shape, coordinates));
+        }
+        layout_map.Set(buffer,
+                       ReshapeLayoutForAlias(layout_map[backing], backing,
+                                             buffer, &analyzer_));
+      }
+    }
     // step 4: finalize alias layouts by Var
     // For each storage var, if any buffer in the group has a layout,
     // propagate (reshape if needed) to the rest to ensure completeness.
@@ -641,7 +689,8 @@ public:
       }
     }
 
-    return {layout_map, for_map, predicate_map, padding_guard_map};
+    return {layout_map, for_map, predicate_map, padding_guard_map,
+            resolved_manual_steps_};
   }
 
   void Collect(const PrimFunc &f) {
@@ -664,6 +713,33 @@ public:
   }
 
 private:
+  void BuildManualLayoutOverlays() {
+    for (const auto &[step, declarations] : manual_declarations_) {
+      LayoutMap layouts;
+      ResolveAnnotations(declarations, layouts);
+      resolved_manual_steps_.Set(String(std::to_string(step)), layouts);
+    }
+    // Pipeline prologue/body/epilogue can clone a declaration marker. Replay
+    // every occurrence in traversal order; a declaration id is not a unique
+    // statement position, nor is it an inference cursor.
+    for (const auto &[position, step] : manual_events_) {
+      auto key = String(std::to_string(step));
+      ICHECK(resolved_manual_steps_.count(key));
+      ordered_manual_steps_.emplace_back(step, resolved_manual_steps_[key]);
+    }
+    LayoutMap active;
+    size_t next = 0;
+    for (size_t op = 0; op < infer_list_.size(); ++op) {
+      while (next < ordered_manual_steps_.size() &&
+             manual_events_[next].first <= op) {
+        for (const auto &[buffer, layout] : ordered_manual_steps_[next].second)
+          active.Set(buffer, layout);
+        ++next;
+      }
+      manual_layouts_by_op_.push_back(active);
+    }
+  }
+
   Map<Var, Buffer> GetBufferMap() const {
     Map<Var, Buffer> buffer_map;
     for (const auto &[var, buffers] : buffer_data_to_buffers_) {
@@ -709,6 +785,13 @@ private:
   }
 
   void VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(tl::layout_marker())) {
+      ICHECK_EQ(op->args.size(), 1U);
+      const auto *step = op->args[0].as<IntImmNode>();
+      ICHECK(step);
+      manual_events_.emplace_back(infer_list_.size(), step->value);
+      return;
+    }
     IRVisitorWithAnalyzer::VisitExpr_(op);
     // Do not analysis the call node to the global function.
     if (op->op.as<GlobalVarNode>())
@@ -914,85 +997,97 @@ private:
     // BufferLoad/BufferStore
     IRVisitorWithAnalyzer::VisitStmt_(op);
 
-    // After visiting, apply layouts to all collected buffers
+    // After visiting, apply layouts to all collected buffers.
     if (op->annotations.count(attr::kLayoutMap)) {
       // Check if the layout map is Map<Var, Layout>
       auto map =
           op->annotations.Get(attr::kLayoutMap)->as<Map<Var, Layout>>().value();
-      for (const auto &[var, layout] : map) {
-        ICHECK(buffer_data_to_buffers_.count(var))
-            << "buffer " << var << " is not found in the block";
-        const auto &buffers = buffer_data_to_buffers_[var];
-        ICHECK(!buffers.empty()) << "buffer list for " << var << " is empty";
-        for (const auto &buffer : buffers) {
-          if (!IsReducerV2Buffer(buffer)) {
-            continue;
-          }
-          const auto *partial = layout.as<PartialFragmentNode>();
-          if (partial == nullptr) {
-            TVM_FFI_THROW(ValueError)
-                << "Invalid layout for reducer `" << buffer->name
-                << "`: T.annotate_layout on a T.alloc_reducer buffer requires "
-                   "a PartialFragment (its replicas are addends awaiting the "
-                   "finalize collective, not equal copies), got "
-                << layout->GetTypeKey() << ".";
-          }
-          // Reshape would degrade the partial kind to a plain Fragment, so
-          // the annotated shape must match the reducer exactly.
-          if (!ShapesEqual(layout->InputShape(), buffer->shape, &analyzer_)) {
-            TVM_FFI_THROW(ValueError)
-                << "Invalid layout for reducer `" << buffer->name
-                << "`: the PartialFragment shape " << layout->InputShape()
-                << " must equal the reducer shape " << buffer->shape
-                << " exactly. Check the layout passed to T.annotate_layout.";
-          }
-          arith::IterMapResult injectivity = partial->DetectInjective();
+      ResolveAnnotations(map, annotated_layout_map_);
+    }
+    if (op->annotations.count("layout_override_seq")) {
+      auto steps = Downcast<Map<String, Map<Var, Layout>>>(
+          op->annotations.at("layout_override_seq"));
+      for (const auto &[key, declarations] : steps) {
+        int64_t step = std::stoll(std::string(key));
+        ICHECK(!manual_declarations_.count(step));
+        manual_declarations_[step] = declarations;
+      }
+    }
+  }
+
+  void ResolveAnnotations(const Map<Var, Layout> &map, LayoutMap &destination) {
+    for (const auto &[var, layout] : map) {
+      ICHECK(buffer_data_to_buffers_.count(var))
+          << "buffer " << var << " is not found in the block";
+      const auto &buffers = buffer_data_to_buffers_[var];
+      ICHECK(!buffers.empty()) << "buffer list for " << var << " is empty";
+      for (const auto &buffer : buffers) {
+        if (!IsReducerV2Buffer(buffer)) {
+          continue;
+        }
+        const auto *partial = layout.as<PartialFragmentNode>();
+        if (partial == nullptr) {
+          TVM_FFI_THROW(ValueError)
+              << "Invalid layout for reducer `" << buffer->name
+              << "`: T.annotate_layout on a T.alloc_reducer buffer requires "
+                 "a PartialFragment (its replicas are addends awaiting the "
+                 "finalize collective, not equal copies), got "
+              << layout->GetTypeKey() << ".";
+        }
+        // Reshape would degrade the partial kind to a plain Fragment, so
+        // the annotated shape must match the reducer exactly.
+        if (!ShapesEqual(layout->InputShape(), buffer->shape, &analyzer_)) {
+          TVM_FFI_THROW(ValueError)
+              << "Invalid layout for reducer `" << buffer->name
+              << "`: the PartialFragment shape " << layout->InputShape()
+              << " must equal the reducer shape " << buffer->shape
+              << " exactly. Check the layout passed to T.annotate_layout.";
+        }
+        arith::IterMapResult injectivity = partial->DetectInjective();
+        if (!injectivity->errors.empty()) {
+          TVM_FFI_THROW(ValueError)
+              << "Invalid layout for reducer `" << buffer->name
+              << "`: the partial map must be injective over "
+                 "(thread, index). Details: "
+              << injectivity->errors << ". Layout: " << partial->DebugOutput()
+              << ". Check the layout passed to T.annotate_layout.";
+        }
+      }
+      Optional<Buffer> anchor_buffer =
+          FindLayoutAnchorBuffer(buffers, layout, &analyzer_);
+      int64_t anchor_bits =
+          anchor_buffer.defined()
+              ? GetElementStorageBits(anchor_buffer.value()->dtype)
+              : GetElementStorageBits(buffers[0]->dtype);
+      // Apply layout to all buffers associated with this var
+      for (const auto &buffer : buffers) {
+
+        // Reshape the layout to match the buffer's shape
+        // Check if shapes are structurally equal
+        bool shapes_equal =
+            ShapesEqual(layout->InputShape(), buffer->shape, &analyzer_);
+
+        Layout resolved_layout =
+            anchor_buffer.defined()
+                ? ReshapeLayoutForAlias(layout, anchor_buffer.value(), buffer,
+                                        &analyzer_)
+                : (shapes_equal
+                       ? layout
+                       : layout->Reshape(
+                             buffer->shape, &analyzer_, Integer(anchor_bits),
+                             Integer(GetElementStorageBits(buffer->dtype))));
+        if (IsSharedBuffer(buffer)) {
+          arith::IterMapResult injectivity = resolved_layout->DetectInjective();
           if (!injectivity->errors.empty()) {
             TVM_FFI_THROW(ValueError)
-                << "Invalid layout for reducer `" << buffer->name
-                << "`: the partial map must be injective over "
-                   "(thread, index). Details: "
-                << injectivity->errors << ". Layout: " << partial->DebugOutput()
+                << "Invalid layout for shared buffer `" << buffer->name
+                << "`: the forward map must be injective. Details: "
+                << injectivity->errors
+                << ". Layout: " << resolved_layout->DebugOutput()
                 << ". Check the layout passed to T.annotate_layout.";
           }
         }
-        Optional<Buffer> anchor_buffer =
-            FindLayoutAnchorBuffer(buffers, layout, &analyzer_);
-        int64_t anchor_bits =
-            anchor_buffer.defined()
-                ? GetElementStorageBits(anchor_buffer.value()->dtype)
-                : GetElementStorageBits(buffers[0]->dtype);
-        // Apply layout to all buffers associated with this var
-        for (const auto &buffer : buffers) {
-
-          // Reshape the layout to match the buffer's shape
-          // Check if shapes are structurally equal
-          bool shapes_equal =
-              ShapesEqual(layout->InputShape(), buffer->shape, &analyzer_);
-
-          Layout resolved_layout =
-              anchor_buffer.defined()
-                  ? ReshapeLayoutForAlias(layout, anchor_buffer.value(), buffer,
-                                          &analyzer_)
-                  : (shapes_equal
-                         ? layout
-                         : layout->Reshape(
-                               buffer->shape, &analyzer_, Integer(anchor_bits),
-                               Integer(GetElementStorageBits(buffer->dtype))));
-          if (IsSharedBuffer(buffer)) {
-            arith::IterMapResult injectivity =
-                resolved_layout->DetectInjective();
-            if (!injectivity->errors.empty()) {
-              TVM_FFI_THROW(ValueError)
-                  << "Invalid layout for shared buffer `" << buffer->name
-                  << "`: the forward map must be injective. Details: "
-                  << injectivity->errors
-                  << ". Layout: " << resolved_layout->DebugOutput()
-                  << ". Check the layout passed to T.annotate_layout.";
-            }
-          }
-          annotated_layout_map_.Set(buffer, resolved_layout);
-        }
+        destination.Set(buffer, resolved_layout);
       }
     }
   }
@@ -1205,6 +1300,11 @@ private:
   }
 
   Map<Var, Array<Buffer>> buffer_data_to_buffers_;
+  std::unordered_map<int64_t, Map<Var, Layout>> manual_declarations_;
+  std::vector<std::pair<size_t, int64_t>> manual_events_;
+  std::vector<std::pair<int64_t, LayoutMap>> ordered_manual_steps_;
+  Map<String, LayoutMap> resolved_manual_steps_;
+  std::vector<LayoutMap> manual_layouts_by_op_;
   // Map from Bind variable to its bound expression
   Map<Var, PrimExpr> bind_var_to_expr_;
   std::vector<ObjectRef> infer_list_stmt_;
@@ -1518,6 +1618,11 @@ private:
 
     auto block_ptr = block.CopyOnWrite();
     block_ptr->annotations.Set(attr::kLayoutMap, result_.layout_map);
+    block_ptr->annotations.erase("layout_override_seq");
+    if (!result_.layout_overrides.empty()) {
+      block_ptr->annotations.Set("layout_override_resolved",
+                                 result_.layout_overrides);
+    }
     return block;
   }
 

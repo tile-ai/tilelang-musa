@@ -1,12 +1,14 @@
 """Annotation helpers exposed on the TileLang language surface."""
 
 from collections.abc import Callable
+import threading
 
 from tilelang.layout import Fragment, Layout, PartialFragment
 from tilelang.utils.language import is_fragment, is_reducer
+from tvm import tirx
 from tvm.tirx import FloatImm, IntImm, tvm_tuple
 from tvm.tirx.script.parser import attr
-from tvm.tirx.script.builder.ir import sblock_attr
+from tvm.tirx.script.builder.ir import evaluate, sblock_attr
 
 __all__ = [
     "WSID",
@@ -27,6 +29,8 @@ __all__ = [
 # write ``annotations={T.WSID: "copy_A"}`` on tile ops and loops.
 WSID = "tl.ws_op_id"
 
+_layout_steps = threading.local()
+
 
 def use_swizzle(panel_size: int, order: str = "row", enable: bool = True):
     """Annotate a kernel to use a specific threadblock swizzle pattern."""
@@ -43,9 +47,15 @@ def use_swizzle(panel_size: int, order: str = "row", enable: bool = True):
     return attr(None, "threadblock_swizzle_pattern", tvm_tuple(device_func, panel_size))
 
 
-def _normalize_layout_map(layout_map: dict):
+def _normalize_layout_map(layout_map: dict, allow_buffer_region: bool = False):
     _layout_map = {}
     for buffer, layout in layout_map.items():
+        if isinstance(buffer, tirx.BufferRegion):
+            if not allow_buffer_region:
+                raise ValueError("BufferRegion requires allow_buffer_region=True")
+            buffer = buffer.buffer
+        if not isinstance(buffer, tirx.Buffer):
+            raise TypeError("annotate_layout keys must be Buffer or enabled BufferRegion objects")
         if is_reducer(buffer):
             # The reducer's replicas are addends awaiting the finalize
             # collective, not equal copies: plain Fragment semantics would
@@ -66,9 +76,16 @@ def _normalize_layout_map(layout_map: dict):
     return _layout_map
 
 
-def annotate_layout(layout_map: dict):
-    """Annotate the layout of the buffer."""
-    return sblock_attr({"layout_map": {buffer.data: layout for buffer, layout in _normalize_layout_map(layout_map).items()}})
+def annotate_layout(layout_map: dict, allow_reannotation: bool = False, allow_buffer_region: bool = False):
+    """Declare block-wide or ordered buffer layouts without rearranging storage."""
+    _layout_map = {buffer.data: layout for buffer, layout in _normalize_layout_map(layout_map, allow_buffer_region).items()}
+    if not allow_reannotation:
+        return sblock_attr({"layout_map": _layout_map})
+    step = getattr(_layout_steps, "next", 0)
+    _layout_steps.next = step + 1
+    sblock_attr({"layout_override_seq": {str(step): _layout_map}})
+    evaluate(tirx.call_intrin("int32", tirx.op.Op.get("tl.layout_marker"), IntImm("int32", step)))
+    return None
 
 
 def annotate_safe_value(safe_value_map: dict):

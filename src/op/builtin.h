@@ -13,6 +13,7 @@
 
 namespace tvm {
 namespace tl {
+TVM_DLL const Op &layout_marker();
 
 namespace attr {
 

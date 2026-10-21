@@ -309,6 +309,38 @@ public:
 private:
   using arith::IRMutatorWithAnalyzer::IRMutatorWithAnalyzer;
 
+  Buffer RemapManualLayout(const Buffer &buffer, const Layout &layout) {
+    Buffer remapped = makeBufferWithLayout(buffer, layout, var_remap_);
+    if (buffer->is_explicit_alias) {
+      auto backing = buffer_map_.find(buffer->data);
+      if (backing != buffer_map_.end())
+        remapped.CopyOnWrite()->elem_offset = backing->second->elem_offset;
+    }
+    return remapped;
+  }
+
+  void ReserveLayoutStorage(const Buffer &buffer, const Buffer &physical) {
+    PrimExpr bytes = Integer(physical->dtype.bytes());
+    for (const auto &extent : physical->shape)
+      bytes *= extent;
+    auto previous = allocation_remap_;
+    for (const auto &[logical, allocated] : previous) {
+      if (!logical->data.same_as(buffer->data))
+        continue;
+      PrimExpr count = Integer(1);
+      for (const auto &extent : allocated->shape)
+        count *= extent;
+      const int element_bytes = allocated->dtype.bytes();
+      PrimExpr required = floordiv(bytes + element_bytes - 1, element_bytes);
+      if (!analyzer_->CanProve(required <= count)) {
+        Buffer enlarged = allocated;
+        enlarged.CopyOnWrite()->shape = {
+            analyzer_->Simplify(max(count, required))};
+        allocation_remap_.Set(logical, enlarged);
+      }
+    }
+  }
+
   Stmt VisitStmt_(const SBlockNode *op) final {
     Map<String, Any> previous_block_annotations = block_annotations_;
     Map<Var, PrimExpr> previous_safe_value_map = safe_value_map_;
@@ -338,6 +370,8 @@ private:
                             .as<Map<Buffer, Layout>>()
                             .value();
       for (auto [buffer, layout] : layout_map) {
+        if (active_manual_layouts_.count(buffer))
+          layout = active_manual_layouts_[buffer];
         Buffer remapped = makeBufferWithLayout(buffer, layout, var_remap_);
         if (buffer->is_explicit_alias) {
           auto backing = buffer_map_.find(buffer->data);
@@ -349,6 +383,17 @@ private:
         }
         buffer_remap_.Set(buffer, remapped);
         layout_map_.Set(buffer, layout);
+        if (!allocation_remap_.count(buffer))
+          allocation_remap_.Set(buffer, remapped);
+      }
+    }
+    if (op->annotations.count("layout_override_resolved")) {
+      auto steps = Downcast<Map<String, Map<Buffer, Layout>>>(
+          op->annotations.at("layout_override_resolved"));
+      for (const auto &[step, layouts] : steps) {
+        layout_override_steps_.Set(step, layouts);
+        for (const auto &[buffer, layout] : layouts)
+          ReserveLayoutStorage(buffer, RemapManualLayout(buffer, layout));
       }
     }
     // Extract cluster_size from cluster_dims annotation
@@ -366,10 +411,11 @@ private:
 
     auto block = Downcast<SBlock>(arith::IRMutatorWithAnalyzer::VisitStmt_(op));
     auto block_ptr = block.CopyOnWrite();
+    block_ptr->annotations.erase("layout_override_resolved");
     for (size_t i = 0; i < block->alloc_buffers.size(); i++) {
       auto buffer = block->alloc_buffers[i];
-      if (buffer_remap_.count(buffer)) {
-        block_ptr->alloc_buffers.Set(i, buffer_remap_[buffer]);
+      if (allocation_remap_.count(buffer)) {
+        block_ptr->alloc_buffers.Set(i, allocation_remap_[buffer]);
       } else if (IsFragmentBuffer(buffer)) {
         const auto *ptr_type =
             TVM_TYPE_AS(buffer->data->type_annotation, PointerTypeNode);
@@ -1065,9 +1111,9 @@ private:
    */
   Stmt VisitStmt_(const AllocBufferNode *op) final {
     auto buffer = op->buffer;
-    if (buffer_remap_.count(buffer)) {
+    if (allocation_remap_.count(buffer)) {
       auto node = Downcast<AllocBuffer>(IRMutatorWithAnalyzer::VisitStmt_(op));
-      node.CopyOnWrite()->buffer = buffer_remap_[buffer];
+      node.CopyOnWrite()->buffer = allocation_remap_[buffer];
       return std::move(node);
     }
     if (IsFragmentBuffer(buffer)) {
@@ -1095,6 +1141,19 @@ private:
 
   Stmt VisitStmt_(const EvaluateNode *op) final {
     const CallNode *call = op->value.as<CallNode>();
+    if (call && call->op.same_as(tl::layout_marker())) {
+      const auto *step = call->args[0].as<IntImmNode>();
+      ICHECK(step);
+      String key(std::to_string(step->value));
+      ICHECK(layout_override_steps_.count(key))
+          << "ordered layout marker has no resolved declaration";
+      for (const auto &[buffer, layout] : layout_override_steps_[key]) {
+        active_manual_layouts_.Set(buffer, layout);
+        layout_map_.Set(buffer, layout);
+        buffer_remap_.Set(buffer, RemapManualLayout(buffer, layout));
+      }
+      return Evaluate(IntImm(DataType::Int(32), 0));
+    }
     // Do not analysis the call node to the global function.
     if (call && call->op.as<GlobalVarNode>())
       return Downcast<Evaluate>(IRMutatorWithAnalyzer::VisitStmt_(op));
@@ -1441,6 +1500,9 @@ private:
   Map<Buffer, Layout> layout_map_;
   Map<Buffer, Layout> layout_remap_;
   Map<Buffer, Buffer> buffer_remap_;
+  Map<Buffer, Buffer> allocation_remap_;
+  Map<Buffer, Layout> active_manual_layouts_;
+  Map<String, Map<Buffer, Layout>> layout_override_steps_;
   // Real threadIdx.x binding of the enclosing thread_extent scope, when one
   // exists. Stays undefined for targets without thread bindings (e.g. CPU).
   IterVar thread_binding_;

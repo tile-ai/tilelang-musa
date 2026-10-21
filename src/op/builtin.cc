@@ -315,6 +315,12 @@ TIR_DEFINE_TL_BUILTIN(device_assert_with_msg)
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kOpaque));
 
+// Ordered, compile-time layout declaration boundary, consumed by LowerTileOp.
+TIR_DEFINE_TL_BUILTIN(layout_marker)
+    .set_num_inputs(1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                             Integer(CallEffectKind::kOpaque));
+
 } // namespace tl
 } // namespace tvm
 
