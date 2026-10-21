@@ -1,0 +1,168 @@
+"""Per-call MUSA TVM-FFI stream selection and scoped restoration."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+import torch
+import tvm_ffi
+
+import tilelang
+import tilelang.language as T
+import tilelang.testing
+from tilelang.musa.adapter import MUSATVMFFIKernelAdapter
+
+
+def _current_ffi_stream():
+    pointer = tilelang.tvm.ffi.get_global_func("runtime.get_musa_stream")()
+    return int(getattr(pointer, "value", pointer) or 0)
+
+
+def _program(dtype="float32", dynamic=False, scalar=False):
+    size = T.dynamic("n") if dynamic else 128
+
+    @T.prim_func
+    def program(A: T.Tensor((size,), dtype), B: T.Tensor((size,), dtype), value: T.int32):
+        with T.Kernel(T.ceildiv(size, 128), threads=128) as block:
+            for i in T.Parallel(128):
+                if scalar:
+                    B[block * 128 + i] = value
+                else:
+                    B[block * 128 + i] = A[block * 128 + i] + value
+
+    return program
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32", "int32"])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_tvm_ffi_stream_values(explicit, dtype, dynamic, monkeypatch):
+    kernel = tilelang.compile(_program(dtype, dynamic), target="musa", execution_backend="tvm_ffi", out_idx=[1])
+    assert isinstance(kernel.adapter, MUSATVMFFIKernelAdapter)
+    stream = torch.musa.Stream()
+    original = kernel.adapter._invoke_executable
+    observed = []
+
+    def invoke(executable, args):
+        observed.append(_current_ffi_stream())
+        return original(executable, args)
+
+    monkeypatch.setattr(kernel.adapter, "_invoke_executable", invoke)
+    for size in [17, 128, 389] if dynamic else [128]:
+        with torch.musa.stream(stream):
+            values = torch.arange(size, dtype=getattr(torch, dtype), device="musa")
+            if not explicit:
+                result = kernel(values, 3)
+        if explicit:
+            previous = int(torch.musa.current_stream().musa_stream)
+            result = kernel(values, 3, stream=int(stream.musa_stream))
+            assert int(torch.musa.current_stream().musa_stream) == previous
+        stream.synchronize()
+        assert torch.equal(result.cpu(), values.cpu() + 3)
+    assert observed == [int(stream.musa_stream)] * len(observed)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("stream", [True, False, "0", 1.5, -1])
+def test_tvm_ffi_stream_validation(stream):
+    kernel = tilelang.compile(_program(), target="musa", out_idx=[1])
+    with pytest.raises((TypeError, ValueError), match="stream must"):
+        kernel(torch.zeros(128, device="musa"), 1, stream=stream)
+
+
+@tilelang.testing.requires_musa
+def test_tvm_ffi_stream_restores_context_on_error(monkeypatch):
+    kernel = tilelang.compile(_program(), target="musa", out_idx=[1])
+    stream, outer = torch.musa.Stream(), torch.musa.Stream()
+    device = tvm_ffi.device("ext_dev", torch.musa.current_device())
+
+    def fail(executable, args):
+        assert _current_ffi_stream() == int(stream.musa_stream)
+        raise RuntimeError("injected execution error")
+
+    monkeypatch.setattr(kernel.adapter, "_invoke_executable", fail)
+    with torch.musa.stream(outer), tvm_ffi.use_raw_stream(device, int(outer.musa_stream)):
+        values = torch.zeros(128, device="musa")
+        with pytest.raises(RuntimeError, match="injected execution error"):
+            kernel(values, 1, stream=int(stream.musa_stream))
+        assert _current_ffi_stream() == int(outer.musa_stream)
+        assert torch.musa.current_stream() == outer
+
+
+@tilelang.testing.requires_musa
+def test_tvm_ffi_stream_scalar_and_null_inputs():
+    kernel = tilelang.compile(_program(scalar=True), target="musa", out_idx=[1])
+    stream = torch.musa.Stream()
+    result = kernel(None, 7, stream=int(stream.musa_stream))
+    stream.synchronize()
+    assert torch.equal(result, torch.full_like(result, 7))
+
+
+@tilelang.testing.requires_musa
+def test_tvm_ffi_stream_input_device_restoration():
+    kernel = tilelang.compile(_program(), target="musa", out_idx=[1])
+    previous = torch.musa.current_device()
+    for index in range(min(2, torch.musa.device_count())):
+        with torch.musa.device(index):
+            values = torch.arange(128, dtype=torch.float32, device=f"musa:{index}")
+            stream = torch.musa.Stream()
+        result = kernel(values, 1, stream=int(stream.musa_stream))
+        stream.synchronize()
+        assert result.device == values.device
+        assert torch.equal(result, values + 1)
+        assert torch.musa.current_device() == previous
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("backend", ["tvm_ffi", "cython"])
+def test_musa_zero_stream(backend, monkeypatch):
+    kernel = tilelang.compile(_program(), target="musa", execution_backend=backend, out_idx=[1])
+    if backend == "tvm_ffi":
+        original = kernel.adapter._invoke_executable
+
+        def invoke(executable, args):
+            assert _current_ffi_stream() == 0
+            assert int(torch.musa.current_stream().musa_stream) == 0
+            return original(executable, args)
+
+        monkeypatch.setattr(kernel.adapter, "_invoke_executable", invoke)
+    with torch.musa.stream(torch.musa.default_stream()):
+        values = torch.arange(128, dtype=torch.float32, device="musa")
+    for offset in range(2, 10):
+        result = kernel(values, offset, stream=0)
+        torch.musa.default_stream().synchronize()
+        assert torch.equal(result.cpu(), torch.arange(128, dtype=torch.float32) + offset)
+
+
+@tilelang.testing.requires_musa
+def test_tvm_ffi_stream_disk_cache(tmp_path):
+    repo = Path(__file__).resolve().parents[4]
+    script = """
+import os, sys
+sys.meta_path = [f for f in sys.meta_path if type(f).__name__ != 'ScikitBuildRedirectingFinder']
+import tilelang, torch
+from tilelang.musa.adapter import MUSATVMFFIKernelAdapter
+from testing.musa.common.basic.test_common_tvm_ffi_stream import _program
+tilelang.enable_cache()
+if sys.argv[1] == 'warm':
+    os.environ['TVM_MUSA_COMPILER'] = '/nonexistent/tilelang-cache-must-not-compile'
+kernel = tilelang.compile(_program(), target='musa', execution_backend='tvm_ffi', out_idx=[1])
+assert isinstance(kernel.adapter, MUSATVMFFIKernelAdapter)
+stream = torch.musa.Stream()
+with torch.musa.stream(stream):
+    values = torch.arange(128, dtype=torch.float32, device='musa')
+result = kernel(values, 4, stream=int(stream.musa_stream))
+stream.synchronize()
+assert torch.equal(result, values + 4)
+print('CACHE_OK')
+"""
+    environment = {**os.environ, "PYTHONPATH": str(repo), "TILELANG_DISABLE_CACHE": "0", "TILELANG_CACHE_DIR": str(tmp_path / "cache")}
+    for phase in ("cold", "warm"):
+        result = subprocess.run(
+            [sys.executable, "-c", script, phase], cwd=repo, env=environment, text=True, capture_output=True, timeout=120
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "CACHE_OK" in result.stdout

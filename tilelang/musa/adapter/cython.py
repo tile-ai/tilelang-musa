@@ -45,7 +45,14 @@ class MUSACythonKernelAdapter(CythonKernelAdapter):
             if device is not None and device.type != "musa":
                 raise ValueError(f"MUSA kernel expects MUSA tensors, got {device}")
             with torch.musa.device(device):
-                active_stream = torch.musa.current_stream(device) if stream == -1 else torch.musa.ExternalStream(stream, device=device)
+                if stream == -1:
+                    active_stream = torch.musa.current_stream(device)
+                elif stream == 0:
+                    # A zero ExternalStream pointer creates a new stream in
+                    # torch_musa; select the actual default stream explicitly.
+                    active_stream = torch.musa.default_stream(device)
+                else:
+                    active_stream = torch.musa.ExternalStream(stream, device=device)
                 with torch.musa.stream(active_stream):
                     try:
                         return forward(*args, stream=int(active_stream.musa_stream), skip_tensor_validation=skip_tensor_validation)
