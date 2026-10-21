@@ -3185,9 +3185,14 @@ void CodeGenMUSA::VisitExpr_(const SelectNode *op, std::ostream &os) {
 }
 
 void CodeGenMUSA::VisitExpr_(const ShuffleNode *op, std::ostream &os) {
-  bool packed = UsePackedVectorStorage(op->dtype);
+  auto integer_vector = [](DataType dtype) {
+    return (dtype.is_int() || dtype.is_uint()) && dtype.bits() >= 8 &&
+           dtype.lanes() > 1;
+  };
+  bool packed = UsePackedVectorStorage(op->dtype) || integer_vector(op->dtype);
   for (const auto &value : op->vectors) {
-    packed |= UsePackedVectorStorage(value.dtype());
+    packed |=
+        UsePackedVectorStorage(value.dtype()) || integer_vector(value.dtype());
   }
   if (!packed) {
     CodeGenC::VisitExpr_(op, os);
@@ -3196,6 +3201,7 @@ void CodeGenMUSA::VisitExpr_(const ShuffleNode *op, std::ostream &os) {
 
   // Evaluate each operand once. SDK aggregates do not support the generic
   // multi-vector Shuffle visitor's operator[], so use logical lane access.
+  int scope = BeginScope();
   std::vector<std::string> elements;
   for (const auto &value : op->vectors) {
     std::string source = SSAGetID(PrintExpr(value), value.dtype());
@@ -3213,6 +3219,7 @@ void CodeGenMUSA::VisitExpr_(const ShuffleNode *op, std::ostream &os) {
   };
   if (op->dtype.is_scalar()) {
     os << get_element(0);
+    EndScope(scope);
     return;
   }
   std::string result = name_supply_->FreshName("shuffle_vec");
@@ -3220,8 +3227,21 @@ void CodeGenMUSA::VisitExpr_(const ShuffleNode *op, std::ostream &os) {
   PrintType(op->dtype, stream);
   stream << " " << result << "{};\n";
   for (int i = 0; i < op->dtype.lanes(); ++i) {
-    PrintVecElemStore(result, op->dtype, i, get_element(i));
+    if (integer_vector(op->dtype)) {
+      // Narrow integers can live in wider words (e.g. uint8x4 in uint).
+      // Pack bytes, not numeric constructor arguments or signed shifts.
+      need_vector_h_ = true;
+      std::ostringstream element;
+      PrintType(op->dtype.element_of(), element);
+      PrintIndent();
+      stream << "tl::vector_set<" << element.str() << ">(" << result << ", "
+             << i << ", static_cast<" << element.str() << ">(" << get_element(i)
+             << "));\n";
+    } else {
+      PrintVecElemStore(result, op->dtype, i, get_element(i));
+    }
   }
+  EndScope(scope);
   os << result;
 }
 

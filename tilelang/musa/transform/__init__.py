@@ -63,6 +63,11 @@ def LowerAsyncCopy():
     return _ffi_api.LowerAsyncCopy()  # type: ignore
 
 
+def VectorizeSingleSide():
+    """Form wide global accesses in pure copy loops when LDGSTG is enabled."""
+    return _ffi_api.VectorizeSingleSide()  # type: ignore
+
+
 __all__ = [
     "LowerLDGSTG",
     "LowerLSUCopyHints",
@@ -75,5 +80,6 @@ __all__ = [
     "LowerL2Persistent",
     "FlattenBufferWithoutPromotion",
     "LowerAsyncCopy",
+    "VectorizeSingleSide",
     "ProducerConsumerWarpSpecialized",
 ]

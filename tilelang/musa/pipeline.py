@@ -100,6 +100,7 @@ def MUSAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tirx.transform.AnnotateEntryFunc()(mod)
     mod = s_tir.transform.InferFragment()(mod)
     mod = tilelang.transform.LowerThreadAllreduce()(mod)
+    mod = tilelang.musa.transform.VectorizeSingleSide()(mod)
     # Rewrite robust reads before LDG lowering so neither path can discard
     # the other one's source bounds. Host descriptors are prepared before
     # host/device splitting, just like the existing TME descriptor path.

@@ -21,6 +21,7 @@
  */
 
 #include "support/check.h"
+#include <cmath>
 #include <tvm/runtime/logging.h>
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/builtin.h>
@@ -257,12 +258,12 @@ public:
       bool else_is_zero = false;
       if (auto bcast = else_value.as<BroadcastNode>()) {
         if (auto f = bcast->value.as<FloatImmNode>()) {
-          else_is_zero = (f->value == 0.0f);
+          else_is_zero = (f->value == 0.0 && !std::signbit(f->value));
         } else if (auto i = bcast->value.as<IntImmNode>()) {
           else_is_zero = (i->value == 0);
         }
       } else if (auto f = else_value.as<FloatImmNode>()) {
-        else_is_zero = (f->value == 0.0f);
+        else_is_zero = (f->value == 0.0 && !std::signbit(f->value));
       } else if (auto i = else_value.as<IntImmNode>()) {
         else_is_zero = (i->value == 0);
       }
