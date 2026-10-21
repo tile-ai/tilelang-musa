@@ -81,8 +81,11 @@ def MUSAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.LowerOpaqueBlock()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tirx.transform.NarrowDataType(32)(mod)
-    mod = tilelang.transform.FlattenBuffer()(mod)
-    mod = tilelang.transform.ConfigIndexBitwidth()(mod)
+    if pass_ctx.config.get("tl.disable_index_type_promotion", False):
+        mod = tilelang.musa.transform.FlattenBufferWithoutPromotion()(mod)
+    else:
+        mod = tilelang.transform.FlattenBuffer()(mod)
+        mod = tilelang.transform.ConfigIndexBitwidth()(mod)
     mod = tirx.transform.Simplify()(mod)
     mod = tilelang.transform.VectorizeLoop(enable_vectorize=allow_vectorize(pass_ctx=pass_ctx))(mod)
     mod = tilelang.transform.StorageRewrite()(mod)

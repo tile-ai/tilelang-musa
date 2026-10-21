@@ -53,6 +53,11 @@ def LowerL2Persistent():
     return _ffi_api.LowerL2Persistent()  # type: ignore
 
 
+def FlattenBufferWithoutPromotion():
+    """Flatten buffers without implicitly widening indices (unsafe opt-out)."""
+    return _ffi_api.FlattenBufferWithoutPromotion()  # type: ignore
+
+
 __all__ = [
     "LowerLDGSTG",
     "LowerLSUCopyHints",
@@ -63,5 +68,6 @@ __all__ = [
     "LowerPartialThreadSync",
     "LateVectorizePlanner",
     "LowerL2Persistent",
+    "FlattenBufferWithoutPromotion",
     "ProducerConsumerWarpSpecialized",
 ]
