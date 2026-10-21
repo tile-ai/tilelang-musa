@@ -5,6 +5,7 @@
 
 #include "layout.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -715,6 +716,98 @@ arith::IterMapResult MakeInjectivityError(const std::string &message) {
   return result;
 }
 
+// Decode static positive-stride digit sums without requiring the physical
+// bounding box to be dense. TVM's affine inverse assumes unit innermost
+// strides and contiguous radix chains; neither holds for a padded fragment.
+// This is only a candidate: verify inverse(forward(i)) == i on the original
+// logical domain before exposing it to any caller.
+Optional<Layout>
+TryPaddedAffineInverse(const Array<PrimExpr> &input_shape,
+                       const Array<PrimExpr> &output_shape,
+                       const Array<PrimExpr> &forward_indices) {
+  arith::Analyzer analyzer;
+  Map<Var, Range> domains;
+  Map<Var, PrimExpr> recovered;
+  for (size_t i = 0; i < input_shape.size(); ++i) {
+    const int64_t *extent = as_const_int(input_shape[i]);
+    if (!extent || *extent <= 0) {
+      return std::nullopt;
+    }
+    Var var = InputPlaceholder(i);
+    domains.Set(var, Range(0, input_shape[i]));
+    analyzer.Bind(var, domains[var]);
+    recovered.Set(var, make_zero(var.dtype()));
+  }
+  for (size_t axis = 0; axis < forward_indices.size(); ++axis) {
+    auto sum =
+        arith::NormalizeToIterSum(forward_indices[axis], domains, &analyzer);
+    if (!as_const_int(sum->base)) {
+      return std::nullopt;
+    }
+    std::vector<arith::IterSplitExpr> digits(sum->args.begin(),
+                                             sum->args.end());
+    for (const auto &digit : digits) {
+      const auto *var = digit->source->source.as<VarNode>();
+      const int64_t *scale = as_const_int(digit->scale);
+      const int64_t *extent = as_const_int(digit->extent);
+      const int64_t *factor = as_const_int(digit->lower_factor);
+      if (!var || !domains.count(GetRef<Var>(var)) || !scale || *scale <= 0 ||
+          !extent || *extent <= 0 || !factor || *factor <= 0) {
+        return std::nullopt;
+      }
+    }
+    std::sort(digits.begin(), digits.end(), [](const auto &a, const auto &b) {
+      return *as_const_int(a->scale) < *as_const_int(b->scale);
+    });
+    PrimExpr lower_span = Integer(0);
+    for (const auto &digit : digits) {
+      if (!analyzer.CanProve(lower_span < digit->scale)) {
+        return std::nullopt;
+      }
+      lower_span =
+          analyzer.Simplify(lower_span + (digit->extent - 1) * digit->scale);
+    }
+    PrimExpr remaining = InputPlaceholder(axis) - sum->base;
+    for (auto it = digits.rbegin(); it != digits.rend(); ++it) {
+      const auto &digit = *it;
+      Var var = Downcast<Var>(digit->source->source);
+      recovered.Set(var, recovered[var] + floordiv(remaining, digit->scale) *
+                                              digit->lower_factor);
+      remaining = floormod(remaining, digit->scale);
+    }
+  }
+  Array<PrimExpr> backward_indices;
+  Map<Var, PrimExpr> physical;
+  for (size_t i = 0; i < forward_indices.size(); ++i) {
+    physical.Set(InputPlaceholder(i), forward_indices[i]);
+  }
+  bool proven = true;
+  for (size_t i = 0; i < input_shape.size(); ++i) {
+    Var var = InputPlaceholder(i);
+    backward_indices.push_back(recovered[var]);
+    proven &= analyzer.CanProveEqual(Substitute(recovered[var], physical), var);
+  }
+  if (!proven) {
+    std::vector<int64_t> extents;
+    int64_t domain_size;
+    if (!GetStaticDomain(input_shape, &extents, &domain_size)) {
+      return std::nullopt;
+    }
+    for (int64_t linear = 0; linear < domain_size; ++linear) {
+      auto logical = UnflattenCoordinate(linear, extents);
+      auto output = EvaluateStaticMap(forward_indices, logical);
+      if (!output) {
+        return std::nullopt;
+      }
+      auto inverse = EvaluateStaticMap(backward_indices, *output);
+      if (!inverse || *inverse != logical) {
+        return std::nullopt;
+      }
+    }
+  }
+  return Layout(output_shape, backward_indices);
+}
+
 arith::IterMapResult
 DetectInjectiveMapping(const Array<PrimExpr> &forward_indices,
                        const Map<Var, Range> &input_iters,
@@ -1156,6 +1249,10 @@ LayoutNode::InverseWithLevel(bool require_padding_guard) const {
   arith::IterMapResult res =
       arith::DetectIterMap(forward_index_, GetVarMap(), 1, level, &analyzer);
   if (!res->errors.empty()) {
+    if (auto inverse =
+            TryPaddedAffineInverse(input_size_, output_shape, forward_index_)) {
+      return {inverse.value(), arith::IterMapLevel::NoCheck};
+    }
     std::ostringstream msg;
     msg << "Layout " << DebugOutput() << " has errors: " << res->errors;
     throw NormalizeIterException(msg.str());
@@ -1169,7 +1266,16 @@ LayoutNode::InverseWithLevel(bool require_padding_guard) const {
     outputs.push_back(output_vars[i]);
   }
 
-  auto inv = arith::InverseAffineIterMap(res->indices, outputs);
+  Map<Var, PrimExpr> inv;
+  try {
+    inv = arith::InverseAffineIterMap(res->indices, outputs);
+  } catch (const Error &) {
+    if (auto inverse =
+            TryPaddedAffineInverse(input_size_, output_shape, forward_index_)) {
+      return {inverse.value(), arith::IterMapLevel::NoCheck};
+    }
+    throw;
+  }
 
   Array<PrimExpr> backward_index;
   for (size_t i = 0; i < InputDim(); i++) {
@@ -1185,6 +1291,10 @@ LayoutNode::InverseWithLevel(bool require_padding_guard) const {
         input_size_, outputs_shape, forward_vars_, forward_index_, output_vars,
         backward_index);
     if (round_trip.status == InverseRoundTripStatus::kInvalid) {
+      if (auto inverse = TryPaddedAffineInverse(input_size_, output_shape,
+                                                forward_index_)) {
+        return {inverse.value(), arith::IterMapLevel::NoCheck};
+      }
       std::ostringstream msg;
       msg << "Layout " << DebugOutput()
           << " has a non-round-tripping inverse: " << round_trip.detail

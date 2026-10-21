@@ -821,6 +821,18 @@ template <typename Impl> struct ReduceLowerer {
                               red_layout->ReplicateExtent())) {
         need_duplicate = true;
       }
+      // Matching thread ownership does not imply matching register indices.
+      // Accumulate in reducer order, then copy to the destination's physical
+      // layout when its registers are permuted, shifted, or padded.
+      if (dst_indices.size() != red_indices.size()) {
+        need_duplicate = true;
+      } else {
+        for (size_t i = 0; i < dst_indices.size(); ++i) {
+          if (!analyzer->CanProveEqual(dst_indices[i], red_indices[i])) {
+            need_duplicate = true;
+          }
+        }
+      }
       ICHECK(!analyzer->CanProve(dst_layout->ReplicateExtent() >
                                  red_layout->ReplicateExtent()))
           << "Inconsistent layouts between src and dst in ReduceOp: "

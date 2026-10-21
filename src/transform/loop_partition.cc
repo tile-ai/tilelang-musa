@@ -142,9 +142,9 @@ For PartitionLoop(For op, PrimExpr thread_index, arith::Analyzer *analyzer,
   Stmt body = std::move(op);
   Array<PrimExpr> loop_mins;
   Array<PrimExpr> loop_extents;
-  // Only the inverse layout is needed here; the accompanying IterMapLevel is
-  // for callers that must distinguish exact from padded inversions.
-  Layout inv_loop = loop_layout->InverseWithLevel(require_padding_guard).first;
+  // Keep the inverse's level so padded physical slots can be excluded below.
+  auto [inv_loop, inverse_level] =
+      loop_layout->InverseWithLevel(require_padding_guard);
   auto indices = inv_loop->Forward(forward_inputs);
   for (int i = 0; i < old_loop_depth; i++) {
     const ForNode *loop = body.as<ForNode>();
@@ -173,6 +173,18 @@ For PartitionLoop(For op, PrimExpr thread_index, arith::Analyzer *analyzer,
   // Fragment([8]->[1]) produces inverse index `tx % 8` ranging 0-7, requiring
   // guard `tx % 8 < 4`).
   PrimExpr guard = const_true();
+  if (inverse_level != arith::IterMapLevel::Bijective) {
+    // Bounds alone do not exclude holes in an injective padded layout:
+    // inverse(2*i+1) rounds an even register back to an in-range logical i.
+    // Require the recovered point to map back to this exact physical slot.
+    Array<PrimExpr> logical(indices.begin(), indices.begin() + old_loop_depth);
+    auto physical = loop_layout->Forward(logical);
+    for (int i = 0; i < new_loop_depth; ++i) {
+      guard = And(guard, EQ(physical[i], forward_inputs[i]));
+    }
+    guard = And(guard, EQ(loop_layout->ForwardThread(logical, indices.back()),
+                          normalized_thread_index));
+  }
   for (int i = 0; i < old_loop_depth; i++) {
     PrimExpr index = indices[i];
     PrimExpr lower_bound = analyzer->Simplify(index >= loop_mins[i]);
