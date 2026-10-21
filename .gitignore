@@ -21,6 +21,9 @@ debug/
 build/
 *dist/
 dist*/
+!tilelang/musa/distributed/
+!testing/musa/common/distributed/
+!testing/musa/mp31/distributed/
 wheelhouse/
 __pycache__
 nnfusion.tar.gz
