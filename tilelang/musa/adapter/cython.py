@@ -1,5 +1,7 @@
 """MUSA device/stream integration for the common Cython call ABI."""
 
+import ctypes
+
 import torch
 
 from tilelang.jit.adapter.cython import CythonKernelAdapter
@@ -21,6 +23,35 @@ def _device_providers():
 
 
 class MUSACythonKernelAdapter(CythonKernelAdapter):
+    def initialize(self, allocator, stream=None):
+        from tilelang.musa.distributed import BaseAllocator
+
+        if not isinstance(allocator, BaseAllocator) or not allocator.initialized():
+            raise ValueError("allocator must be an initialized MUSA BaseAllocator")
+        table = allocator.table
+        if table is None or not 3 <= allocator.table_size <= 1024:
+            raise ValueError("allocator metadata table must contain 3 to 1024 entries")
+        stream = 0 if stream is None else stream
+        if isinstance(stream, bool) or not isinstance(stream, int):
+            raise TypeError("stream must be a raw integer pointer")
+        if stream < 0:
+            raise ValueError("stream must be non-negative")
+        if not hasattr(self.lib, "init_table"):
+            # As in develop, initialization of a kernel without distributed
+            # metadata is a no-op; still validate the supplied resource.
+            return
+        self.lib.init_table.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        self.lib.init_table.restype = ctypes.c_int
+        with torch.musa.device(allocator.device):
+            result = self.lib.init_table(ctypes.c_void_p(table.data_ptr()), allocator.table_size, ctypes.c_void_p(stream))
+        if result != 0:
+            raise RuntimeError("Distributed kernel initialization failed: " + self.lib.get_last_error().decode("utf-8"))
+        if not hasattr(self, "_metadata_owners"):
+            self._metadata_owners = {}
+        # Keep both the mappings and the host copy source alive. Explicit
+        # collective close invalidates the resource and is checked at launch.
+        self._metadata_owners[allocator.device] = (allocator, table)
+
     def _create_source_wrapper(self):
         return MUSAWrapper(self.target, self.dynamic_symbolic_map)
 
@@ -39,12 +70,17 @@ class MUSACythonKernelAdapter(CythonKernelAdapter):
 
     def _convert_torch_func(self):
         forward = super()._convert_torch_func()
+        requires_metadata = "tl::get_rank(" in self.get_kernel_source(kernel_only=True)
 
         def call(*args, stream=-1, skip_tensor_validation=False):
             device = next((value.device for value in args if isinstance(value, torch.Tensor)), None)
             if device is not None and device.type != "musa":
                 raise ValueError(f"MUSA kernel expects MUSA tensors, got {device}")
             with torch.musa.device(device):
+                if requires_metadata:
+                    owner = getattr(self, "_metadata_owners", {}).get(torch.musa.current_device())
+                    if owner is None or not owner[0].initialized():
+                        raise RuntimeError("initialize this distributed kernel with a live MUSA allocator before launch")
                 if stream == -1:
                     active_stream = torch.musa.current_stream(device)
                 elif stream == 0:

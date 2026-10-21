@@ -275,6 +275,15 @@ class _HostLauncher:
         self.stmt(scopes[0])
         arguments = [f"{dtype} {name}" for dtype, name in self.arguments]
         arguments.append("musaStream_t stream")
+        initialize = []
+        if "#include <tl_templates/musa/common/distributed.h>" in source:
+            initialize = [
+                'extern "C" int init_table(const void* table, size_t count, musaStream_t stream) {',
+                "  tl::cython::error[0] = 0;",
+                '  if (!table || count < 3 || count > 1024) { std::snprintf(tl::cython::error, sizeof(tl::cython::error), "%s", "invalid distributed metadata table"); return -1; }',
+                '  return tl::cython::runtime_check(musaMemcpyToSymbolAsync(meta_data, table, count * sizeof(uint64_t), 0, musaMemcpyHostToDevice, stream), "copy distributed metadata");',
+                "}",
+            ]
         return (
             source
             + "\n#include <tl_templates/musa/common/cython.h>\n"
@@ -282,6 +291,7 @@ class _HostLauncher:
                 [
                     'extern "C" const char* get_last_error() { return tl::cython::error; }',
                     'extern "C" int init() { tl::cython::error[0] = 0; return 0; }',
+                    *initialize,
                     'extern "C" int call(' + ", ".join(arguments) + ") {",
                     "  tl::cython::error[0] = 0;",
                     *self.lines,

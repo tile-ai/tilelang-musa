@@ -1,0 +1,198 @@
+"""MUSA Cython metadata initialization and explicit volatile signal waits."""
+
+import gc
+import os
+from pathlib import Path
+import subprocess
+import sys
+import weakref
+
+import pytest
+import torch
+
+import tilelang
+import tilelang.language as T
+import tilelang.testing
+from tilelang.musa.distributed import get_allocator, tensor
+
+
+def _rank_kernel():
+    @T.prim_func
+    def kernel(output: T.Tensor((32,), "int32")):
+        with T.Kernel(1, threads=32):
+            tx = T.get_thread_binding()
+            output[tx] = T.get_rank() + tx
+
+    return kernel
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("explicit_stream", [False, True])
+def test_metadata_initialize_device_and_stream(explicit_stream):
+    compiled = tilelang.compile(_rank_kernel(), target="musa", execution_backend="cython")
+    previous = torch.musa.current_device()
+    for device in range(torch.musa.device_count()):
+        with get_allocator(1024, device=f"musa:{device}", is_distributed=False) as arena:
+            arena.table[0] = 17 + device
+            output = torch.empty(32, dtype=torch.int32, device=f"musa:{device}")
+            with pytest.raises(RuntimeError, match="initialize"):
+                compiled(output)
+            stream = torch.musa.Stream(device=device) if explicit_stream else torch.musa.default_stream(device)
+            compiled.initialize(arena, stream=int(stream.musa_stream) if explicit_stream else None)
+            assert torch.musa.current_device() == previous
+            compiled(output, stream=int(stream.musa_stream))
+            stream.synchronize()
+            assert torch.equal(output.cpu(), torch.arange(32, dtype=torch.int32) + 17 + device)
+        with pytest.raises(RuntimeError, match="initialize"):
+            compiled(output)
+
+
+@tilelang.testing.requires_musa
+def test_metadata_resource_validation():
+    compiled = tilelang.compile(_rank_kernel(), target="musa", execution_backend="cython")
+    with pytest.raises(ValueError):
+        compiled.initialize(object())
+    with get_allocator(1024, is_distributed=False) as arena:
+        for stream in (-1, True, 1.5):
+            with pytest.raises((TypeError, ValueError)):
+                compiled.initialize(arena, stream=stream)
+        table = arena._table
+        try:
+            arena._table = torch.zeros(1025, dtype=torch.uint64)
+            with pytest.raises(ValueError):
+                compiled.initialize(arena)
+        finally:
+            arena._table = table
+        ffi_kernel = tilelang.compile(_rank_kernel(), target="musa", execution_backend="tvm_ffi")
+        with pytest.raises(NotImplementedError):
+            ffi_kernel.initialize(arena)
+    with pytest.raises(ValueError):
+        compiled.initialize(arena)
+
+
+@tilelang.testing.requires_musa
+def test_metadata_retains_resource_owner():
+    compiled = tilelang.compile(_rank_kernel(), target="musa", execution_backend="cython")
+    arena = get_allocator(1024, is_distributed=False)
+    observed = weakref.ref(arena)
+    compiled.initialize(arena)
+    del arena
+    gc.collect()
+    assert observed() is not None
+    output = torch.empty(32, dtype=torch.int32, device="musa")
+    compiled(output, stream=0)
+    torch.musa.synchronize()
+    assert torch.equal(output.cpu(), torch.arange(32, dtype=torch.int32))
+    observed().close()
+
+
+@tilelang.testing.requires_musa
+def test_initialize_non_distributed_kernel_is_noop():
+    @T.prim_func
+    def program(output: T.Tensor((32,), "int32")):
+        with T.Kernel(1, threads=32):
+            output[T.get_thread_binding()] = 11
+
+    compiled = tilelang.compile(program, target="musa", execution_backend="cython")
+    output = torch.empty(32, dtype=torch.int32, device="musa")
+    with get_allocator(1024, is_distributed=False) as arena:
+        compiled.initialize(arena)
+        compiled(output, stream=0)
+        torch.musa.synchronize()
+        assert torch.equal(output.cpu(), torch.full((32,), 11, dtype=torch.int32))
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["int32", "uint32", "int64", "uint64"])
+def test_wait_eq_typed_signal(dtype):
+    @T.prim_func
+    def kernel(signal: T.Tensor((1,), dtype), output: T.Tensor((32,), "int32")):
+        with T.Kernel(1, threads=32):
+            T.wait_eq(signal[0], T.cast(9, dtype))
+            output[T.get_thread_binding()] = 7
+
+    compiled = tilelang.compile(kernel, target="musa", execution_backend="cython")
+    signal = torch.full((1,), 9, dtype=getattr(torch, dtype), device="musa")
+    output = torch.zeros(32, dtype=torch.int32, device="musa")
+    with get_allocator(1024, is_distributed=False) as arena:
+        compiled.initialize(arena)
+        compiled(signal, output)
+        torch.musa.synchronize()
+        assert torch.equal(output.cpu(), torch.full((32,), 7, dtype=torch.int32))
+
+
+def _metadata_worker(rank, rendezvous):
+    from datetime import timedelta
+    import torch.distributed as dist
+
+    torch.musa.set_device(rank)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    try:
+
+        @T.prim_func
+        def consumer(signal: T.Tensor((1,), "int32"), output: T.Tensor((32,), "int32")):
+            with T.Kernel(1, threads=32):
+                T.wait_eq(signal[0], 1)
+                output[T.get_thread_binding()] = T.get_rank() + T.get_thread_binding()
+
+        @T.prim_func
+        def producer(signal: T.Tensor((1,), "int32")):
+            with T.Kernel(1, threads=32):
+                if T.get_thread_binding() == 0:
+                    signal[0] = 1
+                    T.fence_sys()
+
+        wait = tilelang.compile(consumer, target="musa", execution_backend="cython")
+        publish = tilelang.compile(producer, target="musa", execution_backend="cython")
+        with get_allocator(4096, device=f"musa:{rank}", local_rank=rank, num_local_ranks=2, group=dist.group.WORLD) as arena:
+            signals = tensor((1,), torch.int32, allocator=arena, return_peers=True)
+            output = tensor((32,), torch.int32, allocator=arena)
+            signals[rank].zero_()
+            output.zero_()
+            torch.musa.synchronize()
+            wait_stream, publish_stream = torch.musa.Stream(), torch.musa.Stream()
+            wait.initialize(arena, stream=int(wait_stream.musa_stream))
+            dist.barrier()
+            wait(signals[rank], output, stream=int(wait_stream.musa_stream))
+            # Launch returns while the consumer is still polling zero. Both
+            # ranks reach this host barrier before publishing on other streams.
+            dist.barrier()
+            publish(signals[1 - rank], stream=int(publish_stream.musa_stream))
+            publish_stream.synchronize()
+            wait_stream.synchronize()
+            assert torch.equal(output.cpu(), torch.arange(32, dtype=torch.int32) + rank)
+    finally:
+        dist.destroy_process_group()
+
+
+@tilelang.testing.requires_musa
+def test_metadata_real_rank_and_remote_signal(tmp_path):
+    if torch.musa.device_count() < 2:
+        pytest.skip("requires two visible MUSA devices")
+    repo = Path(__file__).resolve().parents[4]
+    script = """
+import sys
+sys.meta_path = [f for f in sys.meta_path if type(f).__name__ != 'ScikitBuildRedirectingFinder']
+from testing.musa.common.distributed.test_common_metadata import _metadata_worker
+_metadata_worker(int(sys.argv[1]), sys.argv[2])
+"""
+    workers = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(rank), "file://" + str(tmp_path / "group")],
+            cwd=repo,
+            env={**os.environ, "PYTHONPATH": str(repo)},
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        for rank in (0, 1)
+    ]
+    try:
+        for rank, worker in enumerate(workers):
+            output, error = worker.communicate(timeout=120)
+            assert worker.returncode == 0, f"rank {rank}: {output}\n{error}"
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.kill()
+            worker.communicate()

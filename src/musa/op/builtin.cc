@@ -58,6 +58,14 @@ const Op &lsu_ld_volatile_cache_hint() {
 using namespace tvm;
 using namespace tvm::tirx;
 
+TVM_REGISTER_OP("tl.musa.get_rank")
+    .set_num_inputs(0)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kReadState));
+
+TVM_REGISTER_OP("tl.musa.wait_eq")
+    .set_num_inputs(2)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque));
+
 TVM_REGISTER_OP("tl.musa.ldg128_peer")
     .set_num_inputs(1)
     .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque))

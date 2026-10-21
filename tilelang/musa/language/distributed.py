@@ -5,7 +5,25 @@ from tvm import tirx
 from tilelang._typing import BufferLikeTypeTuple
 from tilelang.utils.language import retrieve_ptr
 
-__all__ = ["ldg128_peer", "stg128_peer", "peer_warp_reduce128", "peer_release_fence"]
+__all__ = ["ldg128_peer", "stg128_peer", "peer_warp_reduce128", "peer_release_fence", "get_rank", "wait_eq"]
+
+
+def get_rank():
+    """Read this device's local rank from initialized kernel metadata."""
+    return tirx.call_intrin("int32", tirx.op.Op.get("tl.musa.get_rank"))
+
+
+def wait_eq(value, expected):
+    """Poll a volatile global signal until it equals the expected value.
+
+    This is an explicit protocol primitive, not a grid barrier or an implicit
+    acquire operation. The caller supplies publication, ordering and forward
+    progress, and must not create a cycle of waiting kernels.
+    """
+    if not isinstance(value, tirx.BufferLoad) or value.buffer.scope() != "global":
+        raise TypeError("wait_eq requires a scalar global BufferLoad signal")
+    expected = tirx.Cast(value.dtype, tirx.convert(expected))
+    return tirx.call_intrin("void", tirx.op.Op.get("tl.musa.wait_eq"), tirx.address_of(value), expected)
 
 
 def _pointer(value, access, scope):

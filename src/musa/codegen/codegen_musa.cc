@@ -486,6 +486,9 @@ std::string CodeGenMUSA::Finish() {
   if (need_mp31_distributed_h_) {
     decl_stream << "#include <tl_templates/musa/mp31/distributed.h>\n";
   }
+  if (need_distributed_h_) {
+    decl_stream << "#include <tl_templates/musa/common/distributed.h>\n";
+  }
 
   if (need_builtin_h_) {
     decl_stream << "#include <tl_templates/musa/common/builtin.h>\n";
@@ -2354,6 +2357,15 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
       EndScope(scope);
       os << result;
     }
+  } else if (op->op.same_as(Op::Get("tl.musa.get_rank")) ||
+             op->op.same_as(Op::Get("tl.musa.wait_eq"))) {
+    need_distributed_h_ = true;
+    os << (op->op.same_as(Op::Get("tl.musa.get_rank")) ? "tl::get_rank(" : "tl::wait_eq(");
+    for (size_t i = 0; i < op->args.size(); ++i) {
+      if (i != 0) os << ", ";
+      PrintExpr(op->args[i], os);
+    }
+    os << ")";
   } else if (op->op.same_as(Op::Get("tl.musa.ldg128_peer")) ||
              op->op.same_as(Op::Get("tl.musa.stg128_peer")) ||
              op->op.same_as(Op::Get("tl.musa.peer_release_fence")) ||
