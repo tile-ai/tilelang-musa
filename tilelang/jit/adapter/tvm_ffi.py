@@ -83,8 +83,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
             _install_torch_stream_exchange()
             self._torch_npu_stream_exchange_installed = True
 
-    @staticmethod
-    def _call_on_device(executable: Callable[..., Any], device: torch.device | None, *args: Any) -> Any:
+    def _call_on_device(self, executable: Callable[..., Any], device: torch.device | None, *args: Any) -> Any:
         """Call `executable` with `device` current and restore the caller's device.
 
         The host stub makes the inputs' device current (`__tvm_set_device`) and
@@ -94,8 +93,8 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         """
         if device is not None and device.type == "cuda" and device.index != torch.cuda.current_device():
             with torch.cuda.device(device):
-                return executable(*args)
-        return executable(*args)
+                return self._invoke_executable(executable, args)
+        return self._invoke_executable(executable, args)
 
     # Stream/device functors are inherited from BaseKernelAdapter
     def __init__(
@@ -209,6 +208,10 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         if runtime_device is not None:
             return runtime_device.current_device()
         return self.get_current_device_functor()()
+
+    def _invoke_executable(self, executable, args):
+        """Invoke an executable, allowing backends to adapt argument exchange."""
+        return executable(*args)
 
     def get_exportable_executable(self) -> tvm.runtime.Executable | tvm.runtime.Module:
         """Return the lazy executable, or the runnable module loaded from disk cache."""
@@ -424,7 +427,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
                 else:
                     raise ValueError(f"Host-mapped buffers are not supported for target {self.target.kind.name!r}")
                 with stream_context:
-                    executable(*tensor_list)
+                    self._invoke_executable(executable, tensor_list)
             else:
                 self._call_on_device(executable, None if has_host_mapped_params else out_device, *tensor_list)
 

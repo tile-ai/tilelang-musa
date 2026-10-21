@@ -57,3 +57,28 @@ def test_adapter_factory(backend, cached, custom, monkeypatch):
     assert isinstance(result, Adapter)
     assert result.kwargs["compile_flags"] == kernel.compile_flags
     assert events == (["factory"] if custom else []) + (["cached"] if cached else [])
+
+
+def test_tvm_ffi_invocation_hook_preserves_arguments_and_result():
+    from tilelang.jit.adapter.tvm_ffi import TVMFFIKernelAdapter
+
+    adapter = TVMFFIKernelAdapter.__new__(TVMFFIKernelAdapter)
+    first, second, result = object(), object(), object()
+
+    def executable(*args):
+        assert args == (first, second)
+        return result
+
+    assert adapter._invoke_executable(executable, [first, second]) is result
+
+
+def test_tvm_ffi_invocation_hook_preserves_exceptions():
+    from tilelang.jit.adapter.tvm_ffi import TVMFFIKernelAdapter
+
+    adapter = TVMFFIKernelAdapter.__new__(TVMFFIKernelAdapter)
+
+    def executable():
+        raise ValueError("invocation error")
+
+    with pytest.raises(ValueError, match="invocation error"):
+        adapter._invoke_executable(executable, [])
