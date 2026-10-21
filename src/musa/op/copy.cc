@@ -8,12 +8,12 @@
 #include "backend/common/target_utils.h"
 #include "musa/layout/swizzle_layout.h"
 #include "musa/op/builtin.h"
+#include "musa/op/copy_loop.h"
 #include "musa/op/robust.h"
 #include "musa/target_utils.h"
 #include "musa/transform/async_copy_injector.h"
 #include "op/builtin.h"
 #include "op/utils.h"
-#include "transform/common/loop_fusion_utils.h"
 #include "transform/loop_partition.h"
 
 #include "support/check.h"
@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <optional>
 #include <vector>
+
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.disable_safe_copy_predication", tvm::Bool);
 
 namespace tvm {
 namespace tl {
@@ -141,7 +143,8 @@ int GetLsuPolicy(const CopyNode &op, const char *key, int maximum,
 Stmt WithCopyLoadHints(const CopyNode &op, Stmt body) {
   if (HasLsuCacheHint(op)) {
     Array<PrimExpr> fields{
-        op.src->data, Integer(GetLsuPolicy(op, "inner_cache_policy", 5, 4)),
+        op.src->data,
+        Integer(GetLsuPolicy(op, "inner_cache_policy", 5, 4)),
         Integer(GetLsuPolicy(op, "outer_cache_policy", 3, 2)),
         Integer(GetLsuPolicy(op, "lsu_chrnt", 1, 0)),
         Integer(GetLsuPolicy(op, "lsu_l2", 1, 0)),
@@ -407,8 +410,7 @@ bool AlignTmeSharedRangeToGlobal(const Array<Range> &global_range,
 
   size_t global_dim = 0;
   size_t shared_dim = 0;
-  while (global_dim < global_range.size() &&
-         shared_dim < shared_range.size()) {
+  while (global_dim < global_range.size() && shared_dim < shared_range.size()) {
     const Range &global = global_range[global_dim];
     const Range &shared = shared_range[shared_dim];
     if (analyzer->CanProveEqual(shared->extent, Integer(1))) {
@@ -994,29 +996,12 @@ Stmt LowerAsyncCopy(const CopyNode &op, const LowerArgs &lower_args,
   ICHECK_EQ(op.src->dtype, op.dst->dtype)
       << "T.async_copy requires matching source and destination dtypes.";
 
-  auto simt_loop = op.MakeSIMTLoop(analyzer);
+  auto simt_loop = MakeSIMTCopyLoop(op, analyzer);
   Stmt lowered_loop;
   if (IsScalarRobustCopy(op)) {
     lowered_loop = simt_loop;
   } else {
-    auto fused_loop = Downcast<For>(ParallelLoopFuser::Fuse(simt_loop));
-    auto par_op = ParallelOp(fused_loop);
-    for (auto level :
-         {InferLevel::kCommon, InferLevel::kStrict, InferLevel::kFree}) {
-      par_op->InferLayout({lower_args.target,
-                           lower_args.thread_bounds,
-                           lower_args.layout_map,
-                           analyzer,
-                           lower_args.buffer_remap,
-                           {}},
-                          level);
-    }
-
-    auto loop_layout = par_op->GetLoopLayout();
-    lowered_loop = LowerParallelLoop(
-        par_op->GetRoot(), loop_layout, lower_args.thread_index, analyzer,
-        lower_args.layout_map, par_op->GetPredicate(lower_args.thread_index),
-        /*parallel_loop=*/true, par_op->LoopLayoutRequiresPaddingGuard());
+    lowered_loop = LowerSIMTCopyLoop(op, lower_args, analyzer, simt_loop);
   }
   lowered_loop = WithSourceRobustDesc(op, lowered_loop);
 
@@ -1271,7 +1256,7 @@ struct Copy {
     if (IsScalarRobustCopy(op) || IsScalarLsuCopy(op)) {
       return CopyInstIsAsync(selection.inst)
                  ? LowerAsyncCopy(op, lower_args, analyzer)
-                 : WithCopyLoadHints(op, op.MakeSIMTLoop(analyzer));
+                 : WithCopyLoadHints(op, MakeSIMTCopyLoop(op, analyzer));
     }
     if (CopyInstIsTMEStore(selection.inst)) {
       return LowerTmaStore(op, lower_args, analyzer);
@@ -1285,15 +1270,15 @@ struct Copy {
       if (CopyInstIsAsync(selection.inst)) {
         return LowerAsyncCopy(op, lower_args, analyzer);
       }
-      return WithCopyLoadHints(op, LowerNormalCopy(op, lower_args, analyzer));
+      return WithCopyLoadHints(op, LowerSyncCopy(op, lower_args, analyzer));
     }
     Array<Stmt> lowered;
     for (const ObjectPtr<CopyNode> &part : splits) {
       lowered.push_back(
           CopyInstIsAsync(selection.inst)
               ? LowerAsyncCopy(*part, lower_args, analyzer)
-              : WithCopyLoadHints(
-                    *part, LowerNormalCopy(*part, lower_args, analyzer)));
+              : WithCopyLoadHints(*part,
+                                  LowerSyncCopy(*part, lower_args, analyzer)));
     }
     return lowered.size() == 1 ? lowered[0] : SeqStmt(lowered);
   }

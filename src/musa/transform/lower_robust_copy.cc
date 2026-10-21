@@ -3,6 +3,7 @@
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/extra/structural_hash.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/transform.h>
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/builtin.h>
 #include <tvm/tirx/op.h>
@@ -17,6 +18,9 @@
 #include "musa/runtime.h"
 #include "op/builtin.h"
 #include "support/check.h"
+
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.disable_safe_robust_copy_predication",
+                                tvm::Bool);
 
 namespace tvm {
 namespace tl {
@@ -220,7 +224,12 @@ private:
       // this backend-specific opcode. Commit/wait have already been inserted.
       ICHECK(op->args.size() == 3U || op->args.size() == 4U);
       Array<PrimExpr> args{op->args[0], op->args[1], op->args[2], source_desc_};
-      if (op->args.size() == 4U) {
+      bool omit_predicate =
+          tvm::transform::PassContext::Current()
+              ->GetConfig<Bool>("tl.disable_safe_robust_copy_predication",
+                                Bool(false))
+              .value();
+      if (op->args.size() == 4U && !omit_predicate) {
         args.push_back(op->args[3]);
       }
       return Call(op->dtype, cp_async_robust(), args);
