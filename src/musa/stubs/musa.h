@@ -79,7 +79,18 @@
 
 // Optional APIs (may not exist in older drivers or specific configurations)
 // These are loaded but may be nullptr if not available
-#define TILELANG_LIBMUSA_API_OPTIONAL(_)
+#define TILELANG_LIBMUSA_API_OPTIONAL(_)                                        \
+  _(muMemGetAddressRange_v2)                                                   \
+  _(muMemGetAllocationGranularity)                                             \
+  _(muMemCreate)                                                               \
+  _(muMemAddressReserve)                                                       \
+  _(muMemMap)                                                                  \
+  _(muMemSetAccess)                                                            \
+  _(muMemUnmap)                                                                \
+  _(muMemAddressFree)                                                          \
+  _(muMemRelease)                                                              \
+  _(muMemExportToShareableHandle)                                               \
+  _(muMemImportFromShareableHandle)
 
 namespace tvm::tl::musa {
 
@@ -196,5 +207,31 @@ TILELANG_MUSA_STUB_API MUresult muMemsetD32_v2(MUdeviceptr dstDevice,
                                                unsigned int ui, size_t N);
 TILELANG_MUSA_STUB_API MUresult muStreamSetAttribute(
     MUstream hStream, MUstreamAttrID attr, const MUstreamAttrValue *value);
+
+TILELANG_MUSA_STUB_API MUresult
+muMemGetAddressRange_v2(MUdeviceptr *base, size_t *size, MUdeviceptr ptr);
+TILELANG_MUSA_STUB_API MUresult muMemGetAllocationGranularity(
+    size_t *granularity, const MUmemAllocationProp *prop,
+    MUmemAllocationGranularity_flags option);
+TILELANG_MUSA_STUB_API MUresult
+muMemCreate(MUmemGenericAllocationHandle *handle, size_t size,
+            const MUmemAllocationProp *prop, unsigned long long flags);
+TILELANG_MUSA_STUB_API MUresult
+muMemAddressReserve(MUdeviceptr *ptr, size_t size, size_t alignment,
+                    MUdeviceptr address, unsigned long long flags);
+TILELANG_MUSA_STUB_API MUresult
+muMemMap(MUdeviceptr ptr, size_t size, size_t offset,
+         MUmemGenericAllocationHandle handle, unsigned long long flags);
+TILELANG_MUSA_STUB_API MUresult muMemSetAccess(
+    MUdeviceptr ptr, size_t size, const MUmemAccessDesc *desc, size_t count);
+TILELANG_MUSA_STUB_API MUresult muMemUnmap(MUdeviceptr ptr, size_t size);
+TILELANG_MUSA_STUB_API MUresult muMemAddressFree(MUdeviceptr ptr, size_t size);
+TILELANG_MUSA_STUB_API MUresult muMemRelease(MUmemGenericAllocationHandle handle);
+TILELANG_MUSA_STUB_API MUresult muMemExportToShareableHandle(
+    void *output, MUmemGenericAllocationHandle handle,
+    MUmemAllocationHandleType type, unsigned long long flags);
+TILELANG_MUSA_STUB_API MUresult muMemImportFromShareableHandle(
+    MUmemGenericAllocationHandle *handle, void *input,
+    MUmemAllocationHandleType type);
 
 } // extern "C"

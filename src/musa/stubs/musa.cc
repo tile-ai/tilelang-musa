@@ -241,4 +241,57 @@ MUresult muStreamSetAttribute(MUstream hStream, MUstreamAttrID attr,
   return MUSADriverAPI::get()->muStreamSetAttribute_(hStream, attr, value);
 }
 
+// Distributed transport APIs are optional: preserve import and ordinary launch
+// on older drivers, and report unsupported only when a transport is requested.
+#define TL_MUSA_OPTIONAL_DRIVER(name, signature, arguments)                     \
+  MUresult name signature {                                                   \
+    auto function = MUSADriverAPI::get()->name##_;                             \
+    return function ? function arguments : MUSA_ERROR_NOT_SUPPORTED;          \
+  }
+
+TL_MUSA_OPTIONAL_DRIVER(muMemGetAddressRange_v2,
+                       (MUdeviceptr *base, size_t *size, MUdeviceptr ptr),
+                       (base, size, ptr))
+TL_MUSA_OPTIONAL_DRIVER(
+    muMemGetAllocationGranularity,
+    (size_t *granularity, const MUmemAllocationProp *prop,
+     MUmemAllocationGranularity_flags option),
+    (granularity, prop, option))
+TL_MUSA_OPTIONAL_DRIVER(
+    muMemCreate,
+    (MUmemGenericAllocationHandle *handle, size_t size,
+     const MUmemAllocationProp *prop, unsigned long long flags),
+    (handle, size, prop, flags))
+TL_MUSA_OPTIONAL_DRIVER(
+    muMemAddressReserve,
+    (MUdeviceptr *ptr, size_t size, size_t alignment, MUdeviceptr address,
+     unsigned long long flags),
+    (ptr, size, alignment, address, flags))
+TL_MUSA_OPTIONAL_DRIVER(
+    muMemMap,
+    (MUdeviceptr ptr, size_t size, size_t offset,
+     MUmemGenericAllocationHandle handle, unsigned long long flags),
+    (ptr, size, offset, handle, flags))
+TL_MUSA_OPTIONAL_DRIVER(
+    muMemSetAccess,
+    (MUdeviceptr ptr, size_t size, const MUmemAccessDesc *desc, size_t count),
+    (ptr, size, desc, count))
+TL_MUSA_OPTIONAL_DRIVER(muMemUnmap, (MUdeviceptr ptr, size_t size), (ptr, size))
+TL_MUSA_OPTIONAL_DRIVER(muMemAddressFree, (MUdeviceptr ptr, size_t size),
+                       (ptr, size))
+TL_MUSA_OPTIONAL_DRIVER(muMemRelease, (MUmemGenericAllocationHandle handle),
+                       (handle))
+TL_MUSA_OPTIONAL_DRIVER(
+    muMemExportToShareableHandle,
+    (void *output, MUmemGenericAllocationHandle handle,
+     MUmemAllocationHandleType type, unsigned long long flags),
+    (output, handle, type, flags))
+TL_MUSA_OPTIONAL_DRIVER(
+    muMemImportFromShareableHandle,
+    (MUmemGenericAllocationHandle *handle, void *input,
+     MUmemAllocationHandleType type),
+    (handle, input, type))
+
+#undef TL_MUSA_OPTIONAL_DRIVER
+
 } // extern "C"
