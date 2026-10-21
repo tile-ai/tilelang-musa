@@ -58,6 +58,11 @@ def FlattenBufferWithoutPromotion():
     return _ffi_api.FlattenBufferWithoutPromotion()  # type: ignore
 
 
+def LowerAsyncCopy():
+    """Convert remaining eligible copy loops, preserving explicit sync choices."""
+    return _ffi_api.LowerAsyncCopy()  # type: ignore
+
+
 __all__ = [
     "LowerLDGSTG",
     "LowerLSUCopyHints",
@@ -69,5 +74,6 @@ __all__ = [
     "LateVectorizePlanner",
     "LowerL2Persistent",
     "FlattenBufferWithoutPromotion",
+    "LowerAsyncCopy",
     "ProducerConsumerWarpSpecialized",
 ]

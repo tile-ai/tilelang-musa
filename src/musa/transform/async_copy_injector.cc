@@ -12,11 +12,14 @@
 #include <tvm/tirx/transform.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
+#include "musa/op/robust.h"
 #include "musa/transform/async_copy_injector.h"
 #include "op/builtin.h"
 #include "op/utils.h"
@@ -30,8 +33,12 @@ using namespace ffi;
 
 class MUSAAsyncCopyInjector : public StmtMutator {
 public:
-  explicit MUSAAsyncCopyInjector(bool async_without_async_commit_wait)
-      : async_without_async_commit_wait_(async_without_async_commit_wait) {}
+  explicit MUSAAsyncCopyInjector(const MUSAAsyncCopyOptions &options)
+      : async_without_async_commit_wait_(
+            options.async_without_async_commit_wait),
+        automatic_conversion_(options.automatic_conversion),
+        enable_auto_async_copy_(options.enable_auto_async_copy),
+        disable_predicated_async_copy_(options.disable_predicated_async_copy) {}
 
   bool InjectedMUSAAsyncCopy() const { return injected_ptx_async_copy_; }
 
@@ -51,7 +58,40 @@ public:
     return SeqStmt(seq);
   }
 
+  Stmt VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key == kDisableMUSAAutoAsyncCopy) {
+      // A synchronous Copy is not a new automatic-conversion candidate.
+      return op->body;
+    }
+    if (automatic_conversion_ && op->attr_key == "volatile_scope") {
+      return GetRef<AttrStmt>(op);
+    }
+    if (op->attr_key == tirx::attr::thread_extent) {
+      thread_vars_.insert(Downcast<IterVar>(op->node)->var.get());
+    }
+    if (op->attr_key == musa::kSourceRobustDesc) {
+      bool previous = in_robust_source_;
+      in_robust_source_ = true;
+      Stmt body = VisitStmt(op->body);
+      in_robust_source_ = previous;
+      return AttrStmt(op->node, op->attr_key, op->value, body, op->span);
+    }
+    if (op->attr_key == tirx::attr::tilelang_assume) {
+      auto recovery = analyzer_.EnterConstraint(Downcast<PrimExpr>(op->node),
+                                                /*is_assume=*/true);
+      Stmt body = VisitStmt(op->body);
+      recovery();
+      return AttrStmt(op->node, op->attr_key, op->value, body, op->span);
+    }
+    return StmtMutator::VisitStmt_(op);
+  }
+
   Stmt VisitStmt_(const ForNode *op) final {
+    if (automatic_conversion_ && op->kind == ForKind::kVectorized) {
+      // This late pass runs after vectorization. A surviving vectorized loop
+      // cannot rely on another vectorizer to widen a newly created intrinsic.
+      return GetRef<For>(op);
+    }
     // Track nested vectorized loop extents so we can decide whether an
     // element-wise copy has a legal final cp.async width after later loop
     // vectorization:
@@ -81,13 +121,27 @@ public:
       active_vectorized_loops_.pop_back();
     }
     current_vectorized_lanes_ = previous_vectorized_lanes;
+    if (automatic_conversion_ && pending_sync_copies_ &&
+        !UseExplicitAsyncSemantics()) {
+      // A following iteration may overwrite the same shared addresses. Close
+      // compiler-generated groups at the backedge, not after the whole loop.
+      For loop = Downcast<For>(stmt);
+      Array<Stmt> body{loop->body};
+      AppendSyncVisibility(&body, uncommitted_sync_copies_);
+      loop.CopyOnWrite()->body = SeqStmt::Flatten(body);
+      completed_auto_scopes_.insert(loop.get());
+      pending_sync_copies_ = false;
+      uncommitted_sync_copies_ = false;
+      pending_destinations_.clear();
+      stmt = loop;
+    }
     return stmt;
   }
 
   Optional<Stmt> TryInjectMUSA(const BufferLoadNode *load,
-                              const BufferStoreNode *store,
-                              bool predicated = false,
-                              const PrimExpr &predicate_value = PrimExpr()) {
+                               const BufferStoreNode *store,
+                               bool predicated = false,
+                               const PrimExpr &predicate_value = PrimExpr()) {
     // Pipeline:
     // 1) Analyze source/destination indices and transfer width eligibility.
     // 2) Build tl.ptx_cp_async with scalar/vectorized base offsets when the
@@ -147,20 +201,31 @@ public:
     Array<Stmt> out;
     out.reserve(op->seq.size() + 2);
 
-    CopySyncState sync_state{pending_sync_copies_, uncommitted_sync_copies_};
+    CopySyncState sync_state{pending_sync_copies_, uncommitted_sync_copies_,
+                             pending_destinations_};
     pending_sync_copies_ = false;
     uncommitted_sync_copies_ = false;
+    pending_destinations_.clear();
 
     for (const Stmt &stmt : op->seq) {
       VisitedStmtInfo visited_info = VisitAndAnalyzeStmt(stmt);
       bool stmt_is_pure_copy_region = visited_info.analysis.is_pure_copy_region;
 
+      bool repeated_destination = false;
+      if (automatic_conversion_ && visited_info.opens_copy_region) {
+        for (const auto *data : visited_info.destinations) {
+          repeated_destination |= sync_state.destinations.count(data) != 0;
+        }
+      }
+
       // Before we execute a non-copy statement, we must preserve synchronous
       // semantics for injected cp.async stores by making the data visible.
-      if (sync_state.open_copy_region && !stmt_is_pure_copy_region) {
+      if (sync_state.open_copy_region &&
+          (!stmt_is_pure_copy_region || repeated_destination)) {
         AppendSyncVisibility(&out, sync_state.uncommitted_transfers);
         sync_state.open_copy_region = false;
         sync_state.uncommitted_transfers = false;
+        sync_state.destinations.clear();
       }
 
       // If we are carrying uncommitted injected cp.async into an explicit wait,
@@ -178,6 +243,8 @@ public:
         sync_state.uncommitted_transfers =
             sync_state.uncommitted_transfers ||
             visited_info.has_uncommitted_transfers;
+        sync_state.destinations.insert(visited_info.destinations.begin(),
+                                       visited_info.destinations.end());
       }
 
       if (visited_info.analysis.commit > 0) {
@@ -191,11 +258,13 @@ public:
         // synchronous copies.
         sync_state.open_copy_region = false;
         sync_state.uncommitted_transfers = false;
+        sync_state.destinations.clear();
       }
     }
 
     pending_sync_copies_ = sync_state.open_copy_region;
     uncommitted_sync_copies_ = sync_state.uncommitted_transfers;
+    pending_destinations_ = std::move(sync_state.destinations);
 
     if (out.empty()) {
       return Evaluate(0);
@@ -217,15 +286,48 @@ public:
     bool pending_before = pending_sync_copies_;
     bool uncommitted_before = uncommitted_sync_copies_;
 
+    if (automatic_conversion_ && !pending_before && !uncommitted_before) {
+      bool completed_branch = false;
+      auto visit_branch = [&](Stmt branch) {
+        pending_sync_copies_ = false;
+        uncommitted_sync_copies_ = false;
+        pending_destinations_.clear();
+        Stmt result = VisitStmt(branch);
+        if (pending_sync_copies_) {
+          completed_branch = true;
+          Array<Stmt> sequence{result};
+          AppendSyncVisibility(&sequence, uncommitted_sync_copies_);
+          result = SeqStmt::Flatten(sequence);
+        }
+        return result;
+      };
+      Stmt then_case = visit_branch(op->then_case);
+      Optional<Stmt> else_case;
+      if (op->else_case.defined()) {
+        else_case = visit_branch(op->else_case.value());
+      }
+      pending_sync_copies_ = false;
+      uncommitted_sync_copies_ = false;
+      pending_destinations_.clear();
+      Stmt result = IfThenElse(op->condition, then_case, else_case);
+      if (completed_branch) {
+        completed_auto_scopes_.insert(result.get());
+      }
+      return result;
+    }
+
+    auto destinations_before = pending_destinations_;
     pending_sync_copies_ = pending_before;
     uncommitted_sync_copies_ = uncommitted_before;
     Stmt then_case = this->VisitStmt(op->then_case);
     bool pending_then = pending_sync_copies_;
     bool uncommitted_then = uncommitted_sync_copies_;
+    auto destinations_then = pending_destinations_;
 
     bool pending_else = pending_before;
     bool uncommitted_else = uncommitted_before;
     Optional<Stmt> else_case;
+    pending_destinations_ = destinations_before;
     if (op->else_case.defined()) {
       pending_sync_copies_ = pending_before;
       uncommitted_sync_copies_ = uncommitted_before;
@@ -236,6 +338,8 @@ public:
 
     pending_sync_copies_ = pending_then || pending_else;
     uncommitted_sync_copies_ = uncommitted_then || uncommitted_else;
+    pending_destinations_.insert(destinations_then.begin(),
+                                 destinations_then.end());
 
     if (then_case.same_as(op->then_case) &&
         (!else_case.defined() || else_case.same_as(op->else_case))) {
@@ -245,7 +349,7 @@ public:
   }
 
   Stmt VisitStmt_(const BufferStoreNode *store) final {
-    if (!IsSharedBuffer(store->buffer)) {
+    if (!IsSharedBuffer(store->buffer) || !enable_auto_async_copy_) {
       return StmtMutator::VisitStmt_(store);
     }
 
@@ -253,14 +357,43 @@ public:
     const BufferLoadNode *load =
         MatchZeroFillBufferLoad(store->value, &predicate);
     if (load) {
+      if (automatic_conversion_ && predicate.defined() &&
+          predicate.value().dtype().lanes() != 1) {
+        if (const auto *broadcast = predicate.value().as<BroadcastNode>()) {
+          predicate = broadcast->value;
+        } else {
+          // A cp.async predicate governs the complete transfer, not each lane.
+          return StmtMutator::VisitStmt_(store);
+        }
+      }
+      const bool apply_auto_policy = automatic_conversion_ &&
+                                     disable_predicated_async_copy_ &&
+                                     !UseExplicitAsyncSemantics();
+      bool nonuniform = predicate.defined() &&
+                        (thread_vars_.empty() ||
+                         UsesVar(predicate.value(), [&](const VarNode *v) {
+                           return thread_vars_.count(v) != 0;
+                         }));
+      if (apply_auto_policy && nonuniform && !in_robust_source_) {
+        return StmtMutator::VisitStmt_(store);
+      }
+      bool conditional =
+          apply_auto_policy && predicate.defined() && !nonuniform;
       Optional<Stmt> injected =
-          TryInjectMUSA(load, store, predicate.defined(),
-                       predicate.defined() ? predicate.value() : PrimExpr());
+          TryInjectMUSA(load, store, predicate.defined() && !conditional,
+                        predicate.defined() ? predicate.value() : PrimExpr());
       if (injected.defined()) {
         injected_ptx_async_copy_ = true;
         if (!UseExplicitAsyncSemantics()) {
           pending_sync_copies_ = true;
           uncommitted_sync_copies_ = true;
+          pending_destinations_.insert(store->buffer->data.get());
+        }
+        if (conditional) {
+          return IfThenElse(predicate.value(), injected.value(),
+                            BufferStore(store->buffer,
+                                        make_zero(store->value.dtype()),
+                                        store->indices));
         }
         return injected.value();
       }
@@ -286,6 +419,7 @@ private:
   struct CopySyncState {
     bool open_copy_region{false};
     bool uncommitted_transfers{false};
+    std::unordered_set<const VarNode *> destinations;
   };
 
   struct ActiveVectorizedLoop {
@@ -299,7 +433,8 @@ private:
       return IsZeroValue(broadcast->value);
     }
     if (const auto *float_imm = expr.as<FloatImmNode>()) {
-      return float_imm->value == 0.0f;
+      // The async false path fills zero bits (+0), not IEEE negative zero.
+      return float_imm->value == 0.0 && !std::signbit(float_imm->value);
     }
     if (const auto *int_imm = expr.as<IntImmNode>()) {
       return int_imm->value == 0;
@@ -353,7 +488,11 @@ private:
   std::optional<CopyIndexInfo>
   PrepareCopyIndexInfo(const BufferLoadNode *load,
                        const BufferStoreNode *store) {
-    if (!IsGlobalBuffer(load->buffer)) {
+    if (!IsGlobalBuffer(load->buffer) ||
+        load->buffer->dtype != store->buffer->dtype ||
+        (automatic_conversion_ &&
+         (!load->buffer->dtype.is_scalar() || load->predicate.defined() ||
+          store->predicate.defined()))) {
       return std::nullopt;
     }
 
@@ -392,6 +531,19 @@ private:
     const int total_bytes = total_bits / 8;
     if (!IsValidCPAsyncTransferBytes(total_bytes)) {
       return std::nullopt;
+    }
+
+    if (automatic_conversion_) {
+      // Earlier generic vector IR can represent unaligned accesses; cp.async
+      // cannot. Keep synchronous code when final transfer alignment is unknown.
+      PrimExpr src_base = ExtractVectorBase(src_index);
+      PrimExpr dst_base = ExtractVectorBase(dst_index);
+      int elements = total_bits / load->buffer->dtype.bits();
+      if (!src_base.defined() || !dst_base.defined() ||
+          !analyzer_.CanProveEqual(FloorMod(src_base, elements), 0) ||
+          !analyzer_.CanProveEqual(FloorMod(dst_base, elements), 0)) {
+        return std::nullopt;
+      }
     }
 
     CopyIndexInfo info;
@@ -547,6 +699,7 @@ private:
     bool is_pure_copy_region = true;
     int commit = 0;
     int wait = 0;
+    int wait_all = 0;
   };
 
   struct VisitedStmtInfo {
@@ -554,6 +707,7 @@ private:
     CopyRegionAnalysis analysis;
     bool opens_copy_region{false};
     bool has_uncommitted_transfers{false};
+    std::unordered_set<const VarNode *> destinations;
   };
 
   static CopyRegionAnalysis
@@ -561,6 +715,7 @@ private:
     a.is_pure_copy_region = a.is_pure_copy_region && b.is_pure_copy_region;
     a.commit += b.commit;
     a.wait += b.wait;
+    a.wait_all += b.wait_all;
     return a;
   }
 
@@ -604,6 +759,9 @@ private:
       }
       if (call->op.same_as(builtin::ptx_wait_group())) {
         out.wait += 1;
+        if (!call->args.empty() && is_zero(call->args[0])) {
+          out.wait_all += 1;
+        }
         return out;
       }
       out.is_pure_copy_region = false;
@@ -647,13 +805,28 @@ private:
   VisitedStmtInfo VisitAndAnalyzeStmt(const Stmt &stmt) {
     pending_sync_copies_ = false;
     uncommitted_sync_copies_ = false;
+    pending_destinations_.clear();
 
     Stmt visited = this->VisitStmt(stmt);
     VisitedStmtInfo out;
     out.visited = visited;
     out.analysis = AnalyzeCopyRegion(visited);
+    if (automatic_conversion_) {
+      if (out.analysis.wait != out.analysis.wait_all) {
+        // A wait for N>0 groups does not complete synchronous assignments.
+        out.analysis.is_pure_copy_region = false;
+      }
+      PostOrderVisit(visited, [&](const ObjectRef &node) {
+        if (completed_auto_scopes_.count(node.get())) {
+          // Finish a preceding copy region before entering a scope that
+          // manages its own groups, rather than merging into its first one.
+          out.analysis.is_pure_copy_region = false;
+        }
+      });
+    }
     out.opens_copy_region = pending_sync_copies_;
     out.has_uncommitted_transfers = uncommitted_sync_copies_;
+    out.destinations = pending_destinations_;
     return out;
   }
 
@@ -669,17 +842,31 @@ private:
   // `SummarizeAsyncIntrinsics` helpers to avoid redundant traversals.
 
   bool async_without_async_commit_wait_{false};
+  bool automatic_conversion_{false};
+  bool enable_auto_async_copy_{true};
+  bool disable_predicated_async_copy_{true};
+  bool in_robust_source_{false};
+  std::unordered_set<const VarNode *> thread_vars_;
+  std::unordered_set<const ffi::Object *> completed_auto_scopes_;
   int current_vectorized_lanes_{1};
   std::vector<ActiveVectorizedLoop> active_vectorized_loops_;
   arith::Analyzer analyzer_;
   bool injected_ptx_async_copy_{false};
   bool pending_sync_copies_{false};
   bool uncommitted_sync_copies_{false};
+  std::unordered_set<const VarNode *> pending_destinations_;
 };
 
 MUSAAsyncCopyInjectResult
 InjectMUSAAsyncCopy(const Stmt &body, bool async_without_async_commit_wait) {
-  MUSAAsyncCopyInjector injector(async_without_async_commit_wait);
+  MUSAAsyncCopyOptions options;
+  options.async_without_async_commit_wait = async_without_async_commit_wait;
+  return InjectMUSAAsyncCopy(body, options);
+}
+
+MUSAAsyncCopyInjectResult
+InjectMUSAAsyncCopy(const Stmt &body, const MUSAAsyncCopyOptions &options) {
+  MUSAAsyncCopyInjector injector(options);
   Stmt injected = injector(body);
   return {injector.Finalize(injected), injector.InjectedMUSAAsyncCopy()};
 }

@@ -141,6 +141,9 @@ int GetLsuPolicy(const CopyNode &op, const char *key, int maximum,
 }
 
 Stmt WithCopyLoadHints(const CopyNode &op, Stmt body) {
+  if (PreferSyncCopy(op) && IsGlobalBuffer(op.src) && IsSharedBuffer(op.dst)) {
+    body = AttrStmt(Integer(0), kDisableMUSAAutoAsyncCopy, Integer(1), body);
+  }
   if (HasLsuCacheHint(op)) {
     Array<PrimExpr> fields{
         op.src->data,
