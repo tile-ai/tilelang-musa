@@ -828,28 +828,24 @@ private:
         if (!all_invariant)
           return;
         if (auto *load = obj.as<BufferLoadNode>()) {
-          auto transformed_indices =
-              TransformIndices(load->indices, load->buffer);
-          Array<PrimExpr> strides = GetBufferStrides(load->buffer);
-          PrimExpr elem_offset = 0;
-          for (size_t i = 0; i < transformed_indices.size(); ++i) {
-            elem_offset += transformed_indices[i] * strides[i];
+          auto offset = PhysicalElemOffset(load->indices, load->buffer);
+          if (!offset.has_value()) {
+            all_invariant = false;
+            return;
           }
           if (!IsExprInvariantInVectorBoundary(
-                  elem_offset, inner_for_->loop_var, inner_for_->extent,
+                  offset.value(), inner_for_->loop_var, inner_for_->extent,
                   target_vec_size, analyzer_, inner_for_->min)) {
             all_invariant = false;
           }
         } else if (auto *store = obj.as<BufferStoreNode>()) {
-          auto transformed_indices =
-              TransformIndices(store->indices, store->buffer);
-          Array<PrimExpr> strides = GetBufferStrides(store->buffer);
-          PrimExpr elem_offset = 0;
-          for (size_t i = 0; i < transformed_indices.size(); ++i) {
-            elem_offset += transformed_indices[i] * strides[i];
+          auto offset = PhysicalElemOffset(store->indices, store->buffer);
+          if (!offset.has_value()) {
+            all_invariant = false;
+            return;
           }
           if (!IsExprInvariantInVectorBoundary(
-                  elem_offset, inner_for_->loop_var, inner_for_->extent,
+                  offset.value(), inner_for_->loop_var, inner_for_->extent,
                   target_vec_size, analyzer_, inner_for_->min)) {
             all_invariant = false;
           }
@@ -1027,6 +1023,47 @@ private:
         {buffer_opt.value_or(Buffer()), access_vec_size, false, {}});
   }
 
+  std::optional<PrimExpr> PhysicalElemOffset(const Array<PrimExpr> &indices,
+                                            const Buffer &buffer) {
+    if (buffer->is_explicit_alias && layout_map_.defined() &&
+        layout_map_.count(buffer)) {
+      // Explicit alias layouts map logical indices into the backing storage.
+      // Applying the original alias strides again would double-transform it.
+      Layout layout = layout_map_[buffer];
+      auto mapped = layout->Forward(indices);
+      auto shape = layout->OutputShape();
+      ICHECK_EQ(mapped.size(), shape.size());
+      std::optional<PrimExpr> backing_offset;
+      for (const auto &[candidate, candidate_layout] : layout_map_) {
+        if (!candidate->is_explicit_alias &&
+            candidate->data.same_as(buffer->data)) {
+          if (backing_offset.has_value() &&
+              !analyzer_->CanProveEqual(backing_offset.value(),
+                                        candidate->elem_offset)) {
+            return std::nullopt;
+          }
+          backing_offset = candidate->elem_offset;
+        }
+      }
+      if (!backing_offset.has_value()) {
+        return std::nullopt;
+      }
+      PrimExpr offset = backing_offset.value(), stride = Integer(1);
+      for (size_t i = mapped.size(); i > 0; --i) {
+        offset += mapped[i - 1] * stride;
+        stride *= shape[i - 1];
+      }
+      return analyzer_->Simplify(offset);
+    }
+    auto transformed = TransformIndices(indices, buffer);
+    auto strides = GetBufferStrides(buffer);
+    PrimExpr offset = buffer->is_explicit_alias ? buffer->elem_offset : Integer(0);
+    for (size_t i = 0; i < transformed.size(); ++i) {
+      offset += transformed[i] * strides[i];
+    }
+    return offset;
+  }
+
   Array<PrimExpr> TransformIndices(const Array<PrimExpr> &indices,
                                    const Buffer &buffer) {
     auto transformed_indices = indices;
@@ -1119,16 +1156,11 @@ private:
 
     int buffer_vec_size = loop_extent_vector_size_;
 
-    // Transform indices using layout_map if present
-    auto transformed_indices = TransformIndices(indices, buffer);
-
-    // 1. Compute raw element offset
-    Array<PrimExpr> strides = GetBufferStrides(buffer);
-
-    PrimExpr elem_offset = 0;
-    for (size_t i = 0; i < transformed_indices.size(); ++i) {
-      elem_offset += transformed_indices[i] * strides[i];
+    auto physical_offset = PhysicalElemOffset(indices, buffer);
+    if (!physical_offset.has_value()) {
+      return {1, /*requires_scalarization=*/true};
     }
+    PrimExpr elem_offset = physical_offset.value();
 
     // 2. Check if current buffer_vec_size works with invariant boundary check
     // In some cases, buffer_vec_size is max (e.g. 128), but

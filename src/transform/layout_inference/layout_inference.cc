@@ -38,6 +38,7 @@
 #include "arith/ir_mutator_with_analyzer.h"
 #include "arith/ir_visitor_with_analyzer.h"
 #include "backend/common/target_utils.h"
+#include "explicit_alias_layout.h"
 #include "layout_cost_model.h"
 #include "parallel_loop_layout_validator.h"
 #include "tir/transforms/ir_utils.h"
@@ -49,38 +50,6 @@ using namespace tirx;
 using namespace ffi;
 
 namespace {
-
-int64_t GetElementStorageBits(DataType dtype) {
-  // Layout aliasing must be reasoned about in logical storage bits per element,
-  // not in bytes.  For sub-byte dtypes such as fp4, `dtype.bytes()` rounds up
-  // to 1 and loses the "two fp4 values share one byte" relationship that
-  // reinterpreting views rely on.
-  return static_cast<int64_t>(dtype.bits()) * dtype.lanes();
-}
-
-bool ShapesEqual(const Array<PrimExpr> &lhs, const Array<PrimExpr> &rhs,
-                 arith::Analyzer *analyzer) {
-  if (lhs.size() != rhs.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < lhs.size(); ++i) {
-    if (!analyzer->CanProveEqual(lhs[i], rhs[i])) {
-      return false;
-    }
-  }
-  return true;
-}
-
-Optional<Buffer> FindLayoutAnchorBuffer(const Array<Buffer> &buffers,
-                                        const Layout &layout,
-                                        arith::Analyzer *analyzer) {
-  for (const auto &buffer : buffers) {
-    if (ShapesEqual(layout->InputShape(), buffer->shape, analyzer)) {
-      return buffer;
-    }
-  }
-  return Optional<Buffer>();
-}
 
 // A fragment layout published into the global layout map must be a closed
 // function of its own bound variables (input indices + replication). Loop
@@ -317,29 +286,8 @@ public:
         for (const auto &sib : siblings) {
           if (sib.same_as(src_buffer))
             continue;
-          bool shapes_equal =
-              src_layout->InputShape().size() == sib->shape.size();
-          if (shapes_equal) {
-            for (size_t i = 0; i < src_layout->InputShape().size(); ++i) {
-              if (!analyzer_.CanProveEqual(src_layout->InputShape()[i],
-                                           sib->shape[i])) {
-                shapes_equal = false;
-                break;
-              }
-            }
-          }
           Layout target_layout =
-              shapes_equal
-                  ? src_layout
-                  // Alias buffers may reinterpret the same storage with a
-                  // different element width.  Reshape the inferred layout using
-                  // the old/new storage bit ratio so that layout inference
-                  // keeps the physical storage footprint unchanged while
-                  // allowing the logical element count to change.
-                  : src_layout->Reshape(
-                        sib->shape, &analyzer_,
-                        Integer(GetElementStorageBits(src_buffer->dtype)),
-                        Integer(GetElementStorageBits(sib->dtype)));
+              ReshapeLayoutForAlias(src_layout, src_buffer, sib, &analyzer_);
           if (layout_map.count(sib)) {
             ICHECK(target_layout->IsEqual(layout_map[sib].get()))
                 << "Get different layout for alias buffer " << sib
@@ -637,25 +585,8 @@ public:
         continue;
       for (const auto &buf : buffers) {
         if (!layout_map.count(buf)) {
-          bool shapes_equal =
-              rep_layout.value()->InputShape().size() == buf->shape.size();
-          if (shapes_equal) {
-            for (size_t i = 0; i < rep_layout.value()->InputShape().size();
-                 ++i) {
-              if (!analyzer_.CanProveEqual(rep_layout.value()->InputShape()[i],
-                                           buf->shape[i])) {
-                shapes_equal = false;
-                break;
-              }
-            }
-          }
-          Layout reshaped =
-              shapes_equal
-                  ? rep_layout.value()
-                  : rep_layout.value()->Reshape(
-                        buf->shape, &analyzer_,
-                        Integer(GetElementStorageBits(rep.value()->dtype)),
-                        Integer(GetElementStorageBits(buf->dtype)));
+          Layout reshaped = ReshapeLayoutForAlias(
+              rep_layout.value(), rep.value(), buf, &analyzer_);
           layout_map.Set(buf, reshaped);
         }
       }
@@ -1040,11 +971,14 @@ private:
               ShapesEqual(layout->InputShape(), buffer->shape, &analyzer_);
 
           Layout resolved_layout =
-              shapes_equal
-                  ? layout
-                  : layout->Reshape(
-                        buffer->shape, &analyzer_, Integer(anchor_bits),
-                        Integer(GetElementStorageBits(buffer->dtype)));
+              anchor_buffer.defined()
+                  ? ReshapeLayoutForAlias(layout, anchor_buffer.value(), buffer,
+                                          &analyzer_)
+                  : (shapes_equal
+                         ? layout
+                         : layout->Reshape(
+                               buffer->shape, &analyzer_, Integer(anchor_bits),
+                               Integer(GetElementStorageBits(buffer->dtype))));
           if (IsSharedBuffer(buffer)) {
             arith::IterMapResult injectivity =
                 resolved_layout->DetectInjective();

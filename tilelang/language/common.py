@@ -106,6 +106,7 @@ from .reduce_op import (
 )
 from .scan_op import cumsum, cummax  # noqa: F401
 from .customize import (
+    alias_buffer,  # noqa: F401
     atomic_max,  # noqa: F401
     atomic_min,  # noqa: F401
     atomic_add,  # noqa: F401
@@ -228,6 +229,7 @@ _LOCAL_EXPORTS = (
     "WSSync",
     "WSSyncKind",
     "access_ptr",
+    "alias_buffer",
     "activemask",
     "all_of",
     "all_sync",

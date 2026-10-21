@@ -3,8 +3,9 @@
 from __future__ import annotations
 from tilelang._typing import ShapeType, DType, BufferLikeType
 import tilelang.language as T
-from tvm import arith
-from tvm.tirx import PrimExpr, Buffer, op
+from tvm import DataType, DataTypeCode, arith
+from tvm.tirx import PrimExpr, Buffer, Broadcast, convert, op
+from tvm.tirx.script.builder import buffer
 from tilelang.utils.language import bits_product, prim_expr_equal, retrieve_buffer_and_offset
 from .atomic import atomic_max, atomic_min, atomic_add, atomic_addx2, atomic_addx4, atomic_load, atomic_or, atomic_store  # noqa: F401
 
@@ -137,6 +138,35 @@ def view(
             raise ValueError(f"T.view stride at dim {dim} must be non-negative, but got {stride}.")
 
     return T.StridedTensor(shape, tuple(strides), dtype, data=src.data)
+
+
+def alias_buffer(src: Buffer, shape: ShapeType, strides: ShapeType | None = None, elem_offset: PrimExpr | int = 0) -> Buffer:
+    """Create a physical storage alias without allocating or copying memory.
+
+    Strides and offsets are measured in source dtype elements. The offset is
+    relative to the source buffer's existing offset; omitted strides describe
+    a compact view. Unlike reshape, the view may overlap or cover only part
+    of the backing storage. The caller is responsible for valid addresses.
+    """
+    if not isinstance(src, Buffer):
+        raise TypeError(f"T.alias_buffer expects a Buffer, got {type(src).__name__}")
+    if strides is None:
+        compact_strides = []
+        stride = 1
+        for extent in reversed(shape):
+            compact_strides.insert(0, stride)
+            stride *= extent
+        strides = tuple(compact_strides)
+    elif len(shape) != len(strides):
+        raise ValueError(f"T.alias_buffer requires shape and strides to have the same rank, got shape={shape}, strides={strides}")
+    return buffer(
+        shape,
+        dtype=src.dtype,
+        data=src.data,
+        strides=strides,
+        elem_offset=src.elem_offset + elem_offset,
+        scope=src.scope(),
+    ).mark_explicit_alias()
 
 
 def loop_break() -> PrimExpr:

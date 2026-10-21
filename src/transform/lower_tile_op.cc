@@ -338,8 +338,16 @@ private:
                             .as<Map<Buffer, Layout>>()
                             .value();
       for (auto [buffer, layout] : layout_map) {
-        buffer_remap_.Set(buffer,
-                          makeBufferWithLayout(buffer, layout, var_remap_));
+        Buffer remapped = makeBufferWithLayout(buffer, layout, var_remap_);
+        if (buffer->is_explicit_alias) {
+          auto backing = buffer_map_.find(buffer->data);
+          if (backing != buffer_map_.end()) {
+            // The propagated alias layout already incorporates its relative
+            // storage offset. Retain only the backing allocation's offset.
+            remapped.CopyOnWrite()->elem_offset = backing->second->elem_offset;
+          }
+        }
+        buffer_remap_.Set(buffer, remapped);
         layout_map_.Set(buffer, layout);
       }
     }
