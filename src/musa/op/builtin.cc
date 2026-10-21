@@ -58,6 +58,25 @@ const Op &lsu_ld_volatile_cache_hint() {
 using namespace tvm;
 using namespace tvm::tirx;
 
+TVM_REGISTER_OP("tl.musa.ldg128_peer")
+    .set_num_inputs(1)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque))
+    .set_attr<TGlobalSymbol>("TGlobalSymbol", "tl::load_global_128_peer");
+
+TVM_REGISTER_OP("tl.musa.stg128_peer")
+    .set_num_inputs(2)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque))
+    .set_attr<TGlobalSymbol>("TGlobalSymbol", "tl::store_global_128_peer");
+
+TVM_REGISTER_OP("tl.musa.peer_warp_reduce128")
+    .set_num_inputs(3)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque));
+
+TVM_REGISTER_OP("tl.musa.peer_release_fence")
+    .set_num_inputs(0)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque))
+    .set_attr<TGlobalSymbol>("TGlobalSymbol", "tl::peer_release_fence");
+
 // Compiler allocation token, resolved per device function after splitting.
 // EmbedInfo prevents ordinary arithmetic CSE from merging independent pools.
 TVM_REGISTER_OP("tl.musa.barrier_alloc")

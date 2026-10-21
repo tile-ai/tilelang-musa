@@ -483,6 +483,10 @@ std::string CodeGenMUSA::Finish() {
     decl_stream << "#include <math_constants.h>\n";
   }
 
+  if (need_mp31_distributed_h_) {
+    decl_stream << "#include <tl_templates/musa/mp31/distributed.h>\n";
+  }
+
   if (need_builtin_h_) {
     decl_stream << "#include <tl_templates/musa/common/builtin.h>\n";
   }
@@ -2349,6 +2353,35 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
       }
       EndScope(scope);
       os << result;
+    }
+  } else if (op->op.same_as(Op::Get("tl.musa.ldg128_peer")) ||
+             op->op.same_as(Op::Get("tl.musa.stg128_peer")) ||
+             op->op.same_as(Op::Get("tl.musa.peer_release_fence")) ||
+             op->op.same_as(Op::Get("tl.musa.peer_warp_reduce128"))) {
+    need_mp31_distributed_h_ = true;
+    if (op->op.same_as(Op::Get("tl.musa.peer_warp_reduce128"))) {
+      const auto *code = op->args[2].as<IntImmNode>();
+      ICHECK(code && code->value >= 0 && code->value <= 2);
+      static const char *types[] = {"half, 8", "mt_bfloat16, 8", "float, 4"};
+      os << "tl::peer_warp_reduce128<" << types[code->value] << ">(";
+      PrintExpr(op->args[0], os);
+      os << ", reinterpret_cast<float *>(";
+      PrintExpr(op->args[1], os);
+      os << "))";
+    } else {
+      // These calls consume/produce one packed value. CodeGenC's generic
+      // extern path scalarizes vector results and would issue four loads.
+      const char *name = op->op.same_as(Op::Get("tl.musa.ldg128_peer"))
+                             ? "tl::load_global_128_peer"
+                         : op->op.same_as(Op::Get("tl.musa.stg128_peer"))
+                             ? "tl::store_global_128_peer"
+                             : "tl::peer_release_fence";
+      os << name << "(";
+      for (size_t i = 0; i < op->args.size(); ++i) {
+        if (i != 0) os << ", ";
+        PrintExpr(op->args[i], os);
+      }
+      os << ")";
     }
   } else if (op->op.same_as(tl::ldg32()) || op->op.same_as(tl::ldg64()) ||
              op->op.same_as(tl::ldg128()) || op->op.same_as(tl::ldg256())) {

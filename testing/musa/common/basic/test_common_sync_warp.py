@@ -17,6 +17,8 @@ _N = 256
 _PASS_CONFIGS = {
     tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
     tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
+    # Automatic G2S conversion owns its waits independently of sync_warp.
+    tilelang.PassConfigKey.TL_ENABLE_ASYNC_COPY: False,
 }
 
 
