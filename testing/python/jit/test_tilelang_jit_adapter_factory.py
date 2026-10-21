@@ -82,3 +82,35 @@ def test_tvm_ffi_invocation_hook_preserves_exceptions():
 
     with pytest.raises(ValueError, match="invocation error"):
         adapter._invoke_executable(executable, [])
+
+
+def test_resource_initialization_hook():
+    events = []
+    allocator = object()
+
+    class Adapter:
+        def initialize(self, value, stream=None):
+            events.append((value, stream))
+
+    kernel = JITKernel.__new__(JITKernel)
+    kernel.adapter = Adapter()
+    assert kernel.initialize(allocator) is None
+    assert kernel.initialize(allocator, stream=123) is None
+    assert events == [(allocator, None), (allocator, 123)]
+
+
+def test_resource_initialization_preserves_errors():
+    from tilelang.jit.adapter.tvm_ffi import TVMFFIKernelAdapter
+
+    kernel = JITKernel.__new__(JITKernel)
+    kernel.adapter = TVMFFIKernelAdapter.__new__(TVMFFIKernelAdapter)
+    with pytest.raises(NotImplementedError, match="initialization"):
+        kernel.initialize(object())
+
+    class Adapter:
+        def initialize(self, allocator, stream=None):
+            raise ValueError("invalid resource")
+
+    kernel.adapter = Adapter()
+    with pytest.raises(ValueError, match="invalid resource"):
+        kernel.initialize(object(), stream=1)

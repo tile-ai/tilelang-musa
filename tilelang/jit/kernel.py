@@ -232,6 +232,14 @@ class JITKernel(Generic[_P, _T]):
         """
         return self.torch_function(*args, **kwds)
 
+    def initialize(self, allocator, stream: int | None = None) -> None:
+        """Initialize execution resources through the selected backend adapter.
+
+        The adapter owns validation, device/stream semantics, and any resource
+        lifetime requirements. Adapters without this capability reject it.
+        """
+        return self.adapter.initialize(allocator, stream=stream)
+
     def _compile_and_create_adapter(
         self,
         tilelang_func: PrimFunc,

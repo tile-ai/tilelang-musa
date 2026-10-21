@@ -143,6 +143,10 @@ class BaseKernelAdapter(ABC):
     def __call__(self, *args: Any, **kwds: Any) -> Any:
         return self.func(*args, **kwds)
 
+    def initialize(self, allocator, stream: int | None = None) -> None:
+        """Initialize optional backend-specific execution resources."""
+        raise NotImplementedError("this execution adapter does not support resource initialization")
+
     def get_kernel_source(self, kernel_only: bool = True) -> str:
         if kernel_only:
             return self.mod.imports[0].inspect_source()
