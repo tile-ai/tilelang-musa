@@ -1,3 +1,4 @@
+import pytest
 import tilelang.testing
 import torch
 
@@ -81,3 +82,40 @@ def test_musa_common_intrin_runtime_values():
         torch.ones(_NUM_THREADS // _SHUFFLE_ELECT_GROUP_THREADS, dtype=torch.int64),
     )
     assert torch.all((group_elect == 0) | (group_elect == 1))
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("operation", ["all", "any"])
+@pytest.mark.parametrize("scope", ["global", "shared", "local"])
+@pytest.mark.parametrize("count", [0, 1, 7])
+def test_buffer_logical_predicate(operation, scope, count):
+    predicate = T.all_of if operation == "all" else T.any_of
+
+    @T.prim_func
+    def kernel(A: T.Tensor((3, 9), T.bool), B: T.Tensor((3,), T.int32)):
+        with T.Kernel(3, threads=32) as block:
+            shared = T.alloc_shared((9,), T.bool)
+            local = T.alloc_local((9,), T.bool)
+            if scope == "shared":
+                T.copy(A[block, :], shared, prefer_instruction="sync")
+                T.sync_threads()
+            if scope == "local":
+                for i in T.serial(9):
+                    local[i] = A[block, i]
+            if T.get_thread_binding() == 0:
+                if scope == "global":
+                    B[block] = predicate(A[block, 1 : count + 1])
+                elif scope == "shared":
+                    B[block] = predicate(shared[1 : count + 1])
+                else:
+                    B[block] = predicate(local[1 : count + 1])
+
+    compiled = tilelang.compile(kernel, out_idx=[1], target="musa")
+    source = compiled.get_kernel_source()
+    assert ("tl::All" if operation == "all" else "tl::Any") in source
+    values = torch.ones((3, 9), dtype=torch.bool)
+    values[1] = False
+    values[2, 4] = False
+    selected = values[:, 1 : count + 1]
+    expected = (selected.all(dim=-1) if operation == "all" else selected.any(dim=-1)).int()
+    torch.testing.assert_close(compiled(values.to("musa")).cpu(), expected, rtol=0, atol=0)

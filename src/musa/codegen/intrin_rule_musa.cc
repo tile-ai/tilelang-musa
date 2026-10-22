@@ -34,6 +34,21 @@ namespace intrin {
 // Add float suffix to the intrinsics, MUSA fast math.
 using tirx::FLowerIntrinsic;
 
+static PrimExpr DispatchMUSALogical(const PrimExpr &e) {
+  const auto *call = e.as<CallNode>();
+  ICHECK(call != nullptr);
+  ICHECK_EQ(call->args.size(), 2U);
+  const char *name =
+      call->op.same_as(Op::Get("tl.all_of")) ? "tl::All" : "tl::Any";
+  return Call(call->dtype, tirx::builtin::call_extern(),
+              {StringImm(name), call->args[0], call->args[1]});
+}
+
+TVM_REGISTER_OP("tl.all_of")
+    .set_attr<FLowerIntrinsic>("musa.FLowerIntrinsic", DispatchMUSALogical);
+TVM_REGISTER_OP("tl.any_of")
+    .set_attr<FLowerIntrinsic>("musa.FLowerIntrinsic", DispatchMUSALogical);
+
 struct MUSAMath {
   std::string operator()(DataType t, std::string name) const {
     if (t.is_float()) {

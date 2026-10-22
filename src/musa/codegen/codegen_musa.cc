@@ -287,7 +287,9 @@ void CodeGenMUSA::PrintFunctionSignature(const ffi::String &function_name,
         << "Unsupported calling convention for musa codegen: " << calling_conv;
   }
   CodeGenC::PrintType(func->ret_type, os);
-  CodeGenC::PrintExtraAttrs(func, os);
+  if (calling_conv == CallingConv::kDeviceKernelLaunch) {
+    PrintExtraAttrs(func, os);
+  }
   bool no_alias = func->HasNonzeroAttr(tirx::attr::kNoAlias);
   std::unordered_set<const VarNode *> non_restrict;
   if (auto opt =
@@ -375,7 +377,7 @@ void CodeGenMUSA::PrintExtraAttrs(const PrimFunc &f, std::ostream &os) {
       // return
       return;
     }
-    os << " __launch_bounds__(" << threadIdx_ext_int->value << ")";
+    os << " __launch_bounds__(" << threadIdx_ext_int->value << ", 1)";
   }
 }
 

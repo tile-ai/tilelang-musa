@@ -74,6 +74,24 @@ TL_DEVICE uint32_t elect_one_sync() { return get_lane_idx() == 0; }
 
 TL_DEVICE int canonical_warp_idx_sync() { return get_warp_idx_sync(); }
 
+template <typename T> TL_DEVICE bool Any(const T *values, int size) {
+  for (int i = 0; i < size; ++i) {
+    if (values[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+template <typename T> TL_DEVICE bool All(const T *values, int size) {
+  for (int i = 0; i < size; ++i) {
+    if (!values[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 template <int y = 1, typename T> TL_DEVICE T pow_of_int(T x) {
   T result = x;
   for (int i = 1; i < y; i++) {

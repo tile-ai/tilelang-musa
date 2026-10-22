@@ -1,9 +1,15 @@
+from dataclasses import replace
+
+import pytest
+import tilelang
 import tilelang.testing
 import tilelang.language as T
 import tilelang.musa.language as musa_language
 from tilelang.backend.target import determine_target
 from tilelang.musa.target import musa_arch_to_compute_version, normalize_musa_arch, normalize_musa_target
 from tvm.target import Target
+from tilelang.backend import ExecutionBackendSpec, get_backend
+from tilelang.backend import target as target_registry
 
 
 @tilelang.testing.requires_musa
@@ -39,3 +45,63 @@ def test_auto_detect_musa_target():
     target = determine_target("auto", return_object=True)
     assert target.kind.name == "musa"
     assert musa_arch_to_compute_version(target.attrs.get("arch")) != (0, 0)
+
+
+@tilelang.testing.requires_musa
+def test_no_public_target_wrapper():
+    assert not hasattr(tilelang, "Target")
+
+
+@tilelang.testing.requires_musa
+def test_default_target_json(monkeypatch):
+    monkeypatch.setenv("TILELANG_DEFAULT_TARGET", '{"kind": "musa", "arch": "mp_31", "keys": ["musa", "gpu"]}')
+    assert tilelang.env.get_default_target() == {"kind": "musa", "arch": "mp_31", "keys": ["musa", "gpu"]}
+
+
+@tilelang.testing.requires_musa
+def test_default_target_rejects_unquoted_json(monkeypatch):
+    monkeypatch.setenv("TILELANG_DEFAULT_TARGET", '{kind: "musa", arch: "mp_31"}')
+    with pytest.raises(ValueError, match="Use JSON syntax"):
+        tilelang.env.get_default_target()
+
+
+@tilelang.testing.requires_musa
+def test_default_target_plain_string(monkeypatch):
+    monkeypatch.setenv("TILELANG_DEFAULT_TARGET", "musa")
+    assert tilelang.env.get_default_target() == "musa"
+
+
+@tilelang.testing.requires_musa
+def test_registered_target_detector(monkeypatch):
+    monkeypatch.setattr(target_registry, "_TARGET_DETECTORS", {})
+    target_registry.register_target_detector("unit-musa", lambda: Target({"kind": "musa", "arch": "mp_31"}))
+    target = target_registry.auto_detect_target()
+    assert isinstance(target, Target)
+    assert target.kind.name == "musa"
+    assert str(target.attrs["arch"]) == "mp_31"
+    assert target_registry.list_target_detectors() == ("unit-musa",)
+
+
+@tilelang.testing.requires_musa
+def test_target_detector_fallback(monkeypatch):
+    monkeypatch.setattr(target_registry, "_TARGET_DETECTORS", {})
+    target_registry.register_target_detector("unit-none", lambda: None)
+    target_registry.register_target_detector("unit-fallback", lambda: "musa")
+    assert target_registry.auto_detect_target() == "musa"
+    assert target_registry.list_target_detectors() == ("unit-none", "unit-fallback")
+
+
+@tilelang.testing.requires_musa
+def test_execution_backend_target_policy():
+    target = Target({"kind": "musa", "arch": "mp_31"})
+    backend = replace(get_backend("musa"), execution_backends=(ExecutionBackendSpec("fast"), ExecutionBackendSpec("slow")))
+    assert backend.allowed_execution_backends(target) == ("fast", "slow")
+    assert backend.resolve_execution_backend("auto", target).name == "fast"
+    assert backend.resolve_execution_backend("slow", target).name == "slow"
+
+
+@tilelang.testing.requires_musa
+def test_execution_backend_rejects_invalid_name():
+    target = Target({"kind": "musa", "arch": "mp_31"})
+    with pytest.raises(ValueError, match="Invalid execution backend"):
+        get_backend("musa").resolve_execution_backend("nvrtc", target)
