@@ -7,6 +7,7 @@ import tilelang.language.builtin as common_builtin
 import tilelang.musa.language as M
 import tilelang.testing
 from tilelang import tvm
+from tilelang.backend.target import determine_target
 from tvm import tirx
 
 
@@ -31,7 +32,7 @@ _DTYPES = (
     "float32",
     "float64",
 )
-_TARGET = {"kind": "musa", "arch": "mp_31"}
+_TARGET = "musa"
 
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)
@@ -52,7 +53,7 @@ def test_single_warp_broadcast_and_legacy_xor():
 
 
 def _lower(func, pass_configs=None):
-    target = tvm.target.Target(_TARGET)
+    target = determine_target(_TARGET, return_object=True)
     with target, tvm.transform.PassContext(config=pass_configs or {}):
         return tilelang.lower(func, target=target, enable_device_compile=False).kernel_source
 
@@ -136,11 +137,18 @@ def _kernel(name, dtype="int32", threads=128, width=None, arg=1):
 def test_warp_shuffle_common_export():
     for name, intrinsic in _OPS.items():
         shuffle = getattr(T, name)
-        assert shuffle is getattr(M, name) is getattr(common_builtin, name)
+        assert shuffle is getattr(M, name)
+        common_shuffle = getattr(common_builtin, name)
         assert name in M.__all__
         for dtype in _DTYPES:
             value = tirx.Var("value", dtype)
             call = shuffle(value, 1)
+            # A MUSA compatibility wrapper may be a distinct callable, but
+            # the common signature must still produce the same intrinsic.
+            tvm.ir.assert_structural_equal(call, common_shuffle(value, 1))
+            if name == "shfl_sync" and dtype.startswith(("float", "bfloat")):
+                legacy_call = shuffle(0xFFFFFFFF, value, 1)
+                tvm.ir.assert_structural_equal(legacy_call, call)
             assert call.op.name == f"tl.{intrinsic}"
             assert str(call.dtype) == dtype
             assert int(call.args[0]) == 0xFFFFFFFF

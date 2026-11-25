@@ -5,10 +5,11 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
+from tilelang.backend.target import determine_target
 from tvm import tirx
 
 
-_TARGET = {"kind": "musa", "arch": "mp_31"}
+_TARGET = "musa"
 _CONFIG = {
     tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
     tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
@@ -31,7 +32,7 @@ def test_shared_barrier_lowered_ids(dynamic):
                 T.barrier_arrive(barriers[0])
                 T.ptx_arrive_barrier_expect_tx(barriers[1], 64)
 
-    target = tvm.target.Target(_TARGET)
+    target = determine_target(_TARGET, return_object=True)
     with target, tvm.transform.PassContext(config=_CONFIG):
         artifact = tilelang.lower(kernel, target=target, enable_device_compile=False)
     source = artifact.kernel_source
@@ -89,7 +90,7 @@ def _nested_kernel():
 
 
 def _lower(func):
-    target = tvm.target.Target(_TARGET)
+    target = determine_target(_TARGET, return_object=True)
     with target, tvm.transform.PassContext(config=_CONFIG):
         return tilelang.lower(func, target=target, enable_device_compile=False).kernel_source
 
@@ -152,5 +153,13 @@ def test_shared_barrier_reject_static_oob(index):
             T.barrier_wait(barriers[index], 0)
             B[T.get_thread_binding()] = 0
 
-    with pytest.raises(Exception, match="barrier index out of range"):
+    # The common negative-index pass rejects an unwrappable index before
+    # MUSA barrier lowering validates the remaining positive indices.
+    error_type = ValueError if index < 0 else Exception
+    message = (
+        "LegalizeNegativeIndex: negative index -3 is out of range for extent 2"
+        if index < 0
+        else "barrier index out of range"
+    )
+    with pytest.raises(error_type, match=message):
         _lower(kernel)
