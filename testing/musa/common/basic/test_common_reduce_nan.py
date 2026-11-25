@@ -18,6 +18,82 @@ _TARGET = {"kind": "musa", "arch": "mp_31"}
 _ROWS = 8
 
 
+@pytest.mark.parametrize(
+    "rows,name,dtype",
+    [
+        (128, "reduce_max", "float16"),
+        (128, "reduce_max", "bfloat16"),
+        (128, "reduce_min", "float16"),
+        (128, "reduce_min", "bfloat16"),
+        (128, "reduce_absmax", "float16"),
+        (64, "reduce_max", "float16"),
+        (64, "reduce_max", "bfloat16"),
+    ],
+)
+@tilelang.testing.requires_musa
+def test_nan_reduce_large_shapes(rows, name, dtype):
+    operation = getattr(T, name)
+
+    @T.prim_func
+    def program(src: T.Tensor((rows, 128), dtype), out: T.Tensor((rows,), dtype)):
+        with T.Kernel(1, threads=256):
+            values = T.alloc_fragment((rows, 128), dtype)
+            result = T.alloc_fragment((rows,), dtype)
+            T.copy(src, values)
+            operation(values, result, dim=1, nan_propagate=True)
+            T.copy(result, out)
+
+    kernel = tilelang.compile(program, target="musa", execution_backend="tvm_ffi", out_idx=[1])
+    reducer = "MinOpNan" if name == "reduce_min" else "MaxOpNan"
+    code = kernel.get_kernel_source()
+    assert reducer in code
+    assert f"tl::{'min2_nan' if name == 'reduce_min' else 'max2_nan'}(" in code
+    values = torch.arange(128, dtype=torch.float32).to(getattr(torch, dtype)).repeat(rows, 1)
+    nan_row = 2 if rows == 64 else 1 if name == "reduce_min" else 0
+    values[nan_row, 13 if name == "reduce_min" else 7] = float("nan")
+    if name == "reduce_absmax":
+        values[3, 17] = -150
+    expected = values.amin(1) if name == "reduce_min" else values.abs().amax(1) if name == "reduce_absmax" else values.amax(1)
+    torch.testing.assert_close(kernel(values.to("musa")).cpu(), expected, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("name", _OPS)
+@pytest.mark.parametrize("dtype", _DTYPES)
+@tilelang.testing.requires_musa
+def test_scalar_warp_reduce_nan_selection(name, dtype):
+    operation = getattr(T, name)
+    values = torch.arange(64, dtype=torch.float32).to(getattr(torch, dtype))
+    values[13 if name == "reduce_min" else 7] = float("nan")
+
+    def make_program(propagate):
+        @T.prim_func
+        def program(src: T.Tensor((64,), dtype), out: T.Tensor((1,), dtype)):
+            with T.Kernel(1, threads=32):
+                fragment = T.alloc_fragment((64,), dtype)
+                result = T.alloc_fragment((1,), dtype)
+                T.copy(src, fragment)
+                operation(fragment, result, nan_propagate=propagate)
+                T.copy(result, out)
+
+        return program
+
+    for propagate in (False, True):
+        kernel = tilelang.compile(make_program(propagate), out_idx=[1], target="musa", execution_backend="tvm_ffi")
+        code = kernel.get_kernel_source()
+        reducer = "MinOp" if name == "reduce_min" else "MaxOp"
+        assert f"tl::AllReduce<tl::{reducer}{'Nan' if propagate else ''}," in code
+        comparisons = ("min_nan", "max_nan", "min2_nan", "max2_nan")
+        assert any(f"tl::{comparison}(" in code for comparison in comparisons) is propagate
+        assert "mutlass::" not in code and "mute::" not in code
+        actual = kernel(values.to("musa")).cpu()
+        if propagate:
+            assert actual.isnan().all()
+        else:
+            expected = values[~values.isnan()]
+            expected = expected.min() if name == "reduce_min" else expected.abs().max()
+            torch.testing.assert_close(actual, expected.reshape(1), atol=0, rtol=0)
+
+
 def _lower(func):
     target = tvm.target.Target(_TARGET)
     with target:

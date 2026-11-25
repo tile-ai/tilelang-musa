@@ -19,8 +19,8 @@
  * FullParticipant object (combine == replicate == participants,
  * thread == _rep) marks the wide fallback. This pass only derives the
  * lowering details that live outside the layout — packed lanes from the
- * update site's serial structure and the destination-containment
- * lowerability gate (the one remaining materialize-time demotion).
+ * update site's serial structure, destination containment, and explicit
+ * batch/storage compatibility (the remaining materialize-time demotions).
  *
  * Narrow plan (per-site proofs live in the inference-side proposal):
  *   The reduction axes of an update site are the parallel loop vars that do
@@ -36,7 +36,8 @@
  *   var-to-dim update indices, replica-safe contribution values, full-block
  *   thread coverage, power-of-two reduce steps) and the multi-site
  *   agreement rule run at proposal/commit time in LayoutInference; only
- *   destination-layout containment is checked here.
+ *   destination-layout containment and explicit batch compatibility are checked
+ *   here.
  *
  * Wide plan (canonical FullParticipant baseline; always available):
  *   One full logical-shape partial per participant (FullyReplicated
@@ -692,8 +693,8 @@ public:
       // resolve to it at proposal/commit time. Anything else is a proven
       // narrow plan — including all-combine nodes with no copy groups
       // (W == rep < participants), which keep compact storage and
-      // unguarded updates. Only the destination-containment lowerability
-      // gate can still demote a narrow node at materialize.
+      // unguarded updates. Destination containment and explicit batch/storage
+      // compatibility can still demote a narrow node at materialize.
       std::string reason;
       std::optional<NarrowDecision> decision;
       const PartialFragmentNode *partial = nullptr;
@@ -727,8 +728,24 @@ public:
         decision =
             DeriveNarrowLowering(epoch, partial_ref.value(), known_layouts,
                                  use_graph, &analyzer, &reason);
+        if (decision.has_value() && epoch.batch > 1) {
+          // Storage narrowing must not make a previously valid explicit batch
+          // fail in finalize lowering. Keep the requested batch and use the
+          // existing participant-wide plan when compact storage cannot fit it.
+          PrimExpr slots = IntImm(DataType::Int(64), 1);
+          for (const PrimExpr &extent :
+               decision->storage_layout->OutputShape()) {
+            slots = slots * extent;
+          }
+          PrimExpr batch = make_const(slots.dtype(), epoch.batch);
+          if (!analyzer.CanProve(slots >= batch) ||
+              !analyzer.CanProve(floormod(slots, batch) == 0)) {
+            decision.reset();
+            reason = "explicit batch does not fit narrow storage";
+          }
+        }
         if (!decision.has_value()) {
-          // Destination containment demoted the epoch: the node keeps its
+          // A lowering constraint demoted the epoch: the node keeps its
           // narrow decomposition for cost accounting; the physical plan
           // falls back to FullParticipant.
           DLOG(INFO) << "[ReducerPlan] narrow partial of `"

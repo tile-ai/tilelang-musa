@@ -8,6 +8,38 @@ import tilelang.language as T
 import tilelang.testing
 
 
+@tilelang.testing.requires_musa
+def test_bfloat16_noncontiguous_reshape_absmax():
+    hidden = 2560
+
+    @T.prim_func
+    def program(src: T.Tensor((64, hidden), T.bfloat16), out: T.Tensor((64,), T.float32)):
+        with T.Kernel(64, threads=128) as row:
+            fragment = T.alloc_fragment((1, hidden), T.bfloat16)
+            result = T.alloc_fragment((1, 1), T.bfloat16)
+            T.annotate_layout(
+                {
+                    fragment: T.Fragment(
+                        (1, hidden),
+                        lambda i, j: (
+                            (i * hidden + j) // 4 % 128,
+                            (i * hidden + j) // 512 * 4 + (i * hidden + j) % 4,
+                        ),
+                    ),
+                }
+            )
+            T.copy(src[row, 0], fragment, disable_tma=True)
+            reshaped = T.reshape(fragment, (1, 1, hidden))
+            T.reduce_absmax(reshaped, result, dim=2)
+            if T.get_thread_binding() == 0:
+                out[row] = T.cast(result[0, 0], T.float32)
+
+    kernel = tilelang.compile(program, target="musa", execution_backend="tvm_ffi", out_idx=[1])
+    values = torch.zeros((64, hidden), dtype=torch.bfloat16)
+    values[:, 512] = -10
+    torch.testing.assert_close(kernel(values.to("musa")).cpu(), values.abs().amax(1).float(), atol=0, rtol=0)
+
+
 def _kernel(kind, dtype, layout, clear, threads, batch, nan_propagate=False):
     def destination(i, rep):
         if layout == "reverse":
@@ -151,3 +183,87 @@ def test_reduce_padded_layout_with_burst_enabled(kind, layout):
     expected = values.sum(dim=1) if kind == "sum" else values.amax(dim=1)
     actual = compiled(values.to("musa"), seed.to("musa")).cpu()
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+def test_reduce_rank_three_fragment_consumed_by_division():
+    @tilelang.jit(target="musa")
+    def main(M: int, N: int):
+        with T.Kernel():
+            tmp1 = T.alloc_fragment((N, M), T.float32)
+            tmp2 = T.alloc_fragment((N, M), T.float32)
+            tmp3 = T.alloc_fragment((N, M, M), T.float32)
+            for i, j, k in T.Parallel(N, M, M):
+                tmp3[i, j, k] = 1
+            T.reduce_sum(tmp3, tmp2, dim=1)
+            for i, k in T.Parallel(N, M):
+                tmp2[i, k] /= tmp1[i, k]
+
+    compiled = main.compile(M=4, N=32)
+    assert "tmp2[(((int)threadIdx.x) & 3)]" not in compiled.get_kernel_source()
+
+
+@tilelang.testing.requires_musa
+def test_reduce_two_rows_single_warp_eager():
+    @tilelang.jit(target="musa")
+    def main(A):
+        M, N = T.const("M N")
+        A: T.Tensor((M, N), T.float32)
+        B = T.empty((M,), T.float32)
+        with T.Kernel(1, threads=32):
+            a = T.alloc_fragment((M, N), T.float32)
+            b = T.alloc_fragment((M,), T.float32)
+            T.copy(A, a)
+            T.reduce_sum(a, b, dim=1)
+            T.copy(b, B)
+        return B
+
+    compiled = main.compile(M=2, N=128)
+    a = torch.randn((2, 128), device="musa")
+    torch.testing.assert_close(compiled(a), a.sum(dim=1), atol=1e-2, rtol=1e-2)
+
+
+@tilelang.testing.requires_musa
+def test_reduce_dead_single_row_fragment_compiles():
+    @tilelang.jit(target="musa")
+    def main(A):
+        N = T.const("N")
+        A: T.Tensor((1, N), T.float32)
+        with T.Kernel(1, threads=32):
+            a = T.alloc_fragment((1, N), T.float32)
+            b = T.alloc_fragment((1,), T.float32)
+            T.copy(A, a)
+            T.reduce_sum(a, b, dim=1)
+
+    assert main.compile(N=128).get_kernel_source()
+
+
+@tilelang.testing.requires_musa
+def test_reduce_scalar_fragment_compiles():
+    @tilelang.jit(target="musa")
+    def main():
+        with T.Kernel():
+            a = T.alloc_fragment((1,), T.float32)
+            b = T.alloc_fragment((1,), T.float32)
+            a[0] = 1
+            T.reduce_sum(a, b)
+            b[0]
+
+    assert main.compile().get_kernel_source()
+
+
+@tilelang.testing.requires_musa
+def test_reduce_max_then_copy_row_layout_compiles():
+    @tilelang.jit(target="musa")
+    def main():
+        with T.Kernel(threads=32):
+            a = T.alloc_fragment((1, 32), T.float16)
+            b = T.alloc_fragment((32,), T.float32)
+            c = T.alloc_fragment((32,), T.float32)
+            maximum = T.alloc_fragment((32,), T.float32)
+            T.reduce_max(a, maximum, dim=0)
+            T.copy(a[0, :], b)
+            for i in T.Parallel(32):
+                c[i] += b[i] - maximum[i]
+
+    assert main.compile().get_kernel_source()
