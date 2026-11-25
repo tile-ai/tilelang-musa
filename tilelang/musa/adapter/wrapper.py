@@ -189,8 +189,10 @@ class _HostLauncher:
             if not 1 <= rank <= 5 or len(args) != rank * 4 + 8:
                 raise ValueError("Invalid MP31 TME descriptor metadata")
             desc = self.expr(args[0])
-            self.emit(f"uint64_t {desc}_dims[] = {{{', '.join(self.expr(x) for x in args[4 : 4 + rank])}}};")
-            self.emit(f"uint64_t {desc}_strides[] = {{{', '.join(self.expr(x) for x in args[4 + rank : 4 + 2 * rank])}}};")
+            dims = ", ".join(f"static_cast<uint64_t>({self.expr(x)})" for x in args[4 : 4 + rank])
+            strides = ", ".join(f"static_cast<uint64_t>({self.expr(x)})" for x in args[4 + rank : 4 + 2 * rank])
+            self.emit(f"uint64_t {desc}_dims[] = {{{dims}}};")
+            self.emit(f"uint64_t {desc}_strides[] = {{{strides}}};")
             self.check(
                 f"tl::cython::descriptor({desc}, {self.expr(args[1])}, {rank}, {self.expr(args[3])}, {desc}_dims, {desc}_strides, {self.expr(args[-1])})"
             )

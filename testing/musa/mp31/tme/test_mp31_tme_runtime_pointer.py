@@ -80,10 +80,7 @@ def test_mp31_tme_runtime_pointer_table(api, direction, dtype, policies):
         assert ("tl::tme_barrier_wait" if direction == "load" else "tl::tme_store_read_wait") in source
 
     torch_dtype = getattr(torch, dtype)
-    backing = [
-        ((torch.arange(256).reshape(8, 32) + i * 7) % 127).to(torch_dtype).to("musa")
-        for i in range(3)
-    ]
+    backing = [((torch.arange(256).reshape(8, 32) + i * 7) % 127).to(torch_dtype).to("musa") for i in range(3)]
     ptrs = torch.tensor([x.data_ptr() for x in backing], dtype=torch.int64, device="musa")
     if direction == "load":
         data = torch.empty((3, 2, 32), dtype=torch_dtype, device="musa")
@@ -144,13 +141,46 @@ def _raw_pointer_kernel(direction, materialize):
 def test_mp31_tme_raw_pointer_argument(direction, materialize):
     kernel = _compile(_raw_pointer_kernel(direction, materialize))
     source = kernel.get_kernel_source()
-    assert ("MUtensorDescriptor" in source) == (not materialize)
+    # Both forms describe contiguous in-bounds storage, so even the host-visible
+    # parameter view can use descriptor-free block TME.
+    assert "MUtensorDescriptor" not in source
+    assert "tl::SwizzleLayout" not in source
     data = torch.arange(128, dtype=torch.float32, device="musa")
     other = torch.zeros_like(data)
     backing = data if direction == "load" else other
     pointer = ctypes.c_void_p(backing.data_ptr()) if materialize else backing
     kernel(pointer, other if direction == "load" else data)
     torch.testing.assert_close(other.cpu(), data.cpu(), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("direction", ["load", "store"])
+def test_tme_parameter_view_noncontiguous_tile_keeps_descriptor(direction):
+    @T.prim_func
+    def kernel(A: T.Tensor((8, 64), T.float32), B: T.Tensor((8, 64), T.float32)):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared((8, 32), T.float32)
+            if direction == "load":
+                barrier = T.alloc_barrier(128)
+                T.tma_copy(A[:, 0:32], shared, barrier=barrier)
+                T.barrier_arrive(barrier)
+                T.barrier_wait(barrier, 0)
+                T.copy(shared, B[:, 0:32], prefer_instruction="sync")
+            else:
+                T.copy(A[:, 0:32], shared, prefer_instruction="sync")
+                T.sync_threads()
+                T.tma_copy(shared, B[:, 0:32])
+                T.tma_store_wait()
+
+    compiled = _compile(kernel)
+    source = compiled.get_kernel_source()
+    assert "MUtensorDescriptor" in source and "tl::SwizzleLayout" in source
+    a = torch.arange(512, dtype=torch.float32).reshape(8, 64)
+    b = torch.full_like(a, -17)
+    output = b.to("musa")
+    compiled(a.to("musa"), output)
+    b[:, :32] = a[:, :32]
+    torch.testing.assert_close(output.cpu(), b, rtol=0, atol=0)
 
 
 def _invalid_region_kernel(case, api="tma_copy"):

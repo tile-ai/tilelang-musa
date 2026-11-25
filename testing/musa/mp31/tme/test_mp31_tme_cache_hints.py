@@ -26,6 +26,29 @@ POLICY_CASES = [
 ]
 
 
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("direction", ["load", "store"])
+@pytest.mark.parametrize("case", ["default", "once", "persist", "none-persist", "none-normal"])
+def test_tme_cache_policy_contract(direction, case):
+    policies, expected = {
+        "default": ({}, ("CACHE_NORMAL", "CACHE_NORMAL")),
+        "once": ({"inner_cache_policy": "cache_once", "outer_cache_policy": "cache_once"}, ("CACHE_ONCE", "CACHE_ONCE")),
+        "persist": ({"inner_cache_policy": "cache_persist", "outer_cache_policy": "cache_persist"}, ("CACHE_PERSIST", "CACHE_PERSIST")),
+        "none-persist": ({"inner_cache_policy": "cache_none", "outer_cache_policy": "cache_persist"}, ("CACHE_NONE", "CACHE_PERSIST")),
+        "none-normal": ({"inner_cache_policy": "cache_none"}, ("CACHE_NONE", "CACHE_NORMAL")),
+    }[case]
+    # Keep the original 16x128 geometry. The old CUDA eviction shorthand is
+    # expressed through MUSA's two independent cache policies instead.
+    api = "tma_copy" if direction == "load" else "copy"
+    compiled = _compile(_kernel((16, 128), direction, api, policies))
+    source = compiled.get_kernel_source()
+    _check_source(source, direction, expected)
+    if direction == "store":
+        assert "tl::tme_store_commit()" in source and "tl::tme_store_read_wait()" in source
+    a = torch.randn((16, 128), device="musa", dtype=torch.float32)
+    torch.testing.assert_close(compiled(a).cpu(), a.cpu(), rtol=1e-6, atol=1e-6)
+
+
 def _kernel(shape, direction, api, policies):
     copy_op = getattr(T, api)
 
@@ -102,6 +125,7 @@ def test_mp31_tme_cache_hints_all_ranks(direction, shape):
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)
 def test_mp31_tma_copy_dialect():
+    import inspect
     from tilelang.language.copy_op import tma_copy as common_tma_copy
 
     assert T.tma_copy is M.tma_copy
@@ -109,6 +133,9 @@ def test_mp31_tma_copy_dialect():
     assert "tma_copy" in M.__all__ and "tma_copy" in T.__all__
     assert "tme_copy" not in M.__all__ and "tme_copy" not in T.__all__
     assert not hasattr(M, "tme_copy") and not hasattr(T, "tme_copy")
+    # User-selected MUSA API: only inner/outer policies, no CUDA eviction alias.
+    assert "eviction_policy" not in inspect.signature(T.tma_copy).parameters
+    assert "eviction_policy" not in inspect.signature(T.copy).parameters
 
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)

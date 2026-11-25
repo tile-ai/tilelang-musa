@@ -28,6 +28,35 @@ def _kernel(dtype="float32", hit_ratio=0.5, dynamic=False, multiple=False):
     return kernel
 
 
+@tilelang.testing.requires_musa
+def test_tvm_ffi_l2_annotation_with_allocated_output():
+    @tilelang.jit(target="musa", out_idx=-1, execution_backend="tvm_ffi")
+    def factory():
+        @T.prim_func
+        def program(
+            A: T.Tensor((1024, 1024), T.float32),
+            B: T.Tensor((1024, 1024), T.float32),
+            C: T.Tensor((1024, 1024), T.float32),
+        ):
+            with T.Kernel(4096, threads=256) as bx:
+                T.annotate_l2_hit_ratio({B: 0.8})
+                # Give each element one writer rather than the frozen test's
+                # identical serial stores from every thread in the block.
+                for i in T.Parallel(256):
+                    index = bx * 256 + i
+                    C[index // 1024, index % 1024] = A[index // 1024, index % 1024] + B[index // 1024, index % 1024]
+
+        return program
+
+    compiled = factory()
+    source = compiled.get_host_source()
+    assert "__tvm_musa_l2_scope_begin_packed" in source
+    assert "__tvm_musa_l2_set_window_packed" in source
+    assert "__tvm_musa_l2_scope_end_packed" in source
+    a, b = [torch.randn(1024, 1024, dtype=torch.float32, device="musa") for _ in range(2)]
+    tilelang.testing.torch_assert_close(compiled(a, b), a + b, atol=1e-5, rtol=1e-5)
+
+
 @pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
 @pytest.mark.parametrize("dynamic", [False, True])
 @pytest.mark.parametrize("hit_ratio", [0.0, 0.5, 1.0])
@@ -142,3 +171,19 @@ def test_l2_invocation_restores_nonzero_previous_limit():
     finally:
         reset_window(previous)
     assert get_limit() == previous
+
+
+@tilelang.testing.requires_musa
+def test_l2_persistent_float16_host_stub_uses_opaque_pointer():
+    @T.prim_func
+    def minimal(A: T.Tensor((1,), T.float16)):
+        with T.Kernel():
+            T.annotate_l2_hit_ratio({A: 0.9})
+            T.evaluate(0)
+
+    kernel = tilelang.compile(minimal, execution_backend="tvm_ffi", target="musa")
+    source = kernel.get_host_source()
+    for name in ("__tvm_musa_l2_scope_begin_packed", "__tvm_musa_l2_set_window_packed", "__tvm_musa_l2_scope_end_packed"):
+        assert name in source
+    assert "half*" not in source
+    assert "((half*)" not in source

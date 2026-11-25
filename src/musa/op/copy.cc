@@ -167,6 +167,27 @@ bool CanLowerTmeTensorCopy(const Buffer &global_buffer,
                            const Array<Range> &shared_range,
                            arith::Analyzer *analyzer);
 
+// A TME tile supplies only a shared base address, not a shared row stride.
+// A narrower multi-row region cannot be packed into a wider root buffer.
+bool IsDenseTmeSharedRegion(const Buffer &buffer, const Array<Range> &region,
+                            arith::Analyzer *analyzer) {
+  if (region.size() != buffer->shape.size() ||
+      (!buffer->strides.empty() && buffer->strides.size() != region.size()))
+    return false;
+  PrimExpr root_stride = Integer(1);
+  PrimExpr tile_stride = Integer(1);
+  for (int i = static_cast<int>(region.size()) - 1; i >= 0; --i) {
+    PrimExpr stride =
+        buffer->strides.empty() ? root_stride : buffer->strides[i];
+    if (!analyzer->CanProveEqual(region[i]->extent, Integer(1)) &&
+        !analyzer->CanProveEqual(stride, tile_stride))
+      return false;
+    root_stride *= buffer->shape[i];
+    tile_stride *= region[i]->extent;
+  }
+  return true;
+}
+
 bool IsRuntimePointerTMECopy(const CopyNode &op) {
   auto value = op.annotations.Get(kRuntimePointerTMECopy);
   return value && is_const_int(Downcast<PrimExpr>(value.value()), 1);
@@ -174,6 +195,8 @@ bool IsRuntimePointerTMECopy(const CopyNode &op) {
 
 bool CanLowerTmeBlockCopy(const CopyNode &op, const LayoutMap *layout_map,
                           arith::Analyzer *analyzer, bool check_bounds = true);
+bool IsSupportedTmeSharedLayout(const Buffer &buffer,
+                                const LayoutMap *layout_map);
 
 bool CanWarpSpecializeTmeLoad(const CopyNode &op, Target target) {
   if (!TargetIsMP31(target) || !IsGlobalBuffer(op.src) ||
@@ -196,6 +219,8 @@ bool CanWarpSpecializeTmeLoad(const CopyNode &op, Target target) {
     versioned_shared_range.push_back(range);
   }
   arith::Analyzer analyzer;
+  if (!IsDenseTmeSharedRegion(op.dst, op.dst_range, &analyzer))
+    return false;
   return CanLowerTmeTensorCopy(op.src, op.src_range, versioned_shared_range,
                                &analyzer);
 }
@@ -517,8 +542,18 @@ bool CanLowerTmeTensorCopy(const Buffer &global_buffer,
   }
 
   Array<Range> aligned_shared_range;
-  return AlignTmeSharedRangeToGlobal(global_range, shared_range, analyzer,
-                                     &aligned_shared_range);
+  if (!AlignTmeSharedRangeToGlobal(global_range, shared_range, analyzer,
+                                   &aligned_shared_range)) {
+    return false;
+  }
+  // Match develop's automatic bulk-copy eligibility: a tensor tile's
+  // contiguous dimension must contain whole 16-byte units. A 4x4 FP16
+  // tile, for example, must not enter the TME/WS path just because its
+  // global row stride is aligned. Normal copies retain their SIMT/async
+  // fallback instead of issuing an unsupported tensor transfer.
+  PrimExpr inner_bytes =
+      aligned_shared_range.back()->extent * global_buffer->dtype.bytes();
+  return analyzer->CanProveEqual(FloorMod(inner_bytes, 16), 0);
 }
 
 bool CanAutoSelectTmeStore(const CopyNode &op, const CopyAnalysisContext &ctx) {
@@ -529,6 +564,8 @@ bool CanAutoSelectTmeStore(const CopyNode &op, const CopyAnalysisContext &ctx) {
   }
   return TargetIsMP31(ctx.target) && IsSharedBuffer(op.src) &&
          IsGlobalBuffer(op.dst) && op.src->dtype == op.dst->dtype &&
+         IsSupportedTmeSharedLayout(op.src, ctx.layout_map) &&
+         IsDenseTmeSharedRegion(op.src, op.src_range, ctx.analyzer) &&
          CanLowerTmeTensorCopy(op.dst, op.dst_range, op.src_range,
                                ctx.analyzer);
 }
@@ -597,6 +634,14 @@ bool IsLinearTmeSharedLayout(const Buffer &buffer,
   }
   return analyzer.CanProveEqual(layout->GetLinearizedForwardIndex(),
                                 logical_index);
+}
+
+bool IsSupportedTmeSharedLayout(const Buffer &buffer,
+                                const LayoutMap *layout_map) {
+  if (IsLinearTmeSharedLayout(buffer, layout_map))
+    return true;
+  return AnalyzeSwizzleLayout(buffer, (*layout_map)[buffer])
+             .swizzle_granularity != SwizzleGranularity::kNone;
 }
 
 bool CanLowerTmeBlockCopy(const CopyNode &op, const LayoutMap *layout_map,
@@ -804,6 +849,18 @@ PrimExpr MakeTmaSharedPtr(const Buffer &shared_buffer,
                                   shared_elements);
 }
 
+PrimExpr MakeTmeLeaderCondition(const CopyNode &op, const LowerArgs &args) {
+  if (auto scope = op.annotations.Get("leader_scope_threads")) {
+    const auto *threads = scope->as<IntImmNode>();
+    ICHECK(threads && threads->value > 0 && threads->value % 32 == 0)
+        << "T.tma_copy leader_scope_threads must be a positive integer "
+           "multiple of warp size (32)";
+    return Call(DataType::Bool(), tl_shuffle_elect(),
+                {Integer(threads->value)});
+  }
+  return EQ(args.thread_index, args.thread_bounds->min);
+}
+
 Stmt LowerTmaLoad(const CopyNode &op, const LowerArgs &args,
                   arith::Analyzer *analyzer) {
   ICHECK(TargetIsMP31(args.target))
@@ -813,11 +870,19 @@ Stmt LowerTmaLoad(const CopyNode &op, const LowerArgs &args,
       << op.src.scope() << ", dst=" << op.dst.scope();
   ICHECK_EQ(op.src->dtype, op.dst->dtype)
       << "MP31 TME load requires matching source and destination dtypes";
+  ICHECK(IsDenseTmeSharedRegion(op.dst, op.dst_range, analyzer))
+      << "MP31 TME load requires a dense shared-memory region";
+  ICHECK(IsRuntimePointerTMECopy(op) ||
+         IsSupportedTmeSharedLayout(op.dst, &args.layout_map))
+      << "MP31 TME load requires a linear or supported hardware-swizzled "
+         "shared layout";
 
   SwizzleLayout swizzle = GetSwizzleParams(op.dst, args);
-  if (swizzle.swizzle_granularity != SwizzleGranularity::kNone &&
-      args.require_smem_alignment) {
-    args.require_smem_alignment(op.dst->data, SwizzleBaseAlignment(swizzle));
+  if (args.require_smem_alignment) {
+    args.require_smem_alignment(
+        op.dst->data, swizzle.swizzle_granularity == SwizzleGranularity::kNone
+                          ? 16
+                          : SwizzleBaseAlignment(swizzle));
   }
 
   PrimExpr barrier;
@@ -832,7 +897,10 @@ Stmt LowerTmaLoad(const CopyNode &op, const LowerArgs &args,
   }
 
   auto emit_load = [&](const CopyNode &part) -> Stmt {
-    if (IsRuntimePointerTMECopy(part)) {
+    // Contiguous parameter-backed regions need no tensor descriptor either.
+    // Swizzled, strided or out-of-bounds regions retain the tiled path.
+    if (IsRuntimePointerTMECopy(part) ||
+        CanLowerTmeBlockCopy(part, &args.layout_map, analyzer)) {
       ICHECK(CanLowerTmeBlockCopy(part, &args.layout_map, analyzer))
           << "Runtime-pointer TME requires contiguous, in-bounds global/shared "
              "regions with matching element counts, a linear shared layout, "
@@ -893,12 +961,12 @@ Stmt LowerTmaLoad(const CopyNode &op, const LowerArgs &args,
   Stmt expect = Evaluate(
       Call(DataType::Handle(), mbarrier_expect_tx(), {barrier, bytes}));
   load = SeqStmt({expect, load});
-  PrimExpr leader = EQ(args.thread_index, args.thread_bounds->min);
+  PrimExpr leader = MakeTmeLeaderCondition(op, args);
+  Stmt arrive = Evaluate(
+      Call(DataType::Handle(), builtin::ptx_arrive_barrier(), {barrier}));
   if (IsExplicitTmaCopy(op)) {
     return IfThenElse(leader, load);
   }
-  Stmt arrive = Evaluate(
-      Call(DataType::Handle(), builtin::ptx_arrive_barrier(), {barrier}));
   Stmt issue = IfThenElse(leader, SeqStmt({load, arrive}));
   Stmt wait = Evaluate(Call(DataType::Handle(), mbarrier_wait_parity(),
                             {barrier, args.mbar_phase_expr}));
@@ -907,6 +975,8 @@ Stmt LowerTmaLoad(const CopyNode &op, const LowerArgs &args,
 
 Stmt LowerTmaStore(const CopyNode &op, const LowerArgs &args,
                    arith::Analyzer *analyzer) {
+  ICHECK(IsDenseTmeSharedRegion(op.src, op.src_range, analyzer))
+      << "MP31 TME store requires a dense shared-memory region";
   ICHECK(TargetIsMP31(args.target))
       << "MP31 TME store requires an MP31 MUSA target, got " << args.target;
   ICHECK(IsSharedBuffer(op.src) && IsGlobalBuffer(op.dst))
@@ -914,15 +984,22 @@ Stmt LowerTmaStore(const CopyNode &op, const LowerArgs &args,
       << op.src.scope() << ", dst=" << op.dst.scope();
   ICHECK_EQ(op.src->dtype, op.dst->dtype)
       << "MP31 TME store requires matching source and destination dtypes";
+  ICHECK(IsRuntimePointerTMECopy(op) ||
+         IsSupportedTmeSharedLayout(op.src, &args.layout_map))
+      << "MP31 TME store requires a linear or supported hardware-swizzled "
+         "shared layout";
 
   SwizzleLayout swizzle = GetSwizzleParams(op.src, args);
-  if (swizzle.swizzle_granularity != SwizzleGranularity::kNone &&
-      args.require_smem_alignment) {
-    args.require_smem_alignment(op.src->data, SwizzleBaseAlignment(swizzle));
+  if (args.require_smem_alignment) {
+    args.require_smem_alignment(
+        op.src->data, swizzle.swizzle_granularity == SwizzleGranularity::kNone
+                          ? 16
+                          : SwizzleBaseAlignment(swizzle));
   }
 
   auto emit_store = [&](const CopyNode &part) -> Stmt {
-    if (IsRuntimePointerTMECopy(part)) {
+    if (IsRuntimePointerTMECopy(part) ||
+        CanLowerTmeBlockCopy(part, &args.layout_map, analyzer)) {
       ICHECK(CanLowerTmeBlockCopy(part, &args.layout_map, analyzer))
           << "Runtime-pointer TME requires contiguous, in-bounds global/shared "
              "regions with matching element counts, a linear shared layout, "
@@ -974,8 +1051,8 @@ Stmt LowerTmaStore(const CopyNode &op, const LowerArgs &args,
   }
   Stmt store = store_parts.size() == 1 ? store_parts[0] : SeqStmt(store_parts);
   Stmt commit = Evaluate(Call(DataType::Handle(), tma_store_arrive(), {}));
-  Stmt issue = IfThenElse(EQ(args.thread_index, args.thread_bounds->min),
-                          SeqStmt({store, commit}));
+  Stmt issue =
+      IfThenElse(MakeTmeLeaderCondition(op, args), SeqStmt({store, commit}));
   if (IsExplicitTmaCopy(op)) {
     return issue;
   }

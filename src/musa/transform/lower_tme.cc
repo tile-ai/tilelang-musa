@@ -23,6 +23,58 @@ using namespace tirx;
 using namespace ffi;
 
 class LowerTMEIntrinPass : public StmtExprMutator {
+  struct DescriptorInit {
+    const VarNode *base;
+    Stmt statement;
+    bool emitted{false};
+  };
+
+  class DescriptorInitPlacer : public StmtMutator {
+  public:
+    explicit DescriptorInitPlacer(std::vector<DescriptorInit> *inits)
+        : inits_(inits) {}
+
+    Stmt VisitStmt_(const AllocBufferNode *op) final {
+      return After(StmtMutator::VisitStmt_(op), op->buffer->data.get());
+    }
+
+    Stmt VisitStmt_(const BindNode *op) final {
+      return After(StmtMutator::VisitStmt_(op), op->var.get());
+    }
+
+    Stmt VisitStmt_(const SBlockNode *op) final {
+      auto block = Downcast<SBlock>(StmtMutator::VisitStmt_(op));
+      Array<Stmt> prologue;
+      for (const auto &buffer : block->alloc_buffers) {
+        for (auto &init : *inits_) {
+          if (!init.emitted && init.base == buffer->data.get()) {
+            prologue.push_back(init.statement);
+            init.emitted = true;
+          }
+        }
+      }
+      if (!prologue.empty()) {
+        prologue.push_back(block->body);
+        block.CopyOnWrite()->body = SeqStmt(prologue);
+      }
+      return block;
+    }
+
+  private:
+    Stmt After(const Stmt &declaration, const VarNode *base) {
+      Array<Stmt> statements{declaration};
+      for (auto &init : *inits_) {
+        if (!init.emitted && init.base == base) {
+          statements.push_back(init.statement);
+          init.emitted = true;
+        }
+      }
+      return statements.size() == 1 ? declaration : SeqStmt(statements);
+    }
+
+    std::vector<DescriptorInit> *inits_;
+  };
+
 public:
   explicit LowerTMEIntrinPass(bool enable_prefetch)
       : enable_prefetch_(enable_prefetch) {}
@@ -34,14 +86,12 @@ public:
 
     if (!pass.desc_init_args_.empty()) {
       f = WithAttr(std::move(f), "tma_descriptor_args", pass.desc_init_args_);
+      fptr = f.CopyOnWrite();
+      fptr->body = DescriptorInitPlacer(&pass.desc_inits_)(fptr->body);
       Array<Stmt> prologue;
       for (const auto &entry : pass.desc_inits_) {
-        Call alloc = Call(DataType::Handle(), builtin::tvm_stack_alloca(),
-                          {StringImm("tvm_ffi_any"), 16});
-        Call init =
-            Call(DataType::Handle(), builtin::tvm_call_packed(), entry.second);
-        prologue.push_back(tirx::Bind(entry.first, alloc));
-        prologue.push_back(Evaluate(init));
+        if (!entry.emitted)
+          prologue.push_back(entry.statement);
       }
       fptr = f.CopyOnWrite();
       prologue.push_back(fptr->body);
@@ -101,7 +151,13 @@ private:
     init_args.push_back(descriptor);
     init_args.insert(init_args.end(), op->args.begin(), op->args.end());
     desc_init_args_.Set(descriptor, init_args);
-    desc_inits_.push_back({descriptor, init_args});
+    Call storage = Call(DataType::Handle(), builtin::tvm_stack_alloca(),
+                        {StringImm("tvm_ffi_any"), 16});
+    Stmt init =
+        SeqStmt({tirx::Bind(descriptor, storage),
+                 Evaluate(Call(DataType::Handle(), builtin::tvm_call_packed(),
+                               init_args))});
+    desc_inits_.push_back({base, init});
     prefetch_calls_.push_back(Evaluate(
         Call(DataType::Handle(), prefetch_tma_descriptor(), {descriptor})));
     return descriptor;
@@ -192,7 +248,7 @@ private:
   std::unordered_map<Call, Var, StructuralHash, tirx::ExprDeepEqual>
       descriptor_map_;
   Map<Var, Array<PrimExpr>> desc_init_args_;
-  std::vector<std::pair<Var, Array<PrimExpr>>> desc_inits_;
+  std::vector<DescriptorInit> desc_inits_;
   std::unordered_map<const VarNode *, PrimExpr> barrier_base_;
   std::unordered_map<const VarNode *, int64_t> barrier_extent_;
   int next_barrier_token_{0};

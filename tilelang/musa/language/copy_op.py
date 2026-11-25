@@ -308,7 +308,9 @@ def tma_copy(
     in-bounds, contiguous on both sides, and use a linear shared layout. Global
     base pointers, region offsets and byte counts must be 16-byte aligned;
     the byte count must fit uint32. The view itself may be multidimensional.
-    Parameter-backed views retain the existing tensor descriptor path.
+    Contiguous, in-bounds parameter-backed regions with a linear shared layout
+    may also use descriptor-free block TME. Other parameter-backed views retain
+    the tensor descriptor path (including descriptor bounds/zero-fill).
 
     Parameters shared with the common operation retain their existing lowering
     behavior; the MUSA wrapper adds inner/outer cache-policy annotations.

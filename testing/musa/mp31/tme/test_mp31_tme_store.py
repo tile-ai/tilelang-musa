@@ -2,7 +2,74 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 import torch
+import pytest
 from tilelang import tvm
+
+
+def _rank_tme_add_one(shape):
+    rank = len(shape)
+    tile_shape = shape if rank <= 2 else shape[-2:]
+    blocks = 1
+    for extent in shape[:-2]:
+        blocks *= extent
+
+    @T.prim_func
+    def kernel(A: T.Tensor(shape, T.float32), C: T.Tensor(shape, T.float32)):
+        with T.Kernel(blocks, threads=128) as bx:
+            shared = T.alloc_shared(tile_shape, T.float32)
+            barrier = T.alloc_barrier(128)
+            if rank <= 2:
+                T.tma_copy(A, shared, barrier=barrier)
+            elif rank == 3:
+                T.tma_copy(A[bx, 0, 0], shared, barrier=barrier)
+            elif rank == 4:
+                T.tma_copy(A[bx // shape[1], bx % shape[1], 0, 0], shared, barrier=barrier)
+            else:
+                T.tma_copy(A[bx // (shape[1] * shape[2]), bx // shape[2] % shape[1], bx % shape[2], 0, 0], shared, barrier=barrier)
+            T.barrier_arrive(barrier)
+            T.barrier_wait(barrier, 0)
+            if rank == 1:
+                for i in T.Parallel(tile_shape[0]):
+                    shared[i] += 1
+            else:
+                for i, j in T.Parallel(*tile_shape):
+                    shared[i, j] += 1
+            T.sync_threads()
+            if rank <= 2:
+                T.copy(shared, C)
+            elif rank == 3:
+                T.copy(shared, C[bx, 0, 0])
+            elif rank == 4:
+                T.copy(shared, C[bx // shape[1], bx % shape[1], 0, 0])
+            else:
+                T.copy(shared, C[bx // (shape[1] * shape[2]), bx // shape[2] % shape[1], bx % shape[2], 0, 0])
+
+    return kernel
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("shape", [(1024,), (32, 64), (8, 16, 32), (4, 8, 8, 8), (2, 4, 8, 4, 4)], ids=["1d", "2d", "3d", "4d", "5d"])
+def test_tme_rank_load_store_add_one_contract(shape):
+    compiled = tilelang.compile(_rank_tme_add_one(shape), out_idx=[1], target="musa")
+    source = compiled.get_kernel_source()
+    assert "tl::tme_load" in source and "tl::tme_store" in source
+    assert "tl::tme_store_commit()" in source and "tl::tme_store_read_wait()" in source
+    a = torch.randn(shape, device="musa", dtype=torch.float32)
+    torch.testing.assert_close(compiled(a).cpu(), (a + 1).cpu(), rtol=1e-6, atol=1e-6)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("stages", [2, 3])
+def test_tme_explicit_store_gemm_pipeline(stages):
+    from testing.musa.mp31.tme.test_mp31_tme_load import _explicit_tme_gemm
+
+    compiled = tilelang.compile(
+        _explicit_tme_gemm(stages, False, True), out_idx=[2], target="musa", pass_configs={"tl.disable_warp_specialized": True}
+    )
+    assert "tl::tme_store_commit()" in compiled.get_kernel_source()
+    a = torch.randn((256, 1024), device="musa", dtype=torch.float16)
+    b = torch.randn((1024, 256), device="musa", dtype=torch.float16)
+    torch.testing.assert_close(compiled(a, b).cpu(), (a.float() @ b.float()).half().cpu(), rtol=1e-2, atol=1e-2)
 
 
 def _make_tme_store(rank_shape):

@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import tilelang
+import tilelang.language as T
 import tilelang.testing
 from testing.musa.mp31.tme.test_mp31_tme_im2col import _make_all_taps_kernel, _reference
 from testing.musa.mp31.tme.test_mp31_tme_load import _make_tme_load_copy
@@ -27,7 +28,55 @@ def test_cython_tme_ranks(shape, store):
     kernel = _compile(program, 1)
     values = torch.arange(math.prod(shape), dtype=torch.float32, device="musa").reshape(shape)
     assert torch.equal(kernel(values), values)
+    # Dense regions use bulk TME even when the logical tensor has more axes.
+    assert "tl::cython::descriptor(" not in kernel.adapter.host_kernel_source
+    assert ("tl::tme_store(" if store else "tl::tme_load(") in kernel.get_kernel_source()
+
+
+def _make_tme_tensor_region(shape, store):
+    wide_shape = (*shape[:-1], shape[-1] * 2)
+    source_shape = shape if store else wide_shape
+    destination_shape = wide_shape if store else shape
+    starts = (0,) * len(shape)
+
+    @T.prim_func
+    def kernel(A: T.Tensor(source_shape, T.float32), C: T.Tensor(destination_shape, T.float32)):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared(shape, T.float32)
+            if store:
+                T.copy(A, shared, prefer_instruction="sync")
+                T.sync_threads()
+                T.tma_copy(shared, C[starts])
+                T.tma_store_wait(0)
+            else:
+                barrier = T.alloc_barrier(128)
+                T.tma_copy(A[starts], shared, barrier=barrier)
+                T.barrier_arrive(barrier)
+                T.barrier_wait(barrier, 0)
+                T.sync_threads()
+                T.copy(shared, C, prefer_instruction="sync")
+
+    return kernel, source_shape, destination_shape
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("store", [False, True])
+@pytest.mark.parametrize("shape", [(8, 32), (4, 8, 32), (2, 4, 8, 32), (2, 2, 4, 8, 32)])
+def test_cython_tme_tensor_regions(shape, store):
+    program, source_shape, destination_shape = _make_tme_tensor_region(shape, store)
+    kernel = _compile(program, [])
+    values = torch.arange(math.prod(source_shape), dtype=torch.float32).reshape(source_shape)
+    destination = torch.full(destination_shape, -17.0, dtype=torch.float32, device="musa")
+    kernel(values.to("musa"), destination)
+    if store:
+        expected = torch.full(destination_shape, -17.0, dtype=torch.float32)
+        expected[..., : shape[-1]] = values
+    else:
+        expected = values[..., : shape[-1]]
+    torch.testing.assert_close(destination.cpu(), expected, rtol=0, atol=0)
+    # The gaps between rows require a tensor descriptor rather than bulk TME.
     assert "tl::cython::descriptor(" in kernel.adapter.host_kernel_source
+    assert ("tl::tme_store(" if store else "tl::tme_load(") in kernel.get_kernel_source()
 
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)

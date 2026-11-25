@@ -2,26 +2,53 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 import torch
+import pytest
+import re
 from tilelang import tvm
 
 
 PREFETCH_CONFIG = {"tl.enable_musa_tma_prefetch": True}
 
 
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_tme_descriptor_prefetch_tile_contract(enabled):
+    @T.prim_func
+    def kernel(A: T.Tensor((16, 256), T.float16)):
+        with T.Kernel(4, 2, threads=32) as (row, col):
+            shared = T.alloc_shared((4, 128), T.float16)
+            barrier = T.alloc_barrier(32)
+            T.tma_copy(A[row * 4 : (row + 1) * 4, col * 128 : (col + 1) * 128], shared, barrier=barrier)
+            T.barrier_arrive(barrier)
+            T.barrier_wait(barrier, 0)
+
+    source = _lower(kernel, enabled).kernel_source
+    assert "tl::tme_load" in source
+    matches = re.findall(r"tl::prefetch_tma_descriptor\((\w+)\)", source)
+    if enabled:
+        assert len(matches) == 1
+        assert source.index("tl::prefetch_tma_descriptor") < source.index("tl::tme_load")
+        assert f"tl::tme_load({matches[0]}," in source
+    else:
+        assert not matches
+
+
 @T.prim_func
-def _tme_load_store(A: T.Tensor((8, 32), "float32"), C: T.Tensor((8, 32), "float32")):
-    with T.Kernel(1, threads=128):
+def _tme_load_store(A: T.Tensor((8, 64), "float32"), C: T.Tensor((8, 64), "float32")):
+    # Partial-width tiles require real tensor descriptors, even after the
+    # contiguous full-buffer path starts selecting descriptor-free block TME.
+    with T.Kernel(2, threads=128) as bx:
         smem = T.alloc_shared((8, 32), "float32")
         barrier = T.alloc_barrier(128)
-        T.tma_copy(A[0, 0], smem, barrier=barrier)
+        T.tma_copy(A[0, bx * 32], smem, barrier=barrier)
         T.barrier_arrive(barrier)
         T.barrier_wait(barrier, 0)
-        T.tma_copy(smem, C[0, 0])
+        T.tma_copy(smem, C[0, bx * 32])
         T.tma_store_wait(0)
 
 
 @T.prim_func
-def _tme_prefetch_dedup(A: T.Tensor((8, 32), "float32")):
+def _tme_prefetch_dedup(A: T.Tensor((8, 64), "float32")):
     with T.Kernel(1, threads=128):
         smem0 = T.alloc_shared((8, 32), "float32")
         smem1 = T.alloc_shared((8, 32), "float32")
@@ -65,7 +92,7 @@ def test_mp31_tme_descriptor_prefetch_data_consistency():
         execution_backend="tvm_ffi",
         pass_configs=PREFETCH_CONFIG,
     )
-    values = torch.randn((8, 32), dtype=torch.float32)
+    values = torch.randn((8, 64), dtype=torch.float32)
     result = kernel(values.to("musa"))
     torch.musa.synchronize()
     torch.testing.assert_close(result.cpu(), values)
