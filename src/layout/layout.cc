@@ -723,9 +723,11 @@ arith::IterMapResult MakeInjectivityError(const std::string &message) {
 // logical domain before exposing it to any caller.
 Optional<Layout>
 TryPaddedAffineInverse(const Array<PrimExpr> &input_shape,
+                       const Array<Var> &input_vars,
                        const Array<PrimExpr> &output_shape,
                        const Array<PrimExpr> &forward_indices) {
   arith::Analyzer analyzer;
+  Array<Var> output_vars = MakeLayoutVars(output_shape.size());
   Map<Var, Range> domains;
   Map<Var, PrimExpr> recovered;
   for (size_t i = 0; i < input_shape.size(); ++i) {
@@ -733,7 +735,7 @@ TryPaddedAffineInverse(const Array<PrimExpr> &input_shape,
     if (!extent || *extent <= 0) {
       return std::nullopt;
     }
-    Var var = InputPlaceholder(i);
+    Var var = input_vars[i];
     domains.Set(var, Range(0, input_shape[i]));
     analyzer.Bind(var, domains[var]);
     recovered.Set(var, make_zero(var.dtype()));
@@ -767,7 +769,7 @@ TryPaddedAffineInverse(const Array<PrimExpr> &input_shape,
       lower_span =
           analyzer.Simplify(lower_span + (digit->extent - 1) * digit->scale);
     }
-    PrimExpr remaining = InputPlaceholder(axis) - sum->base;
+    PrimExpr remaining = output_vars[axis] - sum->base;
     for (auto it = digits.rbegin(); it != digits.rend(); ++it) {
       const auto &digit = *it;
       Var var = Downcast<Var>(digit->source->source);
@@ -779,11 +781,11 @@ TryPaddedAffineInverse(const Array<PrimExpr> &input_shape,
   Array<PrimExpr> backward_indices;
   Map<Var, PrimExpr> physical;
   for (size_t i = 0; i < forward_indices.size(); ++i) {
-    physical.Set(InputPlaceholder(i), forward_indices[i]);
+    physical.Set(output_vars[i], forward_indices[i]);
   }
   bool proven = true;
   for (size_t i = 0; i < input_shape.size(); ++i) {
-    Var var = InputPlaceholder(i);
+    Var var = input_vars[i];
     backward_indices.push_back(recovered[var]);
     proven &= analyzer.CanProveEqual(Substitute(recovered[var], physical), var);
   }
@@ -795,17 +797,17 @@ TryPaddedAffineInverse(const Array<PrimExpr> &input_shape,
     }
     for (int64_t linear = 0; linear < domain_size; ++linear) {
       auto logical = UnflattenCoordinate(linear, extents);
-      auto output = EvaluateStaticMap(forward_indices, logical);
+      auto output = EvaluateStaticMap(forward_indices, input_vars, logical);
       if (!output) {
         return std::nullopt;
       }
-      auto inverse = EvaluateStaticMap(backward_indices, *output);
+      auto inverse = EvaluateStaticMap(backward_indices, output_vars, *output);
       if (!inverse || *inverse != logical) {
         return std::nullopt;
       }
     }
   }
-  return Layout(output_shape, backward_indices);
+  return Layout(output_shape, output_vars, backward_indices);
 }
 
 arith::IterMapResult
@@ -1250,7 +1252,7 @@ LayoutNode::InverseWithLevel(bool require_padding_guard) const {
       arith::DetectIterMap(forward_index_, GetVarMap(), 1, level, &analyzer);
   if (!res->errors.empty()) {
     if (auto inverse =
-            TryPaddedAffineInverse(input_size_, output_shape, forward_index_)) {
+            TryPaddedAffineInverse(input_size_, forward_vars_, output_shape, forward_index_)) {
       return {inverse.value(), arith::IterMapLevel::NoCheck};
     }
     std::ostringstream msg;
@@ -1271,7 +1273,7 @@ LayoutNode::InverseWithLevel(bool require_padding_guard) const {
     inv = arith::InverseAffineIterMap(res->indices, outputs);
   } catch (const Error &) {
     if (auto inverse =
-            TryPaddedAffineInverse(input_size_, output_shape, forward_index_)) {
+            TryPaddedAffineInverse(input_size_, forward_vars_, output_shape, forward_index_)) {
       return {inverse.value(), arith::IterMapLevel::NoCheck};
     }
     throw;
@@ -1291,7 +1293,7 @@ LayoutNode::InverseWithLevel(bool require_padding_guard) const {
         input_size_, outputs_shape, forward_vars_, forward_index_, output_vars,
         backward_index);
     if (round_trip.status == InverseRoundTripStatus::kInvalid) {
-      if (auto inverse = TryPaddedAffineInverse(input_size_, output_shape,
+      if (auto inverse = TryPaddedAffineInverse(input_size_, forward_vars_, output_shape,
                                                 forward_index_)) {
         return {inverse.value(), arith::IterMapLevel::NoCheck};
       }

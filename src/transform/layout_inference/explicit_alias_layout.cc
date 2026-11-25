@@ -45,9 +45,10 @@ bool HaveEquivalentAddressing(const Buffer &lhs, const Buffer &rhs,
     return false;
   }
 
+  auto input_vars = MakeLayoutVars(lhs->shape.size());
   Array<PrimExpr> indices;
   for (size_t i = 0; i < lhs->shape.size(); ++i) {
-    indices.push_back(InputPlaceholder(i));
+    indices.push_back(input_vars[i]);
   }
   auto lhs_offsets = lhs.OffsetOf(indices);
   auto rhs_offsets = rhs.OffsetOf(indices);
@@ -153,9 +154,10 @@ Layout ReshapeLayoutForAlias(const Layout &layout, const Buffer &source,
   auto [inverse, padding_predicate] =
       source_address.NonSurjectiveInverse(source_ranges, analyzer);
 
+  auto alias_vars = MakeLayoutVars(alias->shape.size());
   Array<PrimExpr> alias_indices;
   for (size_t i = 0; i < alias->shape.size(); ++i) {
-    alias_indices.push_back(InputPlaceholder(i));
+    alias_indices.push_back(alias_vars[i]);
   }
   auto alias_offsets = alias.OffsetOf(alias_indices);
   if (alias_offsets.size() != 1U) {
@@ -186,7 +188,7 @@ Layout ReshapeLayoutForAlias(const Layout &layout, const Buffer &source,
 
   auto proof_analyzer = analyzer->Clone();
   for (size_t i = 0; i < alias->shape.size(); ++i) {
-    proof_analyzer->Bind(InputPlaceholder(i),
+    proof_analyzer->Bind(alias_vars[i],
                          Range::FromMinExtent(Integer(0), alias->shape[i]),
                          /*allow_override=*/true);
   }
@@ -198,7 +200,7 @@ Layout ReshapeLayoutForAlias(const Layout &layout, const Buffer &source,
         << ", elem_offset=" << alias->elem_offset;
   }
 
-  return Layout(alias->shape, layout->Forward(mapped_indices));
+  return Layout(alias->shape, alias_vars, layout->Forward(mapped_indices));
 }
 
 Optional<Buffer> FindLayoutAnchorBuffer(const Array<Buffer> &buffers,

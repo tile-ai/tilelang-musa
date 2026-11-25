@@ -629,7 +629,7 @@ bool IsLinearTmeSharedLayout(const Buffer &buffer,
   arith::Analyzer analyzer;
   PrimExpr logical_index = 0;
   for (size_t i = 0; i < buffer->shape.size(); ++i) {
-    Var index = InputPlaceholder(i);
+    Var index = layout->InputVar(i);
     analyzer.Bind(index, Range::FromMinExtent(0, buffer->shape[i]));
     logical_index = logical_index * buffer->shape[i] + index;
   }

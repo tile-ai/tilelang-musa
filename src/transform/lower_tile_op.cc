@@ -67,15 +67,16 @@ static Layout ExpandLayoutToBufferShape(const Buffer &buffer,
   };
 
   if (leading > 0) {
+    auto input_vars = MakeLayoutVars(buffer->shape.size());
     Array<PrimExpr> forward;
     Map<Var, PrimExpr> shifted;
     for (size_t i = 0; i < leading; ++i)
-      forward.push_back(InputPlaceholder(i));
+      forward.push_back(input_vars[i]);
     for (size_t i = 0; i < layout->InputDim(); ++i)
-      shifted.Set(InputPlaceholder(i), InputPlaceholder(i + leading));
+      shifted.Set(layout->InputVar(i), input_vars[i + leading]);
     for (const auto &index : layout->GetForwardIndex())
       forward.push_back(tirx::Substitute(index, shifted));
-    Layout expanded(buffer->shape, forward);
+    Layout expanded(buffer->shape, input_vars, forward);
     return fits_storage(expanded) ? expanded : layout;
   }
 
@@ -87,10 +88,10 @@ static Layout ExpandLayoutToBufferShape(const Buffer &buffer,
     for (const auto &extent : layout->OutputShape())
       output_size *= extent;
     if (analyzer.CanProve(output_size < input_size)) {
-      Array<PrimExpr> forward{InputPlaceholder(0)};
+      Array<PrimExpr> forward{layout->InputVar(0)};
       for (const auto &index : layout->GetForwardIndex())
         forward.push_back(index);
-      Layout expanded(layout->InputShape(), forward);
+      Layout expanded(layout->InputShape(), layout->InputVars(), forward);
       if (fits_storage(expanded))
         return expanded;
     }
@@ -115,7 +116,7 @@ PreserveSharedStageStrides(const Buffer &buffer, const Layout &layout,
   // cannot compact the gap between two physical pipeline stages.
   if (output_shape.size() < 2 || layout->GetForwardIndex().empty() ||
       !analyzer.CanProveEqual(layout->GetForwardIndex()[0],
-                              InputPlaceholder(0)) ||
+                              layout->InputVar(0)) ||
       !analyzer.CanProveEqual(output_shape[0], buffer->shape[0]))
     return {};
   Array<PrimExpr> strides;

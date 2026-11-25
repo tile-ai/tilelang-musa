@@ -605,10 +605,11 @@ public:
           }
         }
         if (!layout_map.count(backing)) {
+          auto input_vars = MakeLayoutVars(backing->shape.size());
           Array<PrimExpr> coordinates;
           for (size_t axis = 0; axis < backing->shape.size(); ++axis)
-            coordinates.push_back(InputPlaceholder(axis));
-          layout_map.Set(backing, Layout(backing->shape, coordinates));
+            coordinates.push_back(input_vars[axis]);
+          layout_map.Set(backing, Layout(backing->shape, input_vars, coordinates));
         }
         layout_map.Set(buffer,
                        ReshapeLayoutForAlias(layout_map[backing], backing,

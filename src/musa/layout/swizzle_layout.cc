@@ -99,21 +99,22 @@ Layout MakeSwizzleLayout(const tirx::Buffer &buffer,
   ICHECK_GT(sl, 0);
   ICHECK_EQ(ss % sg, 0) << "Swizzle stride must be divisible by granularity";
 
+  auto input_vars = MakeLayoutVars(rank);
   Array<PrimExpr> output;
   output.reserve(rank);
   for (size_t i = 0; i + 2 < rank; ++i) {
-    output.push_back(InputPlaceholder(i));
+    output.push_back(input_vars[i]);
   }
-  Var row = InputPlaceholder(rank - 2), col = InputPlaceholder(rank - 1);
+  Var row = input_vars[rank - 2], col = input_vars[rank - 1];
   PrimExpr leading_index = 0;
   for (size_t i = 0; i + 2 < rank; ++i)
-    leading_index = leading_index * buffer->shape[i] + InputPlaceholder(i);
+    leading_index = leading_index * buffer->shape[i] + input_vars[i];
   PrimExpr target_linear =
       MakeSwizzledLinearIndex(row, col, rows, cols, element_size, swizzle,
                               leading_index * rows * cols * (element_size / 8));
   output.push_back(FloorDiv(target_linear, cols));
   output.push_back(FloorMod(target_linear, cols));
-  return Layout(buffer->shape, output);
+  return Layout(buffer->shape, input_vars, output);
 }
 
 SwizzleLayout AnalyzeSwizzleLayout(const tirx::Buffer &buffer,
@@ -192,7 +193,8 @@ SwizzleLayout AnalyzeSwizzleLayout(const tirx::Buffer &buffer,
         continue;
       if (rank > 2 && rows * cols * element_bytes % cycle_bytes)
         continue;
-      Var row = InputPlaceholder(rank - 2), col = InputPlaceholder(rank - 1);
+      auto input_vars = MakeLayoutVars(rank);
+      Var row = input_vars[rank - 2], col = input_vars[rank - 1];
       PrimExpr panel_id = FloorDiv(col, panel);
       PrimExpr address_bits =
           (row * panel + FloorMod(col, panel)) * element_size;
@@ -214,10 +216,10 @@ SwizzleLayout AnalyzeSwizzleLayout(const tirx::Buffer &buffer,
       PrimExpr linear = panel_id * rows * panel + element;
       Array<PrimExpr> output;
       for (size_t i = 0; i + 2 < rank; ++i)
-        output.push_back(InputPlaceholder(i));
+        output.push_back(input_vars[i]);
       output.push_back(FloorDiv(linear, cols));
       output.push_back(FloorMod(linear, cols));
-      Layout candidate(buffer->shape, output);
+      Layout candidate(buffer->shape, input_vars, output);
       if (layout->IsEqual(candidate.get()))
         return {sg, SwizzleStride::k256B, SwizzleLine::k256B, panel};
     }
