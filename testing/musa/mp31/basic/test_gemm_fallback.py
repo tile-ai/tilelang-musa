@@ -9,6 +9,52 @@ import tilelang.testing
 
 
 _TARGET = {"kind": "musa", "arch": "mp_31"}
+
+
+@tilelang.jit(target=_TARGET, pass_configs={"tl.disable_sqmma": True, "tl.disable_wmma": True})
+def _forced_fma_eager(A, B, block_M, block_N, block_K, dtype):
+    M, N, K = T.const("M N K")
+    A: T.Tensor((M, K), dtype)
+    B: T.Tensor((K, N), dtype)
+    C = T.empty((M, N), dtype)
+    with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=128) as (bx, by):
+        a = T.alloc_shared((block_M, block_K), dtype)
+        b = T.alloc_shared((block_K, block_N), dtype)
+        c = T.alloc_fragment((block_M, block_N), T.float32)
+        T.clear(c)
+        for k in T.Pipelined(T.ceildiv(K, block_K), num_stages=2):
+            T.copy(A[by * block_M, k * block_K], a)
+            T.copy(B[k * block_K, bx * block_N], b)
+            T.gemm(a, b, c)
+        T.copy(c, C[by * block_M, bx * block_N])
+    return C
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float8_e4m3fn"])
+@pytest.mark.parametrize("tile", [(128, 128, 64), (32, 32, 32), (16, 16, 16), (8, 8, 8), (4, 4, 4), (2, 2, 2)])
+def test_forced_fma_tme_pipeline(dtype, tile):
+    m = n = k = 256
+    bm, bn, bk = tile
+    compiled = _forced_fma_eager.compile(M=m, N=n, K=k, block_M=bm, block_N=bn, block_K=bk, dtype=dtype)
+    source = compiled.get_kernel_source()
+    assert "tl::sqmma_ss<" not in source and "tl::wmma_rr<" not in source
+    if min(tile[1], tile[2]) * (1 if dtype == "float8_e4m3fn" else 2) < 16:
+        assert "tl::tme_load(" not in source
+    torch_dtype = getattr(torch, dtype)
+    # Frozen develop gemm_contract tolerances; do not widen to conceal errors.
+    tolerance = {"float16": 1e-3, "bfloat16": 0.0079, "float8_e4m3fn": 0.125}[dtype]
+    a, b = [
+        torch.randn((256, 256), dtype=torch_dtype if dtype != "float8_e4m3fn" else torch.float32, device="musa").to(torch_dtype)
+        for _ in range(2)
+    ]
+    reference = a.float() @ b.float()
+    if dtype == "float8_e4m3fn":
+        reference = reference.clamp(-448, 448)
+    reference = reference.to(torch_dtype)
+    torch.testing.assert_close(compiled(a, b).float(), reference.float(), rtol=tolerance, atol=tolerance)
+
+
 _PAIRS = [
     ("float16", "float16"),
     ("bfloat16", "bfloat16"),

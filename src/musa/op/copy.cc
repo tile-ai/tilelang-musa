@@ -243,8 +243,6 @@ int SwizzleBaseAlignment(const SwizzleLayout &swizzle) {
   return std::max(256, cycle);
 }
 
-constexpr int kSQMMAMaxLeadingStrideBytes = 256;
-
 std::optional<int> GetPanelizedCols(const Buffer &shared_buffer,
                                     const LowerArgs &args) {
   if (!IsSharedBuffer(shared_buffer) || shared_buffer->shape.size() < 2) {
@@ -257,17 +255,11 @@ std::optional<int> GetPanelizedCols(const Buffer &shared_buffer,
   const int64_t *cols = as_const_int(shared_buffer->shape.back());
   ICHECK(cols != nullptr)
       << "MP31 SQMMA panelized layout requires a constant continuous extent";
-  const int element_bytes = shared_buffer->dtype.bytes();
-  ICHECK_GT(element_bytes, 0);
-  if (*cols * element_bytes <= kSQMMAMaxLeadingStrideBytes) {
-    return std::nullopt;
-  }
-  const int panel_cols = kSQMMAMaxLeadingStrideBytes / element_bytes;
+  const int panel_cols = swizzle.panel_cols;
   ICHECK_GT(panel_cols, 0);
-  ICHECK_EQ(*cols % panel_cols, 0)
-      << "MP31 SQMMA continuous extent must be divisible by its 256-byte "
-         "panel width, got cols="
-      << *cols << ", panel_cols=" << panel_cols;
+  ICHECK_EQ(*cols % panel_cols, 0);
+  if (panel_cols == *cols)
+    return std::nullopt;
   return panel_cols;
 }
 
@@ -762,11 +754,11 @@ PrimExpr MakeTmaSharedPtr(const Buffer &shared_buffer,
            "dimension";
     ICHECK(analyzer->CanProveEqual(
         FloorMod(shared_range[rank - 1]->min, panel_cols_expr), 0))
-        << "MP31 SQMMA panelized TME copy must start at a 256-byte panel "
+        << "MP31 SQMMA panelized TME copy must start at a physical panel "
            "boundary";
     ICHECK(analyzer->CanProveEqual(
         FloorMod(shared_range[rank - 1]->extent, panel_cols_expr), 0))
-        << "MP31 SQMMA panelized TME copy must cover complete 256-byte panels";
+        << "MP31 SQMMA panelized TME copy must cover complete physical panels";
 
     PrimExpr leading_index = 0;
     for (size_t i = 0; i + 2 < rank; ++i) {

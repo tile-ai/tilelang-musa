@@ -266,8 +266,15 @@ std::optional<std::array<int, 3>> SelectNativeShape(SQMMATypeClass type_class,
   for (const SQMMAShapeMN &shape : GetMNCandidates(type_class)) {
     if (tile.m % shape.m != 0 || tile.n % shape.n != 0)
       continue;
-    if (type_class == SQMMATypeClass::kTF32 &&
-        ((!a_k_major && shape.m >= 128) || (!b_k_major && shape.n >= 128))) {
+    // A multi-atom squad tile already keeps several accumulator blocks live.
+    // The largest SDK atom adds a 128-register temporary and can exhaust MCC's
+    // register class. Retain 128x128 for single-atom tiles; compose larger
+    // tiles from the next supported atom instead.
+    if (shape.m == 128 && shape.n == 128 &&
+        (tile.m > shape.m || tile.n > shape.n))
+      continue;
+    if (type_class == SQMMATypeClass::kTF32 && shape.m == 128 &&
+        (!a_k_major || !b_k_major)) {
       continue;
     }
     for (int inst_k : GetKCandidates(type_class)) {
@@ -295,6 +302,11 @@ bool SQMMA::CanImplement(const GemmNode &op, int block_size, Target target) {
                                op.transB_ ? op.k_ : op.n_))
     return false;
   auto type = GetSQMMATypeClass(op);
+  // Keep develop's MP31 TF32 block limits. Ordinary GEMM can select WMMA
+  // beyond these limits instead of constructing unsupported SQMMA tiling.
+  if (type == SQMMATypeClass::kTF32 &&
+      (op.m_ > 128 || op.n_ > 128 || op.k_ > 32))
+    return false;
   auto warps = detail::TryWarpPartition(*op.policy_.get(), op.m_, op.n_,
                                         block_size, target, true);
   if (!type || !warps)
@@ -337,6 +349,10 @@ Array<Integer> SQMMA::GetInstShape(const GemmNode &op, int block_size,
   ICHECK(type_class.has_value())
       << "Unsupported MP31 SQMMA dtype combination: A=" << op.a_->dtype
       << ", B=" << op.b_->dtype << ", C=" << op.c_->dtype;
+  ICHECK(*type_class != SQMMATypeClass::kTF32 ||
+         (op.m_ <= 128 && op.n_ <= 128 && op.k_ <= 32))
+      << "MP31 SQMMA TF32 requires block M/N <= 128 and K <= 32; "
+         "use ordinary T.gemm for WMMA fallback";
 
   const auto shape =
       SelectNativeShape(*type_class, tile, op.k_, !op.transA_, op.transB_);

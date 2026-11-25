@@ -151,7 +151,8 @@ TL_DEVICE void
 sqmma_ss(const void *a, const void *b, void *c, unsigned stride_a,
          unsigned stride_b, int a_col_major, int b_col_major, bool clear_accum,
          int a_plane_offset = 0, int b_plane_offset = 0, int a_root_rows = 0,
-         int a_root_cols = 0, int b_root_rows = 0, int b_root_cols = 0) {
+         int a_root_cols = 0, int b_root_rows = 0, int b_root_cols = 0,
+         int thread_offset = 0, int a_panel = 0, int b_panel = 0) {
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ == 310
   namespace mt = mtmusa::sqmma;
   using AElement = typename sqmma::type_traits<ATag>::element_type;
@@ -191,10 +192,17 @@ sqmma_ss(const void *a, const void *b, void *c, unsigned stride_a,
   const int b_cols = b_root_cols ? b_root_cols : stride_b;
   const int a_rows = a_root_rows ? a_root_rows : (a_col_major ? K : M);
   const int b_rows = b_root_rows ? b_root_rows : (b_col_major ? N : K);
-  const int a_panel_cols = sqmma::panel_extent(a_cols, sizeof(AStorage));
-  const int b_panel_cols = sqmma::panel_extent(b_cols, sizeof(BStorage));
+  // Explicit continuity belongs to the backing allocation. Keep the default
+  // for callers that do not supply the validated physical panel widths.
+  const int a_panel_cols =
+      a_panel ? a_panel : sqmma::panel_extent(a_cols, sizeof(AStorage));
+  const int b_panel_cols =
+      b_panel ? b_panel : sqmma::panel_extent(b_cols, sizeof(BStorage));
 
-  const int squad_id = static_cast<int>(threadIdx.x) / kSquadThreads;
+  // Manual producer/consumer regions may start after other block threads.
+  // Fragment ownership is relative to that region, not the physical block.
+  const int squad_id =
+      (static_cast<int>(threadIdx.x) - thread_offset) / kSquadThreads;
   const int squad_m = squad_id % kSquadM;
   const int squad_n = squad_id / kSquadM;
   const int squad_row = squad_m * kSquadTileM;

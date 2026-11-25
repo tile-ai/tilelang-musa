@@ -1,16 +1,136 @@
 """SQMMA addresses follow backing strides, offsets, panels and regions."""
 
+import tilelang
+
+
 import pytest
 import torch
+from tvm import tirx
 
-import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
-from tilelang.layout import Layout
+from tilelang.layout import Layout, make_sqmma_swizzled_layout
 from tilelang.musa.layout import make_mp31_sqmma_shared_ab
 from tilelang.musa.op.gemm.mp31_sqmma import _operand_storage
-from tvm import tirx
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32", "float8_e4m3fn"])
+@pytest.mark.parametrize("cols", [64, 128, 256, 512])
+@pytest.mark.parametrize("k_major", [False, True])
+def test_sqmma_shared_swizzle_preserves_byte_address_mapping(dtype, cols, k_major):
+    rows, element_bytes = 64, tvm.DataType(dtype).bits // 8
+    granule_bytes = 16 if k_major else tvm.DataType(dtype).bits * 2
+    panel_cols = min(cols, 256 // element_bytes)
+    buffer = tirx.decl_buffer((2, rows, cols), dtype, scope="shared.dyn")
+    layout = make_mp31_sqmma_shared_ab(buffer, k_major=k_major)
+    analyzer = tvm.arith.Analyzer()
+    columns = sorted({0, 7, 8, 15, 16, cols // 2 - 1, cols // 2, cols - 8, cols - 1})
+    for stage in range(2):
+        for row in (0, 1, 7, 15, 16, 31, 32, 63):
+            for col in columns:
+                # Original hardware byte-address formula, independently of
+                # the new element-unit expression used by the layout builder.
+                panel, inner_col = divmod(col, panel_cols)
+                address = (row * panel_cols + inner_col) * element_bytes
+                line, line_offset = divmod(address, 256)
+                base_line = (stage * rows * cols + panel * rows * panel_cols) * element_bytes // 256
+                cycle_line = (line + base_line) % (256 // granule_bytes)
+                granule, inner_byte = divmod(line_offset, granule_bytes)
+                expected = stage * rows * cols + panel * rows * panel_cols
+                expected += (line * 256 + (granule ^ cycle_line) * granule_bytes + inner_byte) // element_bytes
+                indices = layout.map_forward_index([stage, row, col])
+                actual = analyzer.simplify(indices[0] * rows * cols + indices[1] * cols + indices[2])
+                assert int(actual) == expected, (stage, row, col)
+
+
+@pytest.mark.parametrize("continuity", [None, 64])
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_explicit_async_scalar_copy_into_panelized_sqmma_layout(continuity):
+    @T.prim_func
+    def program(src: T.Tensor((64, 256), T.bfloat16), dst: T.Tensor((64, 256), T.bfloat16)):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared((64, 256), T.bfloat16)
+            T.annotate_layout(
+                {
+                    shared: make_mp31_sqmma_shared_ab(shared)
+                    if continuity is None
+                    else make_sqmma_swizzled_layout(shared, continuity=continuity)
+                }
+            )
+            tx = T.get_thread_binding()
+            desc = T.make_robust_desc(T.address_of(src[0, 8]), (64 * 256 - 16) * 2)
+            for r in T.serial(4):
+                for u in T.serial(4):
+                    for v in T.vectorized(8):
+                        T.async_copy(
+                            src[r * 16 + tx // 8, u * 64 + tx % 8 * 8 + v],
+                            shared[r * 16 + tx // 8, u * 64 + tx % 8 * 8 + v],
+                            src_robust_desc=desc,
+                        )
+            T.ptx_wait_group(0)
+            T.sync_threads()
+            T.copy(shared, dst, prefer_instruction="sync")
+
+    kernel = tilelang.compile(
+        program, target="musa", out_idx=[1], execution_backend="tvm_ffi", pass_configs={"tl.disable_thread_storage_sync": True}
+    )
+    source = kernel.get_kernel_source()
+    assert "tl::cp_async_gs_robust<16>" in source
+    assert source.count("tl::cp_async_wait<0>()") == 1
+    assert "tl::robust_load<" not in source
+    values = ((torch.arange(64 * 256) % 257) - 128).to(torch.bfloat16).reshape(64, 256)
+    expected = values.clone()
+    expected.reshape(-1)[:8] = 0
+    expected.reshape(-1)[-8:] = 0
+    torch.testing.assert_close(kernel(values.to("musa")).cpu(), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("phase", [0, 1024])
+@pytest.mark.parametrize("contiguous", [True, False])
+def test_explicit_async_copy_swizzle_phase_quotient(phase, contiguous):
+    # Physical permutation from FMHA's ordered K_shared reannotation. Its XOR
+    # phase contains (thread * 8 + lane + phase) % 2048 // 256: every aligned
+    # eight-element packet has a constant phase, including at cycle boundaries.
+    lane_stride = 1 if contiguous else 2
+
+    @T.prim_func
+    def program(src: T.Tensor((8192,), T.float16), dst: T.Tensor((8192,), T.float16)):
+        with T.Kernel(1, threads=256):
+            shared = T.alloc_shared((8192,), T.float16)
+            tx = T.get_thread_binding()
+            desc = T.make_robust_desc(T.address_of(src[0]), 8192 * 2)
+            for i in T.serial(4):
+                for v in T.vectorized(8):
+                    offset = (tx % 16 // 8 * 32 + i * 8 + tx // 32) * 128
+                    offset += ((tx % 32 // 16 * 4 + tx % 8 // 2) ^ ((tx * 8 + v + phase) % 2048 // 256)) * 16
+                    offset += tx % 2 * 8 + v * lane_stride
+                    T.async_copy(src[tx * 32 + i * 8 + v], shared[offset], src_robust_desc=desc)
+            T.ptx_wait_group(0)
+            T.sync_threads()
+            T.copy(shared, dst, prefer_instruction="sync")
+
+    if not contiguous:
+        with pytest.raises(tvm.error.InternalError, match="eligible global-to-shared vectorized copy"):
+            tilelang.compile(program, target="musa", out_idx=[1])
+        return
+    kernel = tilelang.compile(program, target="musa", out_idx=[1])
+    assert "tl::cp_async_gs_robust<16>" in kernel.get_kernel_source()
+    values = (torch.arange(8192) % 257).to(torch.float16)
+    expected = torch.empty_like(values)
+    seen = set()
+    for tx in range(256):
+        for i in range(4):
+            for v in range(8):
+                offset = (tx % 16 // 8 * 32 + i * 8 + tx // 32) * 128
+                offset += ((tx % 32 // 16 * 4 + tx % 8 // 2) ^ ((tx * 8 + v + phase) % 2048 // 256)) * 16
+                offset += tx % 2 * 8 + v
+                expected[offset] = values[tx * 32 + i * 8 + v]
+                seen.add(offset)
+    assert len(seen) == 8192
+    torch.testing.assert_close(kernel(values.to("musa")).cpu(), expected, rtol=0, atol=0)
 
 
 def _panel_kernel(dtype, operand, panel, ordered=True, rows=64, cols=128, row_offset=0, col_offset=0, explicit=False):
@@ -49,6 +169,7 @@ def _check_panel(dtype, operand, panel, ordered, backend, rows=64, cols=128, row
         out_idx=[2],
         pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
     )
+    assert "tl::sqmma_ss<" in kernel.get_kernel_source()
     result = kernel(values.to("musa"), identity.to("musa"))
     torch.musa.synchronize()
     begin = col_offset + panel * 64
@@ -150,11 +271,11 @@ def test_storage_metadata_uses_real_leading_stride_and_origin():
     base = tirx.decl_buffer((64, 128), "bfloat16", scope="shared.dyn")
     alias = T.alias_buffer(base, (2, 64, 64), (64, 128, 1))
     region = tirx.BufferRegion(alias, [tvm.ir.Range(1, 1), tvm.ir.Range(0, 64), tvm.ir.Range(0, 64)])
-    storage, leading, origin, rows, cols = _operand_storage(region, {base: make_mp31_sqmma_shared_ab(base)}, True, 64)
+    storage, leading, origin, rows, cols, panel = _operand_storage(region, {base: make_mp31_sqmma_shared_ab(base)}, True, 64)
     assert storage.data.same_as(base.data)
     assert tuple(map(int, storage.shape)) == (8192,)
     assert int(storage.elem_offset) == 0
-    assert (leading, int(origin), rows, cols) == (128, 64, 64, 128)
+    assert (leading, int(origin), rows, cols, panel) == (128, 64, 64, 128, 128)
 
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)
@@ -176,3 +297,115 @@ def test_unsupported_descriptor_geometry_is_rejected(kind):
     layout = Layout(base.shape, lambda i, j: (i, j)) if kind == "layout" else make_mp31_sqmma_shared_ab(base)
     with pytest.raises(ValueError):
         _operand_storage(region, {base: layout}, True, 64)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("regions,width", [(False, 64), (True, 64), (True, 256)])
+def test_chained_gemms_reannotate_backing_or_regions(regions, width):
+    @T.prim_func
+    def program(
+        Q: T.Tensor((64, width), T.bfloat16),
+        K: T.Tensor((64, width), T.bfloat16),
+        V: T.Tensor((64, width), T.bfloat16),
+        O: T.Tensor((64, width), T.bfloat16),
+    ):
+        with T.Kernel(1, threads=128):
+            query = T.alloc_shared((64, width), T.bfloat16)
+            backing = T.alloc_shared((2, 64, width) if regions else (64, width), T.bfloat16)
+            scores = T.alloc_shared((64, 64), T.bfloat16)
+            first = T.alloc_fragment((64, 64), T.float32)
+            second = T.alloc_fragment((64, width), T.float32)
+            T.clear(first)
+            T.clear(second)
+            T.annotate_layout(
+                {
+                    backing[0, :, :] if regions else backing: make_mp31_sqmma_shared_ab(
+                        backing[0, :, :] if regions else backing, k_major=True
+                    )
+                },
+                allow_reannotation=True,
+                allow_buffer_region=regions,
+            )
+            T.copy(Q, query)
+            T.copy(K, backing[0, :, :] if regions else backing)
+            T.gemm(query, backing[0, :, :] if regions else backing, first, transpose_B=True)
+            T.copy(first, scores)
+            T.annotate_layout(
+                {
+                    backing[1, :, :] if regions else backing: make_mp31_sqmma_shared_ab(
+                        backing[1, :, :] if regions else backing, k_major=False
+                    )
+                },
+                allow_reannotation=True,
+                allow_buffer_region=regions,
+            )
+            T.copy(V, backing[1, :, :] if regions else backing)
+            T.gemm(scores, backing[1, :, :] if regions else backing, second)
+            T.copy(second, O)
+
+    kernel = tilelang.compile(
+        program,
+        target="musa",
+        out_idx=[3],
+        pass_configs={tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True, tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
+    )
+    # Isolate alias/reannotation from intermediate BF16 rounding ties. With
+    # values in {-1/4, 0, 1/4}, all first-stage sums (width <= 256) are exactly
+    # representable in BF16; both FP32 accumulations are exact dyadic sums.
+    generator = torch.Generator().manual_seed(20261022)
+    values = [(torch.randint(-1, 2, (64, width), generator=generator).float() * 0.25).bfloat16() for _ in range(3)]
+    expected = ((values[0].float() @ values[1].float().T).bfloat16().float() @ values[2].float()).bfloat16()
+    torch.testing.assert_close(kernel(*(value.to("musa") for value in values)).cpu(), expected, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_gemm_with_buffer_slices_and_let_bound_offset():
+    @T.prim_func
+    def program(A: T.Tensor((1024, 1024), T.float16), B: T.Tensor((1024, 1024), T.float16), C: T.Tensor((1024, 1024), T.float16)):
+        with T.Kernel(8, 8, threads=128) as (bx, by):
+            sa = T.alloc_shared((128, 32), T.float16)
+            sb = T.alloc_shared((128, 32), T.float16)
+            acc = T.alloc_fragment((128, 128), T.float32)
+            T.clear(acc)
+            a_view = sa[:128, :32]
+            acc_view = acc[:128, :32]
+            T.clear(acc_view)
+            for k in T.Pipelined(32, num_stages=0):
+                offset = T.int32()
+                T.let(offset, k * 32)
+                T.copy(A[by * 128, offset], a_view)
+                T.copy(B[bx * 128, k * 32], sb[:128, :32])
+                T.gemm(a_view, sb, acc, transpose_B=True)
+            T.copy(acc, C[by * 128, bx * 128])
+
+    kernel = tilelang.compile(program, target="musa", out_idx=[2])
+    # The original only ran once; use bounded exact input and check every tile.
+    values = [torch.randint(-2, 3, (1024, 1024)).half() for _ in range(2)]
+    expected = (values[0].float() @ values[1].float().T).half()
+    assert torch.equal(kernel(*(value.to("musa") for value in values)).cpu(), expected)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_fp8_transposed_operand_uses_logical_mn_coordinates():
+    @T.prim_func
+    def program(A: T.Tensor((32, 256), T.float8_e4m3fn), B: T.Tensor((32, 64), T.float8_e4m3fn), C: T.Tensor((256, 64), T.float32)):
+        with T.Kernel(1, threads=128):
+            sa = T.alloc_shared((32, 256), T.float8_e4m3fn)
+            sb = T.alloc_shared((32, 64), T.float8_e4m3fn)
+            acc = T.alloc_fragment((256, 64), T.float32)
+            T.copy(A, sa)
+            T.copy(B, sb)
+            T.gemm(sa, sb, acc, transpose_A=True, clear_accum=True)
+            T.copy(acc, C)
+
+    # Current SQMMA retains the physical backing layout and encodes transpose
+    # in its descriptor call, instead of the removed transposed-layout helper.
+    kernel = tilelang.compile(
+        program,
+        target="musa",
+        out_idx=[2],
+        pass_configs={tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True, tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
+    )
+    values = [torch.randint(-2, 3, shape).to(torch.float8_e4m3fn) for shape in ((32, 256), (32, 64))]
+    expected = values[0].float().T @ values[1].float()
+    assert torch.equal(kernel(*(value.to("musa") for value in values)).cpu(), expected)

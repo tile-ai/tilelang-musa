@@ -19,6 +19,7 @@ from tilelang.musa.transform.fragment_vectorize import (
     MarkScalarFragmentLoops,
     disable_fragment_vectorize,
 )
+from tilelang.musa.transform.legacy_sqmma_layout import ResolveLegacySQMMALayouts
 from tilelang.musa.transform.legalize_fp4 import LegalizeFP4MemoryAccess
 from tilelang.musa.transform.legalize_tf32 import LegalizeTF32Constants
 from tilelang.musa.transform.random_scope import PreserveRandomScopes
@@ -68,6 +69,7 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.InjectSoftwarePipeline()(mod)
     mod = tilelang.transform.Simplify()(mod)
 
+    mod = ResolveLegacySQMMALayouts(mod)
     mod = tilelang.transform.LayoutInference()(mod)
     mod = tilelang.transform.ReducerPlanAndMaterialize()(mod)
     LayoutVisual(mod)

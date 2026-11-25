@@ -4,9 +4,180 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang import tvm
+from tilelang.transform import simplify_prim_func
+from tilelang.transform.simplify import apply_simplify
 
 
 _TARGET = {"kind": "musa", "arch": "mp_31"}
+
+
+@tilelang.jit(target="musa")
+def _simt_fma_relu(A, B, block_M, block_N, block_K):
+    M, N, K = T.const("M N K")
+    A: T.Tensor((M, K), T.float16)
+    B: T.Tensor((K, N), T.float16)
+    C = T.empty((M, N), T.float16)
+    threads_m, threads_n = block_M // 8, block_N // 8
+    with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads_m * threads_n) as (bx, by):
+        a = T.alloc_shared((block_M, block_K), T.float16)
+        b = T.alloc_shared((block_K, block_N), T.float16)
+        c = T.alloc_local((8, 8), T.float32)
+        tid = T.get_thread_binding()
+        lane_m, lane_n = tid % threads_m, tid // threads_m
+        T.clear(c)
+        for ko in T.Pipelined(T.ceildiv(K, block_K), num_stages=2):
+            T.copy(A[by * block_M, ko * block_K], a)
+            T.copy(B[ko * block_K, bx * block_N], b)
+            for kk in T.serial(T.min(block_K, K - ko * block_K)):
+                for i in T.serial(8):
+                    av = T.cast(a[lane_m * 8 + i, kk], T.float32)
+                    for j in T.serial(8):
+                        bv = T.cast(b[kk, lane_n * 8 + j], T.float32)
+                        c[i, j] += av * bv
+        for i, j in T.grid(8, 8):
+            row, col = by * block_M + lane_m * 8 + i, bx * block_N + lane_n * 8 + j
+            if row < M and col < N:
+                C[row, col] = T.max(c[i, j], T.float32(0))
+    return C
+
+
+@tilelang.testing.requires_musa
+def test_handwritten_simt_fma_relu():
+    compiled = _simt_fma_relu.compile(M=1024, N=1024, K=1024, block_M=128, block_N=128, block_K=32)
+    a, b = [torch.randn((1024, 1024), device="musa", dtype=torch.float16) for _ in range(2)]
+    torch.testing.assert_close(compiled(a, b), torch.relu(a @ b), rtol=1e-2, atol=1e-2)
+
+
+@simplify_prim_func
+def _handwritten_simt_matmul(m, n, k, dtype, out_dtype, accum_dtype):
+    micro_k = 128 // tvm.DataType(dtype).bits
+    use_dp4a = dtype == "int8" and accum_dtype == "int32"
+
+    @T.prim_func
+    def main(A: T.Tensor((m, k), dtype), B: T.Tensor((n, k), dtype), C: T.Tensor((m, n), out_dtype)):
+        with T.Kernel(T.ceildiv(n, 128), T.ceildiv(m, 128), threads=256) as (bx, by):
+            a = T.alloc_shared((128, 16), dtype, scope="shared")
+            b = T.alloc_shared((128, 16), dtype, scope="shared")
+            al = T.alloc_local((8, micro_k), dtype)
+            bl = T.alloc_local((8, micro_k), dtype)
+            c = T.alloc_local((64,), accum_dtype)
+            tid = T.get_thread_binding()
+            warp_m, warp_n = tid % 16, tid // 16
+            T.clear(c)
+            for ko in T.serial(k // 16):
+                for i, j in T.Parallel(128, 16):
+                    a[i, j] = A[by * 128 + i, ko * 16 + j]
+                for i, j in T.Parallel(128, 16):
+                    b[i, j] = B[bx * 128 + i, ko * 16 + j]
+                for ki in T.serial(16 // micro_k):
+                    for i in T.serial(8):
+                        for v in T.vectorized(micro_k):
+                            al[i, v] = a[warp_m * 8 + i, ki * micro_k + v]
+                    for i in T.serial(8):
+                        for v in T.vectorized(micro_k):
+                            bl[i, v] = b[warp_n * 8 + i, ki * micro_k + v]
+                    for i, j in T.grid(8, 8):
+                        for mk in T.serial(micro_k // 4):
+                            if use_dp4a:
+                                T.dp4a(al[i, mk * 4], bl[j, mk * 4], c[i * 8 + j])
+                            else:
+                                for v in T.serial(4):
+                                    c[i * 8 + j] += al[i, mk * 4 + v] * bl[j, mk * 4 + v]
+            for i, j in T.grid(8, 8):
+                C[by * 128 + warp_m * 8 + i, bx * 128 + warp_n * 8 + j] = c[i * 8 + j]
+
+    return main
+
+
+def _check_handwritten_simt_matmul(m, n, k, dtype, out_dtype, accum_dtype):
+    compiled = tilelang.compile(_handwritten_simt_matmul(m, n, k, dtype, out_dtype, accum_dtype), target="musa", out_idx=[2])
+    assert compiled.get_kernel_source()
+    if dtype == "int8":
+        a, b = [torch.randint(-128, 127, shape, device="musa", dtype=torch.int8) for shape in ((m, k), (n, k))]
+    else:
+        a, b = [torch.rand(shape, device="musa", dtype=getattr(torch, dtype)) for shape in ((m, k), (n, k))]
+    actual = compiled(a, b)
+    assert compiled.get_profiler().do_bench() is not None
+    reference = (a.float() @ b.T.float()).to(getattr(torch, out_dtype))
+    torch.testing.assert_close(actual, reference, rtol=1e-2, atol=1e-2)
+
+
+@tilelang.testing.requires_musa
+def test_handwritten_simt_matmul_half():
+    _check_handwritten_simt_matmul(128, 128, 128, "float16", "float16", "float32")
+    _check_handwritten_simt_matmul(128, 256, 256, "float16", "float32", "float32")
+
+
+@tilelang.testing.requires_musa
+def test_handwritten_simt_matmul_dp4a():
+    _check_handwritten_simt_matmul(128, 256, 256, "int8", "int32", "int32")
+
+
+def _handwritten_simt_gemv(dtype, out_dtype, accum_dtype):
+    micro_k = 128 // tvm.DataType(dtype).bits
+    block_k = 32 * micro_k
+    use_dp4a = dtype == "int8" and accum_dtype == "int32"
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((1, 1024), dtype),
+        B: T.Tensor((1024, 1024), dtype),
+        Bias: T.Tensor((1024,), out_dtype),
+        C: T.Tensor((1, 1024), out_dtype),
+    ):
+        with T.Kernel(256, 1, threads=(32, 4)) as (bx, by):
+            a = T.alloc_local((micro_k,), dtype)
+            b = T.alloc_local((micro_k,), dtype)
+            accum = T.alloc_local((1,), accum_dtype)
+            reduced = T.alloc_local((1,), accum_dtype)
+            kr, ni = T.get_thread_binding(0), T.get_thread_binding(1)
+            T.clear(accum)
+            for ko in T.serial(T.ceildiv(1024, block_k)):
+                for v in T.vectorized(micro_k):
+                    a[v] = A[by, ko * block_k + kr * micro_k + v]
+                for v in T.vectorized(micro_k):
+                    b[v] = B[bx * 4 + ni, ko * block_k + kr * micro_k + v]
+                if use_dp4a:
+                    for ki in T.serial(micro_k // 4):
+                        T.dp4a(a[ki * 4], b[ki * 4], accum[0])
+                else:
+                    for ki in T.serial(micro_k):
+                        accum[0] += a[ki].astype(accum_dtype) * b[ki].astype(accum_dtype)
+            with T.attr(
+                T.comm_reducer(lambda x, y: x + y, [T.cast(0, accum_dtype)]),
+                "reduce_scope",
+                T.reinterpret(T.uint64(0), dtype="handle"),
+            ):
+                T.evaluate(T.tvm_thread_allreduce(T.uint32(1), accum[0], True, reduced[0], kr, dtype="handle"))
+            if kr == 0:
+                C[by, bx * 4 + ni] = reduced[0]
+
+    return apply_simplify(main)
+
+
+def _check_handwritten_simt_gemv(dtype, out_dtype, accum_dtype):
+    compiled = tilelang.compile(_handwritten_simt_gemv(dtype, out_dtype, accum_dtype), target="musa")
+    torch_dtype = getattr(torch, dtype)
+    if dtype == "int8":
+        a, b = [torch.randint(-128, 128, shape, dtype=torch.int8).to("musa") for shape in ((1, 1024), (1024, 1024))]
+    elif dtype.startswith("float8"):
+        a, b = [torch.randn(shape).to(torch_dtype).to("musa") for shape in ((1, 1024), (1024, 1024))]
+    else:
+        a, b = [torch.randn(shape).to(torch_dtype).to("musa") - 0.5 for shape in ((1, 1024), (1024, 1024))]
+    c = torch.zeros((1, 1024), device="musa", dtype=getattr(torch, out_dtype))
+    # apply_simplify removes the unused bias before compilation. Preserve the
+    # resulting three-argument signature, not an adapter-side argument filter.
+    assert len(compiled.prim_func.params) == 3
+    compiled(a, b, c)
+    reference = (a.float() @ b.T.float()).to(getattr(torch, out_dtype))
+    tilelang.testing.torch_assert_close(c, reference, rtol=1e-2, atol=1e-2)
+
+
+@tilelang.testing.requires_musa
+def test_handwritten_simt_gemv_half_and_dp4a():
+    _check_handwritten_simt_gemv("float16", "float16", "float16")
+    _check_handwritten_simt_gemv("int8", "int32", "int32")
 
 
 def _kernel(m=16, n=16, k=16, threads=128, transpose_a=False, transpose_b=False, clear=True, offset=0):

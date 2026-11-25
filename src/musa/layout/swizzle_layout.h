@@ -32,6 +32,8 @@ struct SwizzleLayout {
   SwizzleGranularity swizzle_granularity;
   SwizzleStride swizzle_stride;
   SwizzleLine swizzle_line;
+  // Zero preserves the canonical min(row width, 256 bytes) panel.
+  int panel_cols = 0;
 };
 
 // Swizzle the final two dimensions of a row-major buffer. MP31 SQMMA operands

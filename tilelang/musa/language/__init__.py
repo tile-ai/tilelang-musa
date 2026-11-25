@@ -46,7 +46,10 @@ from tilelang.language.math_intrinsics import (  # noqa: F401
     ieee_sub,
 )
 
+from .annotations import annotate_layout  # noqa: F401
+from .gemm_op import gemm, wait_wgmma, warpgroup_commit_batch, warpgroup_wait, lma_wait  # noqa: F401
 from .kernel import Kernel  # noqa: F401
+from .warpgroup import WarpSpecialize, ws  # noqa: F401
 from .cast_op import cast  # noqa: F401
 from .loop import Unroll, unroll  # noqa: F401
 from .math_intrinsics import fma4  # noqa: F401
@@ -74,9 +77,17 @@ from .distributed import *  # noqa: F401,F403
 from .distributed import __all__ as _DISTRIBUTED_ALL
 
 _MUSA_API_ALL = (
+    "annotate_layout",
     "annotate_l2_hit_ratio",
     "annotate_min_blocks_per_sm",
     "Kernel",
+    "WarpSpecialize",
+    "ws",
+    "gemm",
+    "wait_wgmma",
+    "warpgroup_commit_batch",
+    "warpgroup_wait",
+    "lma_wait",
     "cast",
     "Unroll",
     "unroll",

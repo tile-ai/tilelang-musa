@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from math import prod
 
+from tvm import DataType, arith, tirx
+from tvm.ir import Range
+from tvm.target import Target
+
 from tilelang import _ffi_api
 from tilelang import language as T
 from tilelang.musa.layout import make_mp31_sqmma_fragment_c, make_mp31_sqmma_shared_ab
 from tilelang.tileop.gemm.gemm_base import GemmBase
 from tilelang.transform.simplify import _Simplify
 from tilelang.utils.language import retrieve_stride
-from tvm import DataType, arith, tirx
-from tvm.ir import Range
-from tvm.target import Target
-
 
 GEMM_INST_SQMMA = "musa.sqmma"
 
@@ -70,8 +70,9 @@ def _operand_storage(region, layout_map, k_major, instruction_contiguous):
     expected_strides = [prod(int(dim) for dim in backing.shape[axis + 1 :]) for axis in range(len(backing.shape))]
     if any(int(stride) != expected for stride, expected in zip(compact, expected_strides)):
         raise ValueError("SQMMA backing storage must be compact; express pitched operands with alias_buffer")
-    expected_layout = make_mp31_sqmma_shared_ab(backing, k_major=k_major)
-    if not layout_map[backing].is_equal(expected_layout):
+    # One validated physical-panel description is shared with TME lowering.
+    panel = int(_ffi_api.musa_sqmma_layout_panel(backing, layout_map[backing], bool(k_major)))
+    if panel == 0:
         raise ValueError("SQMMA operand layout is incompatible with its MP31 descriptor swizzle")
     strides = [int(stride) for stride in retrieve_stride(buffer)]
     if strides[-1] != 1 or strides[-2] <= 0:
@@ -79,7 +80,6 @@ def _operand_storage(region, layout_map, k_major, instruction_contiguous):
     rows, cols = map(int, backing.shape[-2:])
     element_bits = DataType(buffer.dtype).bits
     element_bytes = element_bits // 8
-    panel = min(cols, 256 // element_bytes)
     leading = strides[-2]
     if panel != cols:
         if leading % cols:
@@ -105,7 +105,7 @@ def _operand_storage(region, layout_map, k_major, instruction_contiguous):
     storage = tirx.decl_buffer(
         (prod(int(dim) for dim in backing.shape),), buffer.dtype, name=buffer.name + "_storage", data=buffer.data, scope=buffer.scope()
     )
-    return storage, leading, origin, rows, cols
+    return storage, leading, origin, rows, cols, panel
 
 
 class GemmMP31SQMMA(GemmBase):
@@ -186,10 +186,10 @@ class GemmMP31SQMMA(GemmBase):
         A_region = self.ARegion
         B_region = self.BRegion
         C_region = self.CRegion
-        A_buffer, a_stride, a_plane_offset, a_rows, a_cols = _operand_storage(
+        A_buffer, a_stride, a_plane_offset, a_rows, a_cols, a_panel = _operand_storage(
             A_region, layout_map, not bool(self.trans_A), inst_m if self.trans_A else inst_k
         )
-        B_buffer, b_stride, b_plane_offset, b_rows, b_cols = _operand_storage(
+        B_buffer, b_stride, b_plane_offset, b_rows, b_cols, b_panel = _operand_storage(
             B_region, layout_map, bool(self.trans_B), inst_k if self.trans_B else inst_n
         )
 
@@ -212,6 +212,9 @@ class GemmMP31SQMMA(GemmBase):
                 a_cols,
                 b_rows,
                 b_cols,
+                thread_bounds.min,
+                a_panel,
+                b_panel,
             )
 
         return _Simplify(_gemm_ss, inline_let=True)

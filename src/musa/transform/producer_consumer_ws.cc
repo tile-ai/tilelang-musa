@@ -39,6 +39,7 @@
 #include "musa/layout/swizzle_layout.h"
 #include "musa/op/builtin.h"
 #include "musa/op/copy.h"
+#include "musa/op/gemm/mp31_wmma.h"
 #include "op/copy.h"
 #include "op/fill.h"
 #include "op/gemm.h"
@@ -744,10 +745,58 @@ static bool IsProducerMovableLoopPrefixStmt(const Stmt &stmt, Target target) {
   return has_allowed_work && !has_disallowed;
 }
 
+// Match develop's MP31 WMMA staging exclusions. These configurations are not
+// stable with independent TME producers; leave both operands on the consumer
+// path and use the existing non-WS fallback if no other producer remains.
+static VarSet CollectUnsafeWmmaTmeDestinations(const Array<Stmt> &stmts,
+                                               Target target,
+                                               PrimExpr thread_extent,
+                                               int num_stages) {
+  VarSet buffers;
+  const auto *threads = as_const_int(thread_extent);
+  if (!TargetIsMP31(target) || !threads || num_stages < 2) {
+    return buffers;
+  }
+  for (const Stmt &stmt : stmts) {
+    PostOrderVisit(stmt, [&](const ObjectRef &node) {
+      const auto *call = node.as<CallNode>();
+      if (!call) {
+        return;
+      }
+      auto tile_op = ParseOperator(GetRef<Call>(call));
+      const auto *gemm = tile_op.as<GemmNode>();
+      if (!gemm || !IsSharedBuffer(gemm->a_) || !IsSharedBuffer(gemm->b_) ||
+          !IsFragmentBuffer(gemm->c_) || gemm->transA_ != gemm->transB_) {
+        return;
+      }
+      if (!musa::mp31::WMMA::IsInstruction(
+              gemm->GetGemmInstructionKey(*threads, target))) {
+        return;
+      }
+      const bool small_tile = *threads == 32 && gemm->m_ == 16 &&
+                              gemm->n_ == 8 &&
+                              (gemm->k_ == 8 || gemm->k_ == 16);
+      const bool tf32_multi_warp = *threads == 128 &&
+                                   (gemm->a_->dtype.is_tfloat32() ||
+                                    gemm->a_->dtype == DataType::Float(32)) &&
+                                   (gemm->b_->dtype.is_tfloat32() ||
+                                    gemm->b_->dtype == DataType::Float(32)) &&
+                                   gemm->c_->dtype == DataType::Float(32);
+      if (small_tile || tf32_multi_warp) {
+        buffers.insert(gemm->a_->data);
+        buffers.insert(gemm->b_->data);
+      }
+    });
+  }
+  return buffers;
+}
+
 /// Classify a tile-op copy as TMA load producer, cp.async producer, or
 /// consumer using coarse pre-layout checks.
-static TileStmtKind ClassifyCopy(const CopyNode *copy, Target target) {
-  if (copy == nullptr) {
+static TileStmtKind ClassifyCopy(const CopyNode *copy, Target target,
+                                 const VarSet *unsafe_destinations = nullptr) {
+  if (copy == nullptr ||
+      (unsafe_destinations && unsafe_destinations->count(copy->dst->data))) {
     return TileStmtKind::kConsumer;
   }
 
@@ -763,14 +812,15 @@ static TileStmtKind ClassifyCopy(const CopyNode *copy, Target target) {
 }
 
 /// Classify a single statement in the pipeline loop body.
-TileStmtKind ClassifyStmt(const Stmt &stmt, Target target) {
+TileStmtKind ClassifyStmt(const Stmt &stmt, Target target,
+                          const VarSet *unsafe_destinations = nullptr) {
   // Tile-op Calls: classify directly via CopyNode checks.
   if (auto *eval = stmt.as<EvaluateNode>()) {
     if (auto *call = eval->value.as<CallNode>()) {
       auto tile_op = ParseOperator(GetRef<Call>(call));
       if (tile_op.defined()) {
         if (auto *copy = tile_op.as<CopyNode>()) {
-          return ClassifyCopy(copy, target);
+          return ClassifyCopy(copy, target, unsafe_destinations);
         }
         // Im2Col lowers to tma_load_im2col on Hopper — treat as TMA
         // producer so it goes to the producer warp group.
@@ -1404,11 +1454,13 @@ private:
     FlattenSeqStmt(loop_body, &flat_stmts);
 
     // Classify statements into producer (TMA/SIMT copy) and consumer.
+    VarSet unsafe_destinations = CollectUnsafeWmmaTmeDestinations(
+        flat_stmts, target_, thread_iv_->dom->extent, num_stages);
     std::vector<TileStmtKind> kinds;
     int num_tma = 0;
     int num_simt = 0;
     for (const Stmt &s : flat_stmts) {
-      auto k = ClassifyStmt(s, target_);
+      auto k = ClassifyStmt(s, target_, &unsafe_destinations);
       kinds.push_back(k);
       if (k == TileStmtKind::kTmaProducer)
         ++num_tma;

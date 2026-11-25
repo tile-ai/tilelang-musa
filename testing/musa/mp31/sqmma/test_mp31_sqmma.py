@@ -1,10 +1,283 @@
 import torch
 import pytest
+from itertools import product
+import re
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.layout import Layout
+from tilelang.musa.layout import make_mp31_sqmma_shared_ab
+from tilelang.env import CacheState
+from tvm import tirx
 
-tilelang.disable_cache()
+
+@pytest.fixture(autouse=True)
+def _restore_sqmma_cache_state():
+    enabled = CacheState.is_enabled()
+    tilelang.disable_cache()
+    try:
+        yield
+    finally:
+        if enabled:
+            tilelang.enable_cache()
+        else:
+            tilelang.disable_cache()
+
+
+def _pipeline_contract_cases():
+    shapes = ((16, 64), (32, 32), (32, 64), (32, 128), (64, 16), (64, 32), (64, 64), (64, 128), (128, 32), (128, 64), (128, 128))
+    tf32_shapes = ((16, 64), (32, 32), (32, 64), (64, 16), (64, 32), (64, 64), (128, 64), (128, 128))
+    cases = []
+    for group, dtypes, mn_shapes, ks in (
+        ("fp16", ("float16", "bfloat16"), shapes, (16, 32, 64)),
+        ("fp8", ("float8_e4m3fn",), shapes, (32, 64, 128)),
+        ("tf32", ("float32",), tf32_shapes, (8, 16, 32)),
+    ):
+        blocks = [(m, n, k) for (m, n), k in product(mn_shapes, ks)]
+        for index, (dtype, tile, stages, transpose, disable) in enumerate(product(dtypes, blocks, (0, 2), (False, True), (False, True))):
+            cases.append(pytest.param(group, dtype, 256, tile, 128, stages, transpose, transpose, disable, id=f"{group}-{index}"))
+    blocks_threads = ((256, 256, 32, 128), (256, 256, 32, 256), (64, 64, 32, 128), (64, 64, 32, 256))
+    for index, (dtype, shape, stages, (ta, tb), disable) in enumerate(
+        product(
+            ("float8_e4m3fn", "float16", "bfloat16", "float32"),
+            blocks_threads,
+            (0, 2),
+            ((False, False), (False, True), (True, False), (True, True)),
+            (False, True),
+        )
+    ):
+        cases.append(pytest.param("multi", dtype, 512, shape[:3], shape[3], stages, ta, tb, disable, id=f"multi-{index}"))
+    assert len(cases) == 1240
+    return cases
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("group,dtype,size,tile,threads,stages,ta,tb,disable", _pipeline_contract_cases())
+def test_sqmma_pipeline_contract_matrix(group, dtype, size, tile, threads, stages, ta, tb, disable):
+    from testing.musa.mp31.basic.test_gemm_select import _adapter_gemm
+
+    kernel_dtype = T.tfloat32 if dtype == "float32" else dtype
+    program = _adapter_gemm(size, size, size, *tile, ta, tb, kernel_dtype, dtype, "float32", stages, threads)
+    compiled = tilelang.compile(
+        program,
+        out_idx=-1,
+        target={"kind": "musa", "arch": "mp_31"},
+        execution_backend="cython",
+        pass_configs={"tl.disable_warp_specialized": disable, "tl.disable_tma_lower": disable},
+    )
+    params = [match.group(1).split(",") for match in re.finditer(r"tl::sqmma_ss<([^>]*)>", compiled.get_kernel_source())]
+    if group == "fp16" and tile[:2] == (128, 128):
+        # Keep the largest native atom available when it is the complete squad tile.
+        assert any([int(value) for value in values[5:7]] == [128, 128] for values in params)
+    elif group == "multi" and tile[:2] == (256, 256) and dtype != "float32":
+        assert params
+        assert all(int(values[5]) * int(values[6]) <= 128 * 64 for values in params)
+    torch_dtype = getattr(torch, dtype)
+    shapes = ((size, size), (size, size))
+    # Frozen inputs were first sampled as FP16, including the TF32 matrices.
+    a, b = [torch.randn(shape, device="musa", dtype=torch.float16).to(torch_dtype) for shape in shapes]
+    reference = (a.T if ta else a).float() @ (b.T if tb else b).float()
+    if dtype.startswith("float8"):
+        reference = reference.clamp(-448, 448)
+    reference = reference.to(torch_dtype)
+    tolerance = {
+        "float16": (1e-3, 1e-3),
+        "bfloat16": (0.0079, 0.0079),
+        "float8_e4m3fn": (0.125, 0.125),
+        "float32": (1e-4, 1e-4) if group == "multi" else (1e-5, 3e-5),
+    }[dtype]
+    actual = compiled(a, b)
+    # Keep the original reference and tolerances; compare on CPU so the check
+    # does not exercise torch_musa's isclose/scalar-multiply fallback itself.
+    torch.testing.assert_close(actual.cpu().float(), reference.cpu().float(), rtol=tolerance[0], atol=tolerance[1])
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize(
+    "case", ["transposed-multi-f16", "transposed-multi-bf16", "transposed-single", "tf32-multi-256", "tf32-multi-k128", "tf32-basic"]
+)
+def test_sqmma_instruction_selection_contract(case):
+    from testing.musa.mp31.basic.test_gemm_select import _adapter_gemm
+
+    transposed = case.startswith("transposed")
+    threads = 512 if "multi" in case and transposed else 128
+    dtype = "bfloat16" if case.endswith("bf16") else "float16" if transposed else T.tfloat32
+    tile = (256, 256, 32) if case == "tf32-multi-256" else (64, 64, 128) if transposed or case.endswith("k128") else (64, 64, 32)
+    output_dtype = "float32" if dtype == T.tfloat32 else dtype
+    compiled = tilelang.compile(
+        _adapter_gemm(512, 512, 512, *tile, transposed, False, dtype, output_dtype, "float32", 0, threads),
+        target={"kind": "musa", "arch": "mp_31"},
+        execution_backend="tvm_ffi",
+        out_idx=[2],
+    )
+    params = [match.group(1).split(",") for match in re.finditer(r"tl::sqmma_ss<([^>]*)>", compiled.get_kernel_source())]
+    matches = [values for values in params if [value.strip() for value in values[:3]] == [str(value) for value in tile]]
+    if case.startswith("tf32-multi"):
+        assert not params
+    else:
+        assert matches
+        if threads == 512:
+            assert any([value.strip() for value in values[3:5]] == ["8", "2"] for values in matches)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("columns", [128, 256])
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+def test_shared_fragment_update_keeps_wide_memory_copies(dtype, columns, mode):
+    @T.prim_func
+    def kernel(
+        K: T.Tensor((64, 128), dtype),
+        H: T.Tensor((128, columns), dtype),
+        V: T.Tensor((64, columns), dtype),
+        G: T.Tensor((64,), T.float32),
+        output: T.Tensor((64, columns), dtype),
+    ):
+        with T.Kernel(1, threads=128):
+            k_shared = T.alloc_shared((64, 128), dtype)
+            h_shared = T.alloc_shared((128, columns), dtype)
+            v_shared = T.alloc_shared((64, columns), dtype)
+            g_shared = T.alloc_shared((64,), T.float32)
+            uv_fragment = T.alloc_fragment((64, columns), T.float32)
+            T.copy(K, k_shared)
+            T.copy(H, h_shared)
+            T.copy(V, v_shared)
+            T.copy(G, g_shared)
+            T.gemm(k_shared, h_shared, uv_fragment, clear_accum=True)
+            if mode == "v1":
+                for i, j in T.Parallel(64, columns):
+                    v_shared[i, j % (columns // 8) * 8 + j // (columns // 8)] -= g_shared[i] * uv_fragment[i, j]
+            else:
+                for i, j in T.Parallel(64, columns):
+                    v_shared[i, j] -= g_shared[i] * uv_fragment[i, j % 8 * (columns // 8) + j // 8]
+            T.copy(v_shared, output)
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[4])
+    source = compiled.get_kernel_source()
+    assert "g_shared_local_cast" not in source
+    vector_types = ["uint4"] if columns == 128 else ["uint4", "half4" if dtype == "float16" else "mt_bfloat164"]
+    lines = [line for line in source.splitlines() if "v_shared" in line]
+    assert any(f"= *({vector}*)" in line for line in lines for vector in vector_types), source
+    assert any(line.lstrip().startswith(f"*({vector}*)") for line in lines for vector in vector_types), source
+    generator = torch.Generator().manual_seed(20261008)
+    torch_dtype = getattr(torch, dtype)
+    k = (torch.randn((64, 128), generator=generator) * 0.125).to(torch_dtype)
+    h = (torch.randn((128, columns), generator=generator) * 0.125).to(torch_dtype)
+    v = torch.randn((64, columns), generator=generator).to(torch_dtype)
+    g = torch.randn((64,), generator=generator) * 0.25
+    permutation = torch.arange(columns) % 8 * (columns // 8) + torch.arange(columns) // 8
+    expected = (v.float() - g[:, None] * (k.float() @ h.float())[:, permutation]).to(torch_dtype)
+    actual = compiled(*(value.to("musa") for value in (k, h, v, g))).cpu()
+    tolerance = 1e-3 if dtype == "float16" else 1e-2
+    torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_consumer_swizzled_shared_store_is_vectorized():
+    # A 64-column physical panel preserves develop's continuity=64 contract
+    # without restoring its removed layout helper or changing the SQMMA ABI.
+    panel = make_mp31_sqmma_shared_ab(tirx.decl_buffer((64, 64), "bfloat16", scope="shared"), k_major=False)
+
+    def shared_index(i, j):
+        row, col = panel.map_forward_index([i, j % 64])
+        linear = j // 64 * (64 * 64) + row * 64 + col
+        return linear // 128, linear % 128
+
+    consumer_layout = Layout((64, 128), shared_index)
+
+    @T.prim_func
+    def kernel(A: T.Tensor((64, 128), T.bfloat16), K: T.Tensor((128, 128), T.bfloat16), B: T.Tensor((64, 128), T.bfloat16)):
+        with T.Kernel(1, threads=640):
+            A_operand = T.alloc_shared((64, 128), T.bfloat16)
+            K_operand = T.alloc_shared((128, 128), T.bfloat16)
+            A_shared = A_operand
+            A_accum = T.alloc_fragment((64, 128), T.float32)
+            A_fragment = T.alloc_fragment((64, 128), T.bfloat16)
+            tx = T.get_thread_binding()
+            if tx >= 512:
+                T.annotate_layout({A_operand: make_mp31_sqmma_shared_ab(A_operand, k_major=True)}, allow_reannotation=True)
+                T.copy(A, A_operand)
+                T.copy(K, K_operand)
+            elif tx < 256:
+                T.clear(A_accum)
+                T.gemm(A_operand, K_operand, A_accum, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
+                for i, j in T.Parallel(64, 128):
+                    A_fragment[i, j] = T.cast(A_accum[i, j], T.bfloat16)
+                T.annotate_layout({A_shared: consumer_layout}, allow_reannotation=True)
+                for i, j in T.Parallel(64, 128):
+                    local = j % 64
+                    permuted = j // 64 * 64 + local % 8 * 8 + local // 8
+                    A_shared[i, permuted] = A_fragment[i, j]
+                for i, j in T.Parallel(64, 128):
+                    local = j % 64
+                    permuted = j // 64 * 64 + local % 8 * 8 + local // 8
+                    B[i, j] = A_shared[i, permuted]
+
+    # Initialize the accumulator for the current semantic checker. The manual
+    # WS graph still has no producer/consumer barriers: never execute it.
+    source = tilelang.compile(kernel, target="musa", pass_configs={"tl.disable_warp_specialized": True}).get_kernel_source()
+    assert any(
+        line.lstrip().startswith("*(uint4*)") and "A_shared" in line and "= *(uint4*)(A_fragment" in line for line in source.splitlines()
+    ), source
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_serial_reduce_of_distributed_gemm_fragment_is_rejected():
+    @T.prim_func
+    def kernel(Q: T.Tensor((64, 64), T.float16), K: T.Tensor((64, 64), T.float16), output: T.Tensor((64,), T.float32)):
+        with T.Kernel(1, threads=128):
+            Qs = T.alloc_shared((64, 64), T.float16)
+            Ks = T.alloc_shared((64, 64), T.float16)
+            acc = T.alloc_fragment((64, 64), T.float32)
+            reduced = T.alloc_fragment((64,), T.float32)
+            T.copy(Q, Qs)
+            T.copy(K, Ks)
+            T.clear(acc)
+            T.gemm(Qs, Ks, acc, transpose_B=True)
+            T.fill(reduced, 0.0)
+            for i in T.Parallel(64):
+                for j in T.serial(64):
+                    reduced[i] += acc[i, j]
+            T.copy(reduced, output)
+
+    with pytest.raises(Exception) as error:
+        tilelang.compile(kernel, target="musa", out_idx=[2])
+    assert "thread-distributed fragment" in str(error.value)
+    assert "T.reduce_sum" in str(error.value)
+
+
+@pytest.mark.parametrize("kind", ["max", "sum"])
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_gemm_fragment_reduction(kind):
+    @T.prim_func
+    def program(
+        a: T.Tensor((128, 64), T.float16),
+        b: T.Tensor((128, 64), T.float16),
+        out: T.Tensor((128,), T.float32),
+    ):
+        with T.Kernel(1, threads=256):
+            a_shared = T.alloc_shared((128, 64), T.float16)
+            b_shared = T.alloc_shared((128, 64), T.float16)
+            accumulator = T.alloc_fragment((128, 128), T.float32)
+            result = T.alloc_fragment((128,), T.float32)
+            T.clear(accumulator)
+            T.copy(a, a_shared)
+            T.copy(b, b_shared)
+            T.gemm(a_shared, b_shared, accumulator, transpose_B=True)
+            if kind == "max":
+                T.reduce_max(accumulator, result, dim=1)
+            else:
+                T.reduce_sum(accumulator, result, dim=1)
+            T.copy(result, out)
+
+    generator = torch.Generator().manual_seed(2026)
+    a = torch.randn((128, 64), generator=generator).half()
+    b = torch.randn((128, 64), generator=generator).half()
+    scores = a.float() @ b.float().T
+    expected = scores.half().amax(1).float() if kind == "max" else scores.sum(1)
+    kernel = tilelang.compile(program, target="musa", execution_backend="tvm_ffi", out_idx=[2])
+    torch.testing.assert_close(kernel(a.to("musa"), b.to("musa")).cpu(), expected, atol=1e-2, rtol=1e-2)
+
 
 TORCH_DTYPE_TO_TILELANG = {
     torch.float16: "float16",

@@ -1,5 +1,7 @@
 #include "swizzle_layout.h"
 
+#include <algorithm>
+
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/tirx/op.h>
@@ -22,9 +24,11 @@ PrimExpr MakeSwizzledLinearIndex(PrimExpr row, PrimExpr col, int rows, int cols,
   const int sg = static_cast<int>(swizzle.swizzle_granularity);
   const int ss = static_cast<int>(swizzle.swizzle_stride);
   const int sl = static_cast<int>(swizzle.swizzle_line);
-  const int panel_cols = cols * element_bytes <= kSQMMAMaxLeadingStrideBytes
-                             ? cols
-                             : kSQMMAMaxLeadingStrideBytes / element_bytes;
+  const int panel_cols =
+      swizzle.panel_cols > 0
+          ? swizzle.panel_cols
+          : std::min(cols, kSQMMAMaxLeadingStrideBytes / element_bytes);
+  ICHECK_LE(panel_cols * element_bytes, kSQMMAMaxLeadingStrideBytes);
   ICHECK_GT(panel_cols, 0);
   ICHECK_EQ(cols % panel_cols, 0)
       << "MP31 SQMMA swizzled continuous extent must be divisible by its "
@@ -38,19 +42,27 @@ PrimExpr MakeSwizzledLinearIndex(PrimExpr row, PrimExpr col, int rows, int cols,
     panel = FloorDiv(col, panel_cols);
     col_in_panel = FloorMod(col, panel_cols);
   }
-  PrimExpr addr = (row * panel_cols + col_in_panel) * element_bytes;
-  PrimExpr line_id = FloorDiv(addr, sl);
-  PrimExpr line_offset = FloorMod(addr, sl);
+  ICHECK_EQ(sl % element_bytes, 0);
+  ICHECK_EQ(sg % element_bytes, 0);
+  const int line_elements = sl / element_bytes;
+  const int granule_elements = sg / element_bytes;
+  // Keep element offsets in element units. Multiplying by element_bytes and
+  // dividing again obscures consecutive lanes from the vector address proof,
+  // especially when a 128-byte row shares a 256-byte swizzle line.
+  PrimExpr addr = row * panel_cols + col_in_panel;
+  PrimExpr line_id = FloorDiv(addr, line_elements);
+  PrimExpr line_offset = FloorMod(addr, line_elements);
   // Hardware swizzles the absolute shared address. The allocation is aligned
   // to a full cycle; leading stages and panels may still start mid-cycle.
   PrimExpr base_line = FloorDiv(
       plane_byte_offset + panel * rows * panel_cols * element_bytes, sl);
   PrimExpr cycle_line_id = FloorMod(line_id + base_line, ss / sg);
-  PrimExpr granule_id = FloorDiv(line_offset, sg);
-  PrimExpr granule_offset = FloorMod(line_offset, sg);
+  PrimExpr granule_id = FloorDiv(line_offset, granule_elements);
+  PrimExpr granule_offset = FloorMod(line_offset, granule_elements);
   PrimExpr target_granule_id = granule_id ^ cycle_line_id;
-  PrimExpr target_addr = line_id * sl + target_granule_id * sg + granule_offset;
-  PrimExpr target_linear = FloorDiv(target_addr, element_bytes);
+  PrimExpr target_linear = line_id * line_elements +
+                           target_granule_id * granule_elements +
+                           granule_offset;
   if (panel_cols != cols) {
     target_linear = target_linear + panel * rows * panel_cols;
   }
@@ -124,26 +136,117 @@ SwizzleLayout AnalyzeSwizzleLayout(const tirx::Buffer &buffer,
     return {SwizzleGranularity::kNone, SwizzleStride::k256B,
             SwizzleLine::k256B};
   }
+  const int element_bytes = element_size / 8;
+  const int max_panel = std::min(cols, 256 / element_bytes);
   for (SwizzleGranularity sg :
        {SwizzleGranularity::k16B, SwizzleGranularity::k32B,
         SwizzleGranularity::k64B, SwizzleGranularity::k128B}) {
     for (SwizzleStride ss : {SwizzleStride::k256B, SwizzleStride::k128B,
                              SwizzleStride::k64B, SwizzleStride::k32B}) {
       for (SwizzleLine sl : {SwizzleLine::k256B, SwizzleLine::k128B}) {
-        const int sg_bytes = static_cast<int>(sg);
-        const int ss_bytes = static_cast<int>(ss);
-        if (ss_bytes < sg_bytes || ss_bytes % sg_bytes != 0) {
+        if (static_cast<int>(ss) < static_cast<int>(sg))
           continue;
-        }
-        SwizzleLayout candidate_swizzle{sg, ss, sl};
-        Layout candidate = MakeSwizzleLayout(buffer, candidate_swizzle);
-        if (StructuralEqual()(layout, candidate)) {
-          return candidate_swizzle;
-        }
+        SwizzleLayout swizzle{sg, ss, sl, max_panel};
+        if (layout->IsEqual(MakeSwizzleLayout(buffer, swizzle).get()))
+          return swizzle;
       }
     }
   }
+  // Element-unit expression for an explicitly panelized physical allocation.
+  // Preserve the canonical full-row search above, including its nondefault
+  // stride/line combinations.
+  for (int panel_bytes = 256; panel_bytes >= 8; panel_bytes /= 2) {
+    if (panel_bytes % element_bytes)
+      continue;
+    const int panel = panel_bytes / element_bytes;
+    if (panel >= max_panel || cols % panel)
+      continue;
+    for (SwizzleGranularity sg :
+         {SwizzleGranularity::k16B, SwizzleGranularity::k32B,
+          SwizzleGranularity::k64B, SwizzleGranularity::k128B}) {
+      SwizzleLayout swizzle{sg, SwizzleStride::k256B, SwizzleLine::k256B,
+                            panel};
+      if (layout->IsEqual(MakeSwizzleLayout(buffer, swizzle).get()))
+        return swizzle;
+    }
+  }
+  // The legacy factory expresses the same hardware XOR in bytes and uses an
+  // explicit continuity panel. Reconstruct that expression exactly; arbitrary
+  // permutations must still fail. Staged legacy layouts omit the plane phase,
+  // so only accept them when each plane starts at a complete swizzle cycle.
+  for (int panel_bytes = 256; panel_bytes >= 8; panel_bytes /= 2) {
+    if (panel_bytes % element_bytes)
+      continue;
+    const int panel = panel_bytes / element_bytes;
+    if (panel > cols || cols % panel)
+      continue;
+    for (SwizzleGranularity sg :
+         {SwizzleGranularity::k16B, SwizzleGranularity::k32B,
+          SwizzleGranularity::k64B, SwizzleGranularity::k128B}) {
+      const int granule = static_cast<int>(sg);
+      const int cycle_bytes = 256 * (256 / granule);
+      const int panel_size_bytes = rows * panel_bytes;
+      if (panel_size_bytes < cycle_bytes && cycle_bytes % panel_size_bytes)
+        continue;
+      if (panel_size_bytes >= cycle_bytes && panel_size_bytes % cycle_bytes)
+        continue;
+      if (rank > 2 && rows * cols * element_bytes % cycle_bytes)
+        continue;
+      Var row = InputPlaceholder(rank - 2), col = InputPlaceholder(rank - 1);
+      PrimExpr panel_id = FloorDiv(col, panel);
+      PrimExpr address_bits =
+          (row * panel + FloorMod(col, panel)) * element_size;
+      PrimExpr address = FloorDiv(address_bits, 8);
+      PrimExpr base_line =
+          panel_size_bytes < cycle_bytes
+              ? FloorDiv(FloorMod(panel_id, cycle_bytes / panel_size_bytes) *
+                             panel_size_bytes,
+                         256)
+              : PrimExpr(0);
+      PrimExpr line = FloorDiv(address, 256), offset = FloorMod(address, 256);
+      PrimExpr swizzled = line * 256 +
+                          (FloorDiv(offset, granule) ^
+                           FloorMod(line + base_line, 256 / granule)) *
+                              granule +
+                          FloorMod(offset, granule);
+      PrimExpr element =
+          FloorDiv(swizzled * 8 + FloorMod(address_bits, 8), element_size);
+      PrimExpr linear = panel_id * rows * panel + element;
+      Array<PrimExpr> output;
+      for (size_t i = 0; i + 2 < rank; ++i)
+        output.push_back(InputPlaceholder(i));
+      output.push_back(FloorDiv(linear, cols));
+      output.push_back(FloorMod(linear, cols));
+      Layout candidate(buffer->shape, output);
+      if (layout->IsEqual(candidate.get()))
+        return {sg, SwizzleStride::k256B, SwizzleLine::k256B, panel};
+    }
+  }
   return {SwizzleGranularity::kNone, SwizzleStride::k256B, SwizzleLine::k256B};
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  tvm::ffi::reflection::GlobalDef().def(
+      "tl.make_musa_swizzled_panel_layout",
+      [](Buffer buffer, int panel, int granule) {
+        ICHECK(granule == 16 || granule == 32 || granule == 64 ||
+               granule == 128);
+        ICHECK_GT(panel, 0);
+        return MakeSwizzleLayout(
+            buffer, {static_cast<SwizzleGranularity>(granule),
+                     SwizzleStride::k256B, SwizzleLine::k256B, panel});
+      });
+  tvm::ffi::reflection::GlobalDef().def(
+      "tl.musa_sqmma_layout_panel",
+      [](Buffer buffer, Layout layout, bool k_major) {
+        auto swizzle = AnalyzeSwizzleLayout(buffer, layout);
+        const int sg = k_major ? 16 : buffer->dtype.bits() * 2;
+        if (static_cast<int>(swizzle.swizzle_granularity) != sg ||
+            swizzle.swizzle_stride != SwizzleStride::k256B ||
+            swizzle.swizzle_line != SwizzleLine::k256B)
+          return 0;
+        return swizzle.panel_cols;
+      });
 }
 
 } // namespace musa

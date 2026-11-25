@@ -4,9 +4,37 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from testing.musa.mp31.wmma.test_mp31_wmma import _run_wmma_pipeline_contract, _wmma_pipeline_cases
 
 
 _TARGET = {"kind": "musa", "arch": "mp_31"}
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("size,dtype,tile,threads,stages,transpose,disable", _wmma_pipeline_cases(shared=True))
+def test_wmma_shared_pipeline_contract(size, dtype, tile, threads, stages, transpose, disable):
+    _run_wmma_pipeline_contract(size, dtype, tile, threads, stages, transpose, disable, shared=True)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("k", [8, 16])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_wmma_shared_single_warp_stage_reuse(dtype, k, transpose):
+    source = _run_wmma_pipeline_contract(256, dtype, (16, 8, k), 32, 2, transpose, False, shared=True, repeats=20)
+    # develop excludes K16; repeated NN execution also exposes K8 failures.
+    assert "tl::tme_load" not in source
+    assert "tl::tme_barrier_record" not in source
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("transpose", [False, True])
+def test_wmma_shared_tf32_multi_warp_stage_reuse(transpose):
+    source = _run_wmma_pipeline_contract(128, "float32", (32, 32, 64), 128, 2, transpose, False, shared=True, repeats=20)
+    assert "tl::tme_load" not in source
+    assert "tl::tme_barrier_record" not in source
+
+
 _PAIRS = [
     ("float16", "float16"),
     ("bfloat16", "bfloat16"),

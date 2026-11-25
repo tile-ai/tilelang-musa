@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import tvm
 from tvm import tirx
+
 from tilelang import _ffi_api
 from tilelang._typing import BufferLikeType, BufferLikeTypeTuple
 
@@ -72,6 +73,13 @@ def make_swizzled_layout(buffer: BufferLikeType, k_major: bool = True, allow_pad
 def make_volta_swizzled_layout(buffer: BufferLikeType, is_a: bool = True, k_inner: bool = True):
     buf, _, _ = _get_buffer_info(buffer)
     return _ffi_api.make_volta_swizzled_layout(buf, is_a, k_inner)
+
+
+def make_sqmma_swizzled_layout(buffer: BufferLikeType, continuity: int = None, k_major: bool = True, swizzle_granularity: int = 0):
+    """Compatibility entry point for the MUSA SQMMA operand layout."""
+    from tilelang.musa.layout import make_sqmma_swizzled_layout as make_musa_layout
+
+    return make_musa_layout(buffer, continuity, k_major, swizzle_granularity)
 
 
 # for WGMMA Intrinsics

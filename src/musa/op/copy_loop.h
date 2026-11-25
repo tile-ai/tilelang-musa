@@ -1,6 +1,7 @@
 /* MUSA SIMT copy loops and optional generated-boundary predication. */
 #pragma once
 
+#include "musa/target_utils.h"
 #include "op/copy.h"
 #include "op/utils.h"
 #include "transform/common/loop_fusion_utils.h"
@@ -96,12 +97,35 @@ inline Stmt LowerSIMTCopyLoop(const CopyNode &op, const LowerArgs &args,
       /*parallel_loop=*/true, parallel->LoopLayoutRequiresPaddingGuard());
 }
 
+// Apply only inside the freshly lowered copy, never to user-authored loops.
+// Fully expanding hundreds of fragment stores can exhaust MCC's SH registers
+// or miscompile spilled accumulators. Keep that copy as a counted loop while
+// retaining the existing indexing, predicates and vectorization.
+class GeneratedCopyUnrollLimiter : public StmtMutator {
+private:
+  Stmt VisitStmt_(const ForNode *op) final {
+    For loop = Downcast<For>(StmtMutator::VisitStmt_(op));
+    const auto *extent = loop->extent.as<IntImmNode>();
+    if (loop->kind == ForKind::kUnrolled && extent && extent->value >= 256) {
+      auto *node = loop.CopyOnWrite();
+      node->annotations.Set("pragma_unroll_factor", Integer(1));
+      node->annotations.Set(tirx::attr::pragma_unroll_explicit, Bool(false));
+    }
+    return loop;
+  }
+};
+
 inline Stmt LowerSyncCopy(const CopyNode &op, const LowerArgs &args,
                           arith::Analyzer *analyzer) {
-  if (!DisableSafeCopyPredication()) {
-    return LowerNormalCopy(op, args, analyzer);
+  Stmt lowered = DisableSafeCopyPredication()
+                     ? LowerSIMTCopyLoop(op, args, analyzer,
+                                         MakeSIMTCopyLoop(op, analyzer))
+                     : LowerNormalCopy(op, args, analyzer);
+  if (TargetIsMP31(args.target) && IsFragmentBuffer(op.src) &&
+      IsGlobalBuffer(op.dst)) {
+    return GeneratedCopyUnrollLimiter()(lowered);
   }
-  return LowerSIMTCopyLoop(op, args, analyzer, MakeSIMTCopyLoop(op, analyzer));
+  return lowered;
 }
 
 } // namespace musa

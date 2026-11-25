@@ -8,6 +8,7 @@ from .partial_fragment import (
     make_fully_replicated_partial_fragment,  # noqa: F401
 )
 from .swizzle import (
+    make_sqmma_swizzled_layout,  # noqa: F401
     make_swizzled_layout,  # noqa: F401
     make_volta_swizzled_layout,  # noqa: F401
     make_wgmma_swizzled_layout,  # noqa: F401

@@ -3,8 +3,110 @@ import pytest
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from itertools import product
+from tilelang.env import CacheState
 
-tilelang.disable_cache()
+
+@pytest.fixture(autouse=True)
+def _restore_wmma_cache_state():
+    enabled = CacheState.is_enabled()
+    tilelang.disable_cache()
+    try:
+        yield
+    finally:
+        if enabled:
+            tilelang.enable_cache()
+        else:
+            tilelang.disable_cache()
+
+
+def _wmma_pipeline_cases(shared=False):
+    basic_shapes = [(dtype, 16, n, k, 32) for dtype in ("float16", "bfloat16") for n, k in ((16, 32), (16, 16), (8, 16), (8, 8))]
+    basic_shapes += [("float32", 16, n, k, 32) for n, k in ((16, 16), (8, 8), (8, 4))]
+    basic_shapes += [("float8_e4m3fn", 16, n, k, 32) for n, k in ((16, 64), (16, 32), (16, 16), (8, 16))]
+    multi_threads = 64 if shared else 128
+    multi_shapes = [
+        (dtype, m, n, 64, threads)
+        for dtype in ("float16", "bfloat16", "float32", "float8_e4m3fn")
+        for m, n, threads in ((32, 32, 32), (32, 32, multi_threads), (64, 64, multi_threads))
+    ]
+    cases = []
+    for group, size, shapes in (("basic", 256, basic_shapes), ("multi", 128 if shared else 256, multi_shapes)):
+        for index, (shape, stages, transpose, disable) in enumerate(product(shapes, (0, 2), (False, True), (False, True))):
+            cases.append(pytest.param(size, shape[0], shape[1:4], shape[4], stages, transpose, disable, id=f"{group}-{index}"))
+    assert len(cases) == 216
+    return cases
+
+
+def _wmma_pipeline_gemm(size, dtype, tile, threads, stages, transpose, shared):
+    bm, bn, bk = tile
+    a_shape = (bk, bm) if transpose else (bm, bk)
+    b_shape = (bn, bk) if transpose else (bk, bn)
+    kernel_dtype = T.tfloat32 if dtype == "float32" else dtype
+
+    @T.prim_func
+    def kernel(A: T.Tensor((size, size), kernel_dtype), B: T.Tensor((size, size), kernel_dtype), C: T.Tensor((size, size), dtype)):
+        with T.Kernel(T.ceildiv(size, bn), T.ceildiv(size, bm), threads=threads) as (bx, by):
+            if shared:
+                a = T.alloc_shared(a_shape, kernel_dtype)
+                b = T.alloc_shared(b_shape, kernel_dtype)
+            else:
+                a = T.alloc_fragment(a_shape, kernel_dtype)
+                b = T.alloc_fragment(b_shape, kernel_dtype)
+            c = T.alloc_fragment((bm, bn), T.float32)
+            T.clear(c)
+            for k in T.Pipelined(T.ceildiv(size, bk), num_stages=stages):
+                if transpose:
+                    T.copy(A[k * bk, by * bm], a)
+                    T.copy(B[bx * bn, k * bk], b)
+                else:
+                    T.copy(A[by * bm, k * bk], a)
+                    T.copy(B[k * bk, bx * bn], b)
+                T.gemm(a, b, c, transpose_A=transpose, transpose_B=transpose)
+            T.copy(c, C[by * bm, bx * bn])
+
+    return kernel
+
+
+def _run_wmma_pipeline_contract(size, dtype, tile, threads, stages, transpose, disable, shared, repeats=1):
+    # This helper is also used by the SS file, without changing module-wide cache state.
+    enabled = CacheState.is_enabled()
+    tilelang.disable_cache()
+    try:
+        compiled = tilelang.compile(
+            _wmma_pipeline_gemm(size, dtype, tile, threads, stages, transpose, shared),
+            out_idx=-1,
+            target={"kind": "musa", "arch": "mp_31"},
+            execution_backend="cython",
+            pass_configs={"tl.disable_sqmma": True, "tl.disable_warp_specialized": disable, "tl.disable_tma_lower": disable},
+        )
+        source = compiled.get_kernel_source()
+        assert "tl::wmma_rr<" in source and "tl::sqmma_ss<" not in source
+        torch_dtype = getattr(torch, dtype)
+        a, b = [torch.randn((size, size), device="musa", dtype=torch.float16).to(torch_dtype) for _ in range(2)]
+        reference = (a.T if transpose else a).float() @ (b.T if transpose else b).float()
+        if dtype.startswith("float8"):
+            reference = reference.clamp(-448, 448)
+        reference = reference.to(torch_dtype)
+        rtol, atol = {"float16": (1e-3, 1e-3), "bfloat16": (0.0079, 0.0079), "float32": (1e-4, 1e-4), "float8_e4m3fn": (0.125, 0.125)}[
+            dtype
+        ]
+        for _ in range(repeats):
+            actual = compiled(a, b)
+            torch.testing.assert_close(actual.cpu().float(), reference.cpu().float(), rtol=rtol, atol=atol)
+        return source
+    finally:
+        if enabled:
+            tilelang.enable_cache()
+        else:
+            tilelang.disable_cache()
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("size,dtype,tile,threads,stages,transpose,disable", _wmma_pipeline_cases())
+def test_wmma_register_pipeline_contract(size, dtype, tile, threads, stages, transpose, disable):
+    _run_wmma_pipeline_contract(size, dtype, tile, threads, stages, transpose, disable, shared=False)
+
 
 TORCH_DTYPE_TO_TILELANG = {
     torch.float16: "float16",

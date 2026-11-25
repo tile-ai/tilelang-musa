@@ -4,6 +4,34 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_parallel_shared_gemm():
+    @tilelang.jit(target="musa", pass_configs={"tl.disable_warp_specialized": True})
+    def kernel(A, B):
+        A: T.Tensor((512, 512), T.bfloat16)
+        B: T.Tensor((512, 512), T.bfloat16)
+        C = T.empty((512, 512), T.bfloat16)
+        with T.Kernel(4, 4, threads=256) as (bx, by):
+            a = T.alloc_shared((128, 64), T.bfloat16)
+            b = T.alloc_shared((128, 64), T.bfloat16)
+            accumulator = T.alloc_fragment((128, 128), T.float32)
+            T.clear(accumulator)
+            for k in T.Pipelined(8, num_stages=0):
+                for i, kk in T.Parallel(128, 64):
+                    row, column = by * 128 + i, k * 64 + kk
+                    a[i, kk] = T.if_then_else((row < 512) & (column < 512), A[row, column], 0)
+                for j, kk in T.Parallel(128, 64):
+                    row, column = bx * 128 + j, k * 64 + kk
+                    b[j, kk] = T.if_then_else((row < 512) & (column < 512), B[row, column], 0)
+                T.gemm(a, b, accumulator, transpose_B=True)
+            T.copy(accumulator, C[by * 128, bx * 128])
+        return C
+
+    a, b = [torch.randn((512, 512), dtype=torch.bfloat16, device="musa") for _ in range(2)]
+    torch.testing.assert_close(kernel(a, b), a @ b.T, rtol=1e-2, atol=1e-2)
+
+
 tilelang.disable_cache()
 
 TORCH_DTYPE_TO_TILELANG = {

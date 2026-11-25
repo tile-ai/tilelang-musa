@@ -1,15 +1,16 @@
 """Explicit MP31 SQMMA issue/wait and synchronous GEMM regression tests."""
 
+import tilelang
+
+
 import pytest
 import torch
+from tvm import ir, tirx
 
-import tilelang
 import tilelang.language as T
 import tilelang.musa.transform
 import tilelang.testing
 from tilelang import tvm
-from tvm import tirx
-
 
 _TARGET = {"kind": "musa", "arch": "mp_31"}
 _WAIT = "tl::wait_sqmma<0>();"
@@ -412,3 +413,61 @@ def test_manual_ws_is_left_unchanged(attr_key):
     # Only test that the automatic pass respects manual WS markers; this
     # marker-only function is not an executable producer/consumer protocol.
     assert tvm.ir.structural_equal(rewritten, mod)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_legacy_deferred_gemm_and_wait_use_sqmma():
+    a = tirx.decl_buffer((64, 64), "float16", scope="shared")
+    b = tirx.decl_buffer((64, 64), "float16", scope="shared")
+    c = tirx.decl_buffer((64, 64), "float32", scope="local.fragment")
+    ir.assert_structural_equal(T.gemm(a, b, c, wg_wait=-1), T.sqmma_gemm(a, b, c))
+    ir.assert_structural_equal(T.wait_wgmma(0), T.wait_sqmma())
+    with pytest.raises(ValueError, match="only"):
+        T.wait_wgmma(1)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_legacy_tce_groups_and_lma_wait_preserve_sdk_operations():
+    ir.assert_structural_equal(T.warpgroup_commit_batch(), tirx.call_extern("void", "__musa_tce_commit_group"))
+    for remaining in (0, 1):
+        ir.assert_structural_equal(T.warpgroup_wait(remaining), tirx.call_extern("void", "__musa_tce_wait_group", remaining))
+    ir.assert_structural_equal(T.lma_wait(), tirx.call_extern("void", "__musa_lma_wait"))
+    with pytest.raises(ValueError, match="compile-time"):
+        T.warpgroup_wait(tirx.Var("count", "int32"))
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("groups", [(), (-1,), (True,)])
+def test_legacy_warpgroup_scope_rejects_invalid_ids(groups):
+    with pytest.raises(ValueError, match="group IDs"):
+        T.ws(*groups)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_legacy_warpgroup_scope_builds_thread_condition_and_annotation():
+    @T.prim_func
+    def kernel():
+        with T.Kernel(1, threads=512):  # noqa: SIM117 - nested scopes exercise the DSL frame
+            with T.ws(1, 3):
+                T.evaluate(1)
+
+    conditions = []
+    attrs = []
+
+    def visit(stmt):
+        if isinstance(stmt, tirx.IfThenElse):
+            conditions.append(stmt.condition)
+        if isinstance(stmt, tirx.AttrStmt) and stmt.attr_key == "warp_specialize":
+            attrs.append(int(stmt.value))
+
+    tirx.stmt_functor.post_order_visit(kernel.body, visit)
+    assert attrs == [1]
+    assert len(conditions) == 1
+    from tvm import arith
+
+    condition = conditions[0]
+    (thread,) = tirx.analysis.undefined_vars(condition)
+    analyzer = arith.Analyzer()
+    for tid in (0, 127, 128, 255, 256, 383, 384, 511):
+        actual = analyzer.simplify(tirx.stmt_functor.substitute(condition, {thread: tirx.IntImm("int32", tid)}))
+        assert bool(int(actual)) == (tid // 128 in (1, 3))
