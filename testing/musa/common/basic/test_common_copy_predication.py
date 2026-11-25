@@ -62,6 +62,8 @@ def test_robust_descriptor_still_zero_fills(dtype, mode, copy_off, robust_off):
     if mode != "sync":
         conditional = "tl::cp_async_gs_robust_conditional<" in source
         assert conditional == (not copy_off and not robust_off)
+        name = "tl::cp_async_gs_robust_conditional" if conditional else "tl::cp_async_gs_robust"
+        assert f"{name}<16>" in source
     else:
         assert "tl::robust_load<" in source
     values = torch.arange(1, 145).reshape(18, 8).to(getattr(torch, dtype))
@@ -167,11 +169,12 @@ def test_outer_user_control_flow_is_preserved(copy_off):
 def test_generated_destination_check_can_be_omitted(copy_off):
     @T.prim_func
     def program(A: T.Tensor((32, 8), T.float32), B: T.Tensor((18, 8), T.float32)):
-        with T.Kernel(1, threads=16):
-            shared = T.alloc_shared((32, 8), T.float32)
-            T.copy(A, shared, prefer_instruction="sync")
+        # Each tile fits B's shape; only the second block crosses its boundary.
+        with T.Kernel(2, threads=16) as pid:
+            shared = T.alloc_shared((16, 8), T.float32)
+            T.copy(A[pid * 16 : (pid + 1) * 16, :], shared, prefer_instruction="sync")
             T.sync_threads()
-            T.copy(shared, B[0:32, :], prefer_instruction="sync")
+            T.copy(shared, B[pid * 16 : (pid + 1) * 16, :], prefer_instruction="sync")
 
     kernel = _compile(program, {COPY_FLAG: copy_off}, out_idx=[])
     values = torch.arange(256, device="musa", dtype=torch.float32).reshape(32, 8)

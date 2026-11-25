@@ -252,3 +252,90 @@ def test_musa_automatic_ldg_stg_runtime_values(dtype):
     torch.musa.synchronize()
 
     torch.testing.assert_close(dst.cpu(), src_cpu, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("bits", [32, 64, 128, 256])
+@pytest.mark.parametrize("direction", ["load", "store"])
+@pytest.mark.parametrize("predicated", [False, True])
+def test_eager_ldg_stg_vectors(bits, direction, predicated):
+    size = 256 if bits == 256 else 128
+    lanes = bits // 32
+    load, store = getattr(T, f"ldg{bits}"), getattr(T, f"stg{bits}")
+    vector_dtype = "float32" if lanes == 1 else f"float32x{lanes}"
+
+    @tilelang.jit(target="musa")
+    def copy(X, Y):
+        X: T.Tensor((size,), T.float32)
+        Y: T.Tensor((size,), T.float32)
+        with T.Kernel(size // lanes, threads=32) as block:
+            index = block * lanes
+            active = block < size // lanes // 2
+            if direction == "load":
+                if predicated:
+                    value = load(X[index : index + lanes], pred=active)
+                else:
+                    value = load(X[index : index + lanes])
+                Y[index : index + lanes] = T.reinterpret(value, vector_dtype)
+            else:
+                value = load(X[index : index + lanes])
+                if predicated:
+                    store(Y[index : index + lanes], value, pred=active)
+                else:
+                    store(Y[index : index + lanes], value)
+
+    compiled = copy.compile()
+    suffix = "_conditional" if predicated else ""
+    name = "load" if direction == "load" else "store"
+    assert f"tl::{name}_global_{bits}{suffix}(" in compiled.get_kernel_source()
+    values = torch.randn((size,), device="musa")
+    output = torch.zeros_like(values)
+    compiled(values, output)
+    expected = values.clone()
+    if predicated:
+        expected[size // 2 :] = 0
+    torch.testing.assert_close(output, expected, atol=1e-5, rtol=1e-5)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("kind", ["async", "robust_load", "robust_async_tail"])
+def test_lower_ldg_stg_preserves_copy_guards(kind):
+    @T.prim_func
+    def scalar(src: T.Tensor((4,), T.float32), out: T.Tensor((4,), T.float32)):
+        with T.Kernel(1, threads=1 if kind == "async" else 4):
+            if kind == "async":
+                shared = T.alloc_shared((4,), T.float32)
+                for v in T.vectorized(4):
+                    T.copy(src[v], shared[v], prefer_instruction="cp_async")
+                T.copy(shared, out, prefer_instruction="sync")
+            else:
+                tid = T.get_thread_binding()
+                local = T.alloc_local((1,), T.float32)
+                descriptor = T.make_robust_desc(T.address_of(src[1]), 8)
+                T.copy(src[tid], local, src_robust_desc=descriptor)
+                out[tid] = local[0]
+
+    @T.prim_func
+    def tail(src: T.Tensor((18, 8), T.float16), out: T.Tensor((18, 8), T.float16)):
+        with T.Kernel(2, threads=16) as block:
+            shared = T.alloc_shared((16, 8), T.float16)
+            descriptor = T.make_robust_desc(T.address_of(src[0, 0]), 18 * 8 * 2)
+            T.copy(src[block * 16 : (block + 1) * 16, :], shared, prefer_instruction="cp_async", src_robust_desc=descriptor)
+            T.copy(shared, out[block * 16 : (block + 1) * 16, :], prefer_instruction="sync")
+
+    configs = {
+        "tl.disable_warp_specialized": True,
+        "tl.enable_lower_ldgstg": True,
+        "tl.enable_lower_ldgstg_predicated": True,
+    }
+    if kind == "robust_async_tail":
+        configs["tl.disable_safe_memory_legalize"] = True
+    artifact = _lower_with_configs(tail if kind == "robust_async_tail" else scalar, configs)
+    source = artifact.kernel_source
+    expected = {
+        "async": "tl::cp_async_gs<16>",
+        "robust_load": "tl::robust_load<float>",
+        "robust_async_tail": "tl::cp_async_gs_robust_conditional<16>",
+    }[kind]
+    assert expected in source
+    assert "tl::load_global_" not in source

@@ -10,6 +10,27 @@ _M = 32
 _N = 32
 
 
+@tilelang.testing.requires_musa
+def test_annotated_nonzero_safe_value_for_shifted_rows():
+    @T.prim_func
+    def kernel(A: T.Tensor((1024, 1024), T.float16), B: T.Tensor((1024, 1024), T.float16)):
+        with T.Kernel(8, 8, threads=128) as (bx, by):
+            shared = T.alloc_shared((128, 128), T.float16)
+            T.annotate_safe_value({A: 10})
+            for i, j in T.Parallel(128, 128):
+                shared[i, j] = A[by * 128 + i - 10, bx * 128 + j]
+            for i, j in T.Parallel(128, 128):
+                B[by * 128 + i, bx * 128 + j] = shared[i, j]
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1], pass_configs={"tl.disable_warp_specialized": True})
+    # Eight FP16 lanes retain the original 128-bit nonzero padding broadcast.
+    assert "tl::make_vector<uint4, half>" in compiled.get_kernel_source()
+    values = torch.randn((1024, 1024), device="musa", dtype=torch.float16)
+    expected = torch.full_like(values, 10)
+    expected[10:] = values[:-10]
+    torch.testing.assert_close(compiled(values), expected, atol=1e-2, rtol=1e-2)
+
+
 def _torch_dtype(tilelang_dtype):
     return {
         T.float32: torch.float32,
@@ -208,3 +229,149 @@ def test_musa_pipeline_async_falls_back_to_simt():
     dst = kernel(src.to("musa"))
     torch.musa.synchronize()
     torch.testing.assert_close(dst.cpu(), src, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("manual_store", [False, True])
+def test_copy_to_thread_local_buffer(manual_store):
+    @tilelang.jit(target="musa", pass_configs={"tl.disable_warp_specialized": True})
+    def copy_to_local(scales):
+        scales: T.Tensor((4,), T.float32)
+        output = T.empty((256,), T.float32)
+        with T.Kernel(1, threads=256):
+            local = T.alloc_local((4,), T.float32)
+            if manual_store:
+                # Local indices are per-thread in the current dialect.
+                for i in T.serial(4):
+                    local[i] = scales[i]
+            else:
+                T.copy(scales, local)
+            tx = T.get_thread_binding()
+            output[tx] = local[tx // 64]
+        return output
+
+    kernel = copy_to_local.compile()
+    source = kernel.get_kernel_source()
+    assert not ("if (((int)threadIdx.x) < 4)" in source and "local[((int)threadIdx.x)] = scales[((int)threadIdx.x)]" in source)
+    values = torch.tensor([1.0, -2.0, 3.0, -4.0], device="musa")
+    torch.testing.assert_close(kernel(values), values.repeat_interleave(64), atol=0, rtol=0)
+
+
+def _region_copy_kernel(m, n, block_m, block_n, dtype, scalar=False):
+    @T.prim_func
+    def kernel(A: T.Tensor((m, n), dtype), B: T.Tensor((m, n), dtype)):
+        with T.Kernel(T.ceildiv(n, block_n), T.ceildiv(m, block_m), threads=128) as (bx, by):
+            if scalar:
+                for i, j in T.Parallel(block_m, block_n):
+                    T.copy(A[by * block_m + i, bx * block_n + j], B[by * block_m + i, bx * block_n + j])
+            else:
+                T.copy(
+                    A[by * block_m : (by + 1) * block_m, bx * block_n : (bx + 1) * block_n],
+                    B[by * block_m : (by + 1) * block_m, bx * block_n : (bx + 1) * block_n],
+                )
+
+    return kernel
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "m,n,block_m,block_n,dtype,scalar",
+    [
+        (1024, 1024, 128, 128, "float16", False),
+        (1024, 576, 32, 576, "float16", False),
+        (1024, 576, 32, 576, "float32", False),
+        (1024, 1024, 128, 128, "float16", True),
+    ],
+)
+def test_region_and_scalar_copy(m, n, block_m, block_n, dtype, scalar):
+    kernel = tilelang.compile(
+        _region_copy_kernel(m, n, block_m, block_n, dtype, scalar),
+        target="musa",
+        out_idx=[1],
+        pass_configs={"tl.disable_warp_specialized": True},
+    )
+    values = torch.randn((m, n), dtype=getattr(torch, dtype), device="musa")
+    torch.testing.assert_close(kernel(values), values, rtol=1e-2, atol=1e-2)
+
+
+@tilelang.testing.requires_musa
+def test_copy_rejects_region_larger_than_buffer():
+    with pytest.raises(ValueError, match="larger than the whole source buffer"):
+        _region_copy_kernel(7, 7, 128, 128, "float16")
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dynamic_stride", [False, True])
+def test_copy_strided_input(dynamic_stride):
+    stride = T.dynamic("stride") if dynamic_stride else 2048
+
+    @T.prim_func
+    def kernel(A: T.StridedTensor((1024, 1024), (stride, 1), T.float16), B: T.Tensor((1024, 1024), T.float16)):
+        with T.Kernel(8, 8, threads=128) as (bx, by):
+            for i, j in T.Parallel(128, 128):
+                B[by * 128 + i, bx * 128 + j] = A[by * 128 + i, bx * 128 + j]
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1], pass_configs={"tl.disable_warp_specialized": True})
+    values = torch.randn((1024, 2048), dtype=torch.float16, device="musa")[:, :1024]
+    torch.testing.assert_close(compiled(values), values, rtol=1e-2, atol=1e-2)
+
+
+@tilelang.testing.requires_musa
+def test_scalar_copy_to_local_index_compiles():
+    @T.prim_func
+    def kernel(indices: T.Tensor((128,), T.int32), values: T.Tensor((128,), T.float16)):
+        with T.Kernel(128, threads=32) as block:
+            index = T.alloc_local((1,), T.int32)
+            T.copy(indices[block], index[0])
+            values[index[0]] += 1
+
+    # This source regression has concurrent writes and is compile-only.
+    tilelang.compile(kernel, target="musa", out_idx=[1], pass_configs={"tl.disable_warp_specialized": True})
+
+
+@tilelang.testing.requires_musa
+def test_copy_mismatched_region_extents():
+    @T.prim_func
+    def kernel(A: T.Tensor((128, 128), T.float16), B: T.Tensor((128, 128), T.float16)):
+        with T.Kernel(1, threads=128):
+            T.copy(A[:, :2], B[:, :3])
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1], pass_configs={"tl.disable_warp_specialized": True})
+    values = torch.randn((128, 128), dtype=torch.float16, device="musa")
+    torch.testing.assert_close(compiled(values)[:, :1], values[:, :1], rtol=1e-2, atol=1e-2)
+
+
+@tilelang.testing.requires_musa
+def test_copy_fp8_e8m0_bits():
+    compiled = tilelang.compile(
+        _region_copy_kernel(1024, 1024, 128, 128, "float8_e8m0fnu"),
+        target="musa",
+        out_idx=[1],
+    )
+    assert "fp8_e8" in compiled.get_kernel_source()
+    values = torch.randint(0, 100, (1024, 1024), dtype=torch.int8, device="musa").view(torch.float8_e8m0fnu)
+    torch.testing.assert_close(compiled(values).view(torch.int8), values.view(torch.int8), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("use_copy", [False, True])
+@pytest.mark.parametrize("thread_base", [0, 128])
+def test_copy_from_masked_thread_range(use_copy, thread_base):
+    @T.prim_func
+    def kernel(A: T.Tensor((1024, 1024), T.float16), B: T.Tensor((1024, 1024), T.float16)):
+        with T.Kernel(8, 8, threads=256) as (bx, by):
+            shared = T.alloc_shared((128, 128), T.float16)
+            tx = T.get_thread_binding()
+            if tx >= thread_base and tx < thread_base + 128:
+                if use_copy:
+                    T.copy(A[by * 128, bx * 128], shared)
+                else:
+                    for i, j in T.Parallel(128, 128):
+                        shared[i, j] = A[by * 128 + i, bx * 128 + j]
+            T.copy(shared, B[by * 128, bx * 128])
+
+    compiled = tilelang.compile(
+        kernel, target="musa", out_idx=[1], pass_configs={"tl.disable_warp_specialized": True, "tl.enable_async_copy": False}
+    )
+    values = torch.randn((1024, 1024), dtype=torch.float16, device="musa")
+    torch.testing.assert_close(compiled(values), values, rtol=1e-2, atol=1e-2)

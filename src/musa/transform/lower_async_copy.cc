@@ -17,6 +17,23 @@ namespace tvm {
 namespace tl {
 namespace musa {
 
+tvm::transform::Pass LowerExplicitAsyncCopy() {
+  auto rewrite = [](tirx::PrimFunc func, const IRModule &,
+                    const tvm::transform::PassContext &) {
+    auto target = func->GetAttr<Target>(tvm::attr::kTarget);
+    if (!target.defined() || !TargetIsMUSA(target.value())) {
+      return func;
+    }
+    MUSAAsyncCopyOptions options;
+    options.explicit_markers_only = true;
+    options.async_without_async_commit_wait = true;
+    func.CopyOnWrite()->body = InjectMUSAAsyncCopy(func->body, options).stmt;
+    return func;
+  };
+  return tirx::transform::CreatePrimFuncPass(
+      rewrite, 0, "tl.musa.LowerExplicitAsyncCopy", {});
+}
+
 tvm::transform::Pass LowerAsyncCopy() {
   auto rewrite = [](tirx::PrimFunc func, const IRModule &,
                     const tvm::transform::PassContext &ctx) {
@@ -39,9 +56,31 @@ tvm::transform::Pass LowerAsyncCopy() {
                                              "tl.musa.LowerAsyncCopy", {});
 }
 
+tvm::transform::Pass LowerLegacyAsyncCopy() {
+  auto rewrite = [](tirx::PrimFunc func, const IRModule &,
+                    const tvm::transform::PassContext &ctx) {
+    auto target = func->GetAttr<Target>(tvm::attr::kTarget);
+    if (!target.defined() || !TargetIsMUSA(target.value()) ||
+        !TargetMUSAHasAsyncCopy(target.value())) {
+      return func;
+    }
+    MUSAAsyncCopyOptions options;
+    options.enable_auto_async_copy = false;
+    options.lower_force_async_copy = true;
+    options.disable_force_async_wait =
+        ctx->GetConfig<Bool>(kDisableThreadStorageSync, Bool(false)).value();
+    func.CopyOnWrite()->body = InjectMUSAAsyncCopy(func->body, options).stmt;
+    return func;
+  };
+  return tirx::transform::CreatePrimFuncPass(
+      rewrite, 0, "tl.musa.LowerLegacyAsyncCopy", {});
+}
+
 TVM_FFI_STATIC_INIT_BLOCK() {
-  ffi::reflection::GlobalDef().def("tl.musa.transform.LowerAsyncCopy",
-                                   LowerAsyncCopy);
+  ffi::reflection::GlobalDef()
+      .def("tl.musa.transform.LowerExplicitAsyncCopy", LowerExplicitAsyncCopy)
+      .def("tl.musa.transform.LowerLegacyAsyncCopy", LowerLegacyAsyncCopy)
+      .def("tl.musa.transform.LowerAsyncCopy", LowerAsyncCopy);
 }
 
 } // namespace musa

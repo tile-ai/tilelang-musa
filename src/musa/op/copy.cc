@@ -141,6 +141,11 @@ int GetLsuPolicy(const CopyNode &op, const char *key, int maximum,
 }
 
 Stmt WithCopyLoadHints(const CopyNode &op, Stmt body) {
+  if (auto value = op.annotations.Get("force_async_copy")) {
+    if (is_const_int(Downcast<PrimExpr>(value.value()), 1)) {
+      body = AttrStmt(Integer(0), kForceMUSAAsyncCopy, Integer(1), body);
+    }
+  }
   if (PreferSyncCopy(op) && IsGlobalBuffer(op.src) && IsSharedBuffer(op.dst)) {
     body = AttrStmt(Integer(0), kDisableMUSAAutoAsyncCopy, Integer(1), body);
   }
@@ -1010,6 +1015,12 @@ Stmt LowerAsyncCopy(const CopyNode &op, const LowerArgs &lower_args,
 
   const bool explicit_async = IsExplicitAsyncCopy(op);
   const bool pipeline_managed = HasPipelineManagedAsyncAnnotation(op);
+  if (explicit_async && IsScalarRobustCopy(op)) {
+    // Resolve per-thread requests with the complete enclosing vector nest.
+    // A commit inside that nest would prevent widening a scalar packet.
+    return AttrStmt(op.dst->data, kExplicitMUSAScalarAsyncCopy, Integer(1),
+                    lowered_loop);
+  }
   auto injected =
       InjectMUSAAsyncCopy(lowered_loop, /*async_without_async_commit_wait=*/
                           explicit_async || pipeline_managed);

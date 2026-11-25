@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from typing import Any, Literal
 
-from tvm import tirx
+from tvm import arith, tirx
+from tvm.script.ir_builder import IRBuilder
+from tvm.tirx.script import builder as tir_builder
 
 from tilelang._typing import BufferLikeType
-from tilelang.language.copy_op import async_copy as _common_async_copy, copy as _common_copy, tma_copy as _common_tma_copy
-from tilelang.language.frame import has_let_value, get_let_value
+from tilelang.language.copy_op import async_copy as _common_async_copy
+from tilelang.language.copy_op import copy as _common_copy
+from tilelang.language.copy_op import tma_copy as _common_tma_copy
+from tilelang.language.frame import get_let_value, has_let_value
+from tilelang.language.utils import get_extent
+from tilelang.utils.language import legalize_pairwise_extents
 
 from .builtin import _LSU_CHRNT, _LSU_INNER_PERSISTENCE, _LSU_L2_POLICY, _LSU_OUTER_PERSISTENCE, _normalize_lsu_hint
 
@@ -17,6 +24,29 @@ __all__ = ["copy", "async_copy", "tma_copy"]
 CachePolicy = Literal["cache_none", "cache_once", "cache_normal", "cache_persist"]
 LsuInnerCachePolicy = Literal["cache_none", "cache_once", "cache_normal", "cache_persist", "no_override", "last_use"]
 _CACHE_POLICY_IDS = {"cache_none": 0, "cache_once": 1, "cache_normal": 2, "cache_persist": 3}
+
+
+def _check_copy_tile_extents(src: BufferLikeType, dst: BufferLikeType) -> None:
+    src_extent, dst_extent = get_extent(src), get_extent(dst)
+    if src_extent is None and dst_extent is None:
+        return
+    src_extent = list(src_extent) if src_extent is not None else [1] * len(dst_extent)
+    dst_extent = list(dst_extent) if dst_extent is not None else [1] * len(src_extent)
+    extents = legalize_pairwise_extents(src_extent, dst_extent)
+    analyzer = arith.Analyzer()
+    for data, extent, role in zip((src, dst), extents, ("source", "destination")):
+        if not isinstance(data, (tirx.Buffer, tirx.BufferLoad, tirx.BufferRegion)):
+            continue
+        buffer = data if isinstance(data, tirx.Buffer) else data.buffer
+        extent = [tirx.IntImm("int32", 1)] * max(0, len(buffer.shape) - len(extent)) + list(extent)
+        if len(extent) != len(buffer.shape):
+            continue
+        for dim, (size, bound) in enumerate(zip(extent, buffer.shape)):
+            if analyzer.can_prove(size > bound):
+                raise ValueError(
+                    f"T.copy tile extent is larger than the whole {role} buffer on dim {dim}: "
+                    f"buffer `{buffer.name}` has shape {list(buffer.shape)}, but copy tile extents are {extent}."
+                )
 
 
 def _normalize_policy(value, name: str, choices: dict[str, int]) -> int:
@@ -99,6 +129,7 @@ def copy(
     *,
     coalesced_width: int | None = None,
     disable_tma: bool = False,
+    force_async_copy: bool = False,
     prefer_instruction: str | None = None,
     src_robust_desc: tirx.PrimExpr | None = None,
     inner_cache_policy: LsuInnerCachePolicy | int | None = None,
@@ -116,6 +147,11 @@ def copy(
     ``prefer_instruction`` selects a MUSA copy instruction category when the
     requested copy is eligible.
 
+    ``force_async_copy`` preserves the legacy instruction-selection hint.
+    With ``tl.disable_thread_storage_sync=True``, it leaves commit and wait
+    ownership to the caller. Otherwise the compiler preserves synchronous
+    copy semantics. ``async_copy`` has its own explicit commit contract.
+
     ``src_robust_desc``, created with ``T.make_robust_desc(base, size_bytes)``,
     restricts global source reads to a byte range and zero-fills out-of-range
     reads. It supports synchronous and cp_async copies, not TME copies.
@@ -132,6 +168,45 @@ def copy(
     LSU hints cannot be combined with TME, cp_async or robust descriptors.
     """
 
+    if force_async_copy:
+        if prefer_instruction not in (None, "cp_async") or any(
+            hint is not None for hint in (inner_cache_policy, outer_cache_policy, chrnt, l2, is_volatile)
+        ):
+            raise ValueError("force_async_copy cannot be combined with synchronous or TME hints")
+        if isinstance(src, tirx.BufferLoad) and isinstance(dst, tirx.BufferLoad) and get_extent(src) is None and get_extent(dst) is None:
+            if src.buffer.scope() != "global" or dst.buffer.scope() not in ("shared", "shared.dyn") or src.dtype != dst.dtype:
+                raise ValueError("force_async_copy requires matching global-to-shared element types")
+            ann = dict(annotations) if annotations is not None else {}
+            _annotate_robust_source(src, dst, ann, src_robust_desc)
+            body = tirx.BufferStore(dst.buffer, src, dst.indices)
+            if "src_robust_desc" in ann:
+                body = tirx.AttrStmt(src.buffer.data, "tl.musa.source_robust_desc", ann["src_robust_desc"], body)
+            # Preserve per-thread stores through layout inference, then lower
+            # after vectorization without moving caller-owned commit/wait.
+            stmt = tirx.AttrStmt(dst.buffer.data, "tl.musa.force_async_copy", 1, body)
+            if IRBuilder.is_in_scope():
+                # Both language parsers accept returned BufferStore nodes,
+                # but do not insert returned AttrStmt nodes. Emit the scoped
+                # store explicitly so its instruction marker reaches lowering.
+                with ExitStack() as scopes:
+                    while isinstance(stmt, tirx.AttrStmt):
+                        scopes.enter_context(tir_builder.attr(stmt.node, stmt.attr_key, stmt.value))
+                        stmt = stmt.body
+                    tir_builder.buffer_store(stmt.buffer, stmt.value, stmt.indices, stmt.predicate)
+                return None
+            return stmt
+        ann = dict(annotations) if annotations is not None else {}
+        _annotate_robust_source(src, dst, ann, src_robust_desc)
+        ann["force_async_copy"] = True
+        ann["disable_tma"] = True
+        return _common_copy(
+            src,
+            dst,
+            coalesced_width=coalesced_width,
+            annotations=ann,
+            loop_layout=loop_layout,
+        )
+    _check_copy_tile_extents(src, dst)
     ann: dict = dict(annotations) if annotations is not None else {}
     if "disable_tma" not in ann and disable_tma:
         ann["disable_tma"] = disable_tma
@@ -143,6 +218,25 @@ def copy(
             ann["musa.scalar_lsu_copy"] = True
     else:
         _annotate_tme_cache(ann, inner_cache_policy, outer_cache_policy)
+
+    if (
+        ann.get("musa.scalar_robust_copy")
+        and get_extent(src) is None
+        and get_extent(dst) is None
+        and set(ann) <= {"src_robust_desc", "musa.scalar_robust_copy", "disable_tma"}
+        and loop_layout is None
+        and coalesced_width is None
+    ):
+        # Preserve elementwise semantics in Parallel loops while retaining
+        # the robust read bounds for the MUSA lowering pass.
+        value = src if src.dtype == dst.dtype else tirx.Cast(dst.dtype, src)
+        body = tirx.BufferStore(dst.buffer, value, dst.indices)
+        stmt = tirx.AttrStmt(src.buffer.data, "tl.musa.source_robust_desc", ann["src_robust_desc"], body)
+        if IRBuilder.is_in_scope():
+            with tir_builder.attr(stmt.node, stmt.attr_key, stmt.value):
+                tir_builder.buffer_store(body.buffer, body.value, body.indices, body.predicate)
+            return None
+        return stmt
 
     return _common_copy(
         src,
@@ -175,6 +269,9 @@ def async_copy(
     precedence over the corresponding keyword argument.
     """
     ann: dict = dict(annotations) if annotations is not None else {}
+    # Keep scalar copies as tile ops: the common no-annotation fast path is
+    # a synchronous BufferStore and would lose explicit wait ownership.
+    ann["is_async_copy"] = True
     _annotate_robust_source(src, dst, ann, src_robust_desc)
     return _common_async_copy(
         src,

@@ -63,9 +63,29 @@ def LowerAsyncCopy():
     return _ffi_api.LowerAsyncCopy()  # type: ignore
 
 
+def LowerExplicitAsyncCopy():
+    """Resolve scalar async requests with their enclosing vectorized loops."""
+    return _ffi_api.LowerExplicitAsyncCopy()  # type: ignore
+
+
+def LowerLegacyAsyncCopy():
+    """Lower legacy force-async hints after lane vectorization."""
+    return _ffi_api.LowerLegacyAsyncCopy()  # type: ignore
+
+
+def MergeAsyncCopyGuards():
+    """Merge invariant private-buffer guards around tagged copy groups."""
+    return _ffi_api.MergeAsyncCopyGuards()  # type: ignore
+
+
 def VectorizeSingleSide():
     """Form wide global accesses in pure copy loops when LDGSTG is enabled."""
     return _ffi_api.VectorizeSingleSide()  # type: ignore
+
+
+def MergeAsyncCopy():
+    """Merge contiguous narrow MUSA async copies with invariant predicates."""
+    return _ffi_api.MergeAsyncCopy()  # type: ignore
 
 
 __all__ = [
@@ -80,6 +100,10 @@ __all__ = [
     "LowerL2Persistent",
     "FlattenBufferWithoutPromotion",
     "LowerAsyncCopy",
+    "LowerExplicitAsyncCopy",
+    "LowerLegacyAsyncCopy",
+    "MergeAsyncCopyGuards",
+    "MergeAsyncCopy",
     "VectorizeSingleSide",
     "ProducerConsumerWarpSpecialized",
 ]

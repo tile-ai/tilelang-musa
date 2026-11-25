@@ -26,6 +26,7 @@ _DTYPES = [
     "float64",
 ]
 _POLICIES = [
+    ({"inner_persistence": "cache_persist", "outer_persistence": "cache_once", "chrnt": "l1", "l2": "new_alloc"}, (3, 1, 0, 0)),
     ({}, (4, 2, 0, 0)),
     ({"inner_persistence": "cache_none", "outer_persistence": "cache_none", "chrnt": "mcu", "l2": "new_alloc"}, (0, 0, 0, 0)),
     ({"inner_persistence": "cache_once", "outer_persistence": "cache_once", "chrnt": "slc", "l2": "bypass"}, (1, 1, 1, 1)),

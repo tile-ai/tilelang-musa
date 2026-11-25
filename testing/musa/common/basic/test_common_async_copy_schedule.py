@@ -15,6 +15,31 @@ _CONFIG = {
 }
 
 
+@tilelang.testing.requires_musa
+def test_sched_boundary_compiler_waited_copy():
+    @T.prim_func
+    def program(src: T.Tensor((8,), T.float32), dst: T.Tensor((8,), T.float32)):
+        with T.Kernel(1, threads=1):
+            shared = T.alloc_shared((4,), T.float32)
+            for stage in T.serial(2):
+                T.copy(src[stage * 4 : (stage + 1) * 4], shared, prefer_instruction="cp_async")
+                T.sched_boundary()
+                T.copy(shared, dst[stage * 4 : (stage + 1) * 4], prefer_instruction="sync")
+
+    kernel = tilelang.compile(
+        program,
+        target="musa",
+        execution_backend="tvm_ffi",
+        out_idx=[1],
+        pass_configs={"tl.disable_tma_lower": True, "tl.disable_warp_specialized": True},
+    )
+    source = kernel.get_kernel_source()
+    assert "tl::cp_async_gs" in source and "tl::sched_boundary();" in source
+    assert source.index("tl::cp_async_wait<0>") < source.index("tl::sched_boundary();")
+    values = torch.tensor([1.0, -2.0, 3.5, -4.5, 5.0, -6.0, 7.25, -8.25], dtype=torch.float32)
+    torch.testing.assert_close(kernel(values.to("musa")).cpu(), values, rtol=0, atol=0)
+
+
 def _kernel(threads=128, aliases=False):
     n = threads * 4
 
@@ -131,6 +156,27 @@ def test_sched_boundary_is_not_wait_or_barrier():
     assert "__syncthreads" not in source
     assert "cp_async_wait" not in source
     assert "fence_sys" not in source
+
+
+@tilelang.testing.requires_musa
+def test_async_copy_group_markers_codegen():
+    @T.prim_func
+    def kernel(out: T.Tensor((1,), T.int32)):
+        with T.Kernel(1, threads=32):
+            T.async_copy_commit_group(7)
+            T.async_copy_wait_group(7)
+            T.async_copy_commit_group(0)
+            T.async_copy_wait_group(0)
+            T.async_copy_commit_group(1)
+            T.async_copy_wait_group(1)
+            T.sched_boundary()
+            out[0] = 1
+
+    source = tilelang.lower(kernel, target="musa", enable_device_compile=False).kernel_source
+    for group in (7, 0, 1):
+        for action in ("commit", "wait"):
+            assert f"tl::async_copy_{action}_group<{group}>();" in source
+    assert "tl::sched_boundary();" in source
 
 
 @tilelang.testing.requires_musa

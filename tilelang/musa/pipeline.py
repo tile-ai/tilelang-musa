@@ -73,6 +73,7 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     LayoutVisual(mod)
     mod = MarkScalarFragmentLoops(disable_fragment_vectorize(pass_ctx))(mod)
     mod = tilelang.transform.LowerTileOp()(mod)
+    mod = tilelang.musa.transform.LowerExplicitAsyncCopy()(mod)
     mod = LowerScalarFragmentLoops(mod)
     mod = tilelang.transform.VerifyReducerConsumed()(mod)
     mod = tilelang.musa.transform.LowerTMEIntrin()(mod)
@@ -114,6 +115,7 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     mod = s_tir.transform.InferFragment()(mod)
     mod = tilelang.transform.LowerThreadAllreduce()(mod)
     mod = tilelang.musa.transform.VectorizeSingleSide()(mod)
+    mod = tilelang.musa.transform.LowerLegacyAsyncCopy()(mod)
     # Rewrite robust reads before LDG lowering so neither path can discard
     # the other one's source bounds. Host descriptors are prepared before
     # host/device splitting, just like the existing TME descriptor path.
@@ -142,8 +144,10 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     if target_get_arch(target) == "mp_31":
         mod = tilelang.musa.transform.LowerPartialThreadSync()(mod)
     mod = tilelang.musa.transform.LowerAsyncCopy()(mod)
+    mod = tilelang.musa.transform.MergeAsyncCopy()(mod)
     mod = tilelang.transform.LowerAccessPtr()(mod)
     mod = tilelang.transform.MergeIfStmt()(mod)
+    mod = tilelang.musa.transform.MergeAsyncCopyGuards()(mod)
     mod = tilelang.transform.MakePackedAPI()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.transform.LowerDeviceKernelLaunch()(mod)

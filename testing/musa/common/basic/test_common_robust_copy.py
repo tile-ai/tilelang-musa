@@ -58,6 +58,33 @@ def test_robust_copy_values_and_descriptor(dtype, instruction):
 
 
 @tilelang.testing.requires_musa
+@pytest.mark.parametrize("instruction", ["sync", "cp_async", "explicit"])
+def test_robust_descriptors_keep_distinct_source_buffers(instruction):
+    @T.prim_func
+    def program(a: T.Tensor((128,), T.float32), b: T.Tensor((128,), T.float32), out: T.Tensor((2, 128), T.float32)):
+        with T.Kernel(1, threads=128):
+            a_shared = T.alloc_shared((128,), T.float32)
+            b_shared = T.alloc_shared((128,), T.float32)
+            a_desc = T.make_robust_desc(T.address_of(a[0]), 128 * 4)
+            b_desc = T.make_robust_desc(T.address_of(b[0]), 128 * 4)
+            if instruction == "explicit":
+                T.async_copy(a, a_shared, src_robust_desc=a_desc)
+                T.async_copy(b, b_shared, src_robust_desc=b_desc)
+                T.ptx_wait_group(0)
+                T.sync_threads()
+            else:
+                T.copy(a, a_shared, prefer_instruction=instruction, src_robust_desc=a_desc)
+                T.copy(b, b_shared, prefer_instruction=instruction, src_robust_desc=b_desc)
+            T.copy(a_shared, out[0, :], prefer_instruction="sync")
+            T.copy(b_shared, out[1, :], prefer_instruction="sync")
+
+    kernel = tilelang.compile(program, target="musa", out_idx=[2], execution_backend="tvm_ffi", pass_configs=PASS_CONFIGS)
+    a = torch.arange(128, dtype=torch.float32, device="musa") + 3
+    b = -torch.arange(128, dtype=torch.float32, device="musa") - 13
+    torch.testing.assert_close(kernel(a, b), torch.stack((a, b)), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
 @pytest.mark.parametrize("instruction", ["sync", "cp_async"])
 @pytest.mark.parametrize("dtype", ["float32", "float16", "uint8"])
 @pytest.mark.parametrize("begin,valid", [(0, 0), (0, 64), (3, 17)])
@@ -139,6 +166,63 @@ def test_scalar_robust_explicit_async_copy(descriptor_form):
 
 
 @tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype,width", [("float16", 2), ("float16", 4), ("float16", 8), ("bfloat16", 8), ("float32", 4)])
+@pytest.mark.parametrize("automatic", [False, True])
+def test_explicit_async_scalar_copy_uses_enclosing_vector_width(dtype, width, automatic):
+    n = 128 * width
+    element_bytes = tvm.DataType(dtype).bits // 8
+
+    @T.prim_func
+    def program(src: T.Tensor((n,), dtype), dst: T.Tensor((n,), dtype)):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared((n,), dtype)
+            tx = T.get_thread_binding()
+            desc = T.make_robust_desc(T.address_of(src[width]), (n - 2 * width) * element_bytes)
+            for v in T.vectorized(width):
+                T.async_copy(src[(tx ^ 1) * width + v], shared[tx * width + v], src_robust_desc=desc)
+            T.ptx_wait_group(0)
+            T.sync_threads()
+            T.copy(shared, dst, prefer_instruction="sync")
+
+    kernel = _compile(
+        program,
+        {
+            tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
+            tilelang.PassConfigKey.TL_ENABLE_ASYNC_COPY: automatic,
+        },
+    )
+    source = kernel.get_kernel_source()
+    assert f"tl::cp_async_gs_robust<{width * element_bytes}>" in source
+    assert source.count("tl::cp_async_wait<0>()") == 1
+    assert "tl::robust_load<" not in source
+    values = torch.arange(n, dtype=torch.float32).to(getattr(torch, dtype))
+    masked = values.clone()
+    masked[:width] = 0
+    masked[-width:] = 0
+    expected = masked.reshape(128, width)[torch.arange(128) ^ 1].reshape(-1)
+    torch.testing.assert_close(kernel(values.to("musa")).cpu(), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("width,stride", [(1, 1), (8, 2)])
+def test_explicit_async_scalar_copy_rejects_illegal_vector_packet(width, stride):
+    @T.prim_func
+    def program(src: T.Tensor((128 * width * stride,), T.bfloat16), dst: T.Tensor((128 * width,), T.bfloat16)):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared((128 * width,), T.bfloat16)
+            tx = T.get_thread_binding()
+            desc = T.make_robust_desc(T.address_of(src[0]), 128 * width * stride * 2)
+            for v in T.vectorized(width):
+                T.async_copy(src[tx * width * stride + v * stride], shared[tx * width + v], src_robust_desc=desc)
+            T.ptx_wait_group(0)
+            T.sync_threads()
+            T.copy(shared, dst, prefer_instruction="sync")
+
+    with pytest.raises(tvm.error.InternalError, match="no SIMT fallback is allowed"):
+        _compile(program)
+
+
+@tilelang.testing.requires_musa
 def test_musa_async_copy_dialect_export():
     import tilelang.musa.language as M
     from tilelang.language.copy_op import async_copy as common_async_copy
@@ -166,9 +250,9 @@ def test_vectorized_scalar_robust_copy_wait(disable_sync):
         {tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: disable_sync},
     )
     source = kernel.get_kernel_source()
-    # Each scalar T.copy retains its synchronous contract, so its wait must
-    # survive even when written in a vectorized loop.
-    assert "tl::cp_async_gs_robust<4>" in source
+    # The pure contiguous run can be widened, but T.copy must still complete
+    # before consumption even when automatic ThreadSync is disabled.
+    assert "tl::cp_async_gs_robust<16>" in source
     assert "tl::cp_async_wait<0>()" in source
     values = torch.tensor([1.0, -2.0, 3.0, -4.0], device="musa")
     expected = torch.tensor([0.0, -2.0, 3.0, 0.0])
@@ -421,6 +505,125 @@ def _shared_source_kernel(src: T.Tensor((64,), T.float32), dst: T.Tensor((64,), 
 def test_robust_copy_rejects_shared_source():
     with pytest.raises(Exception, match="requires a global-memory source"):
         _compile(_shared_source_kernel)
+
+
+def _small_robust_kernel(mode, dtype="float32"):
+    element_bytes = tvm.DataType(dtype).bits // 8
+
+    @T.prim_func
+    def kernel(src: T.Tensor((4,), dtype), dst: T.Tensor((4,), dtype)):
+        with T.Kernel(1, threads=1 if mode == "vector_async" else 4):
+            tid = T.get_thread_binding()
+            local = T.alloc_local((1,), dtype)
+            shared = T.alloc_shared((4,), dtype)
+            if mode == "zero":
+                descriptor = T.make_robust_desc(T.address_of(src[0]), 0)
+            else:
+                descriptor = T.make_robust_desc(T.address_of(src[1]), 2 * element_bytes)
+            if mode == "local":
+                T.copy(src[tid], local, src_robust_desc=descriptor)
+                dst[tid] = local[0]
+            elif mode == "scalar_sync":
+                T.copy(src[tid], shared[tid], src_robust_desc=descriptor)
+                dst[tid] = shared[tid]
+            elif mode == "scalar_async":
+                T.copy(src[tid], shared[tid], prefer_instruction="cp_async", src_robust_desc=descriptor)
+                dst[tid] = shared[tid]
+            else:
+                if mode == "vector_async":
+                    for v in T.vectorized(4):
+                        T.copy(src[v], shared[v], prefer_instruction="cp_async", src_robust_desc=descriptor)
+                else:
+                    T.copy(src, shared, prefer_instruction="cp_async", src_robust_desc=descriptor)
+                T.copy(shared, dst, prefer_instruction="sync")
+
+    return kernel
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "mode,dtype",
+    [
+        ("local", "float32"),
+        ("tile_async", "float32"),
+        ("scalar_sync", "float32"),
+        ("scalar_async", "float32"),
+        ("vector_async", "float32"),
+        ("local", "float16"),
+        ("zero", "float32"),
+    ],
+)
+def test_small_robust_copy_modes(mode, dtype):
+    compiled = _compile(_small_robust_kernel(mode, dtype))
+    source = compiled.get_kernel_source()
+    assert "const tl::robust_desc_t" in source
+    assert "tl::make_robust_desc(" not in source
+    if mode in ("tile_async", "scalar_async", "vector_async", "zero"):
+        width = 16 if mode == "vector_async" else 4
+        assert f"tl::cp_async_gs_robust<{width}>" in source
+        assert "tl::robust_load" not in source
+        assert "tl::cp_async_wait<0>()" in source
+    values = torch.tensor([1.0, -2.0, 3.0, -4.0], dtype=getattr(torch, dtype), device="musa")
+    expected = torch.zeros_like(values) if mode == "zero" else torch.tensor([0.0, -2.0, 3.0, 0.0], dtype=values.dtype, device="musa")
+    torch.testing.assert_close(compiled(values), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
+def test_small_robust_scalar_get_tir():
+    @tilelang.jit(target="musa", out_idx=[1], pass_configs=PASS_CONFIGS)
+    def program():
+        return _small_robust_kernel("scalar_sync")
+
+    assert isinstance(program.get_tir(), tvm.tirx.PrimFunc)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("backend", ["tvm_ffi", "cython"])
+def test_robust_host_descriptor_select_size(backend):
+    @T.prim_func
+    def kernel(src: T.Tensor((4,), T.float32), dst: T.Tensor((4,), T.float32), valid: T.int32):
+        with T.Kernel(1, threads=4):
+            tid = T.get_thread_binding()
+            local = T.alloc_local((1,), T.float32)
+            descriptor = T.make_robust_desc(T.address_of(src[1]), T.Select(valid > 0, 8, 4))
+            T.copy(src[tid], local, src_robust_desc=descriptor)
+            dst[tid] = local[0]
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1], execution_backend=backend, pass_configs=PASS_CONFIGS)
+    assert "const tl::robust_desc_t" in compiled.get_kernel_source()
+    values = torch.tensor([1.0, -2.0, 3.0, -4.0], device="musa")
+    for valid in (-1, 1):
+        expected = torch.tensor([0.0, -2.0, 3.0 if valid > 0 else 0.0, 0.0], device="musa")
+        torch.testing.assert_close(compiled(values, valid), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("manual_wait", [False, True])
+def test_small_explicit_robust_copy_wait(manual_wait):
+    @T.prim_func
+    def kernel(src: T.Tensor((4,), T.float32), dst: T.Tensor((4,), T.float32)):
+        with T.Kernel(1, threads=1):
+            shared = T.alloc_shared((4,), T.float32)
+            descriptor = T.make_robust_desc(T.address_of(src[1]), 8)
+            T.async_copy(src, shared, src_robust_desc=descriptor)
+            if manual_wait:
+                T.ptx_wait_group(0)
+            T.copy(shared, dst, prefer_instruction="sync")
+
+    configs = {**PASS_CONFIGS, "tl.disable_thread_storage_sync": True}
+    if manual_wait:
+        compiled = tilelang.compile(kernel, target="musa", out_idx=[1], pass_configs=configs)
+        source = compiled.get_kernel_source()
+        values = torch.tensor([1.0, -2.0, 3.0, -4.0], device="musa")
+        torch.testing.assert_close(compiled(values).cpu(), torch.tensor([0.0, -2.0, 3.0, 0.0]), rtol=0, atol=0)
+    else:
+        # No wait is deliberately invalid for consumption: inspect only.
+        target = tvm.target.Target("musa")
+        with target, tvm.transform.PassContext(config=configs):
+            source = tilelang.lower(kernel, target=target, enable_device_compile=False).kernel_source
+    assert "tl::cp_async_gs_robust<16>" in source
+    assert ("tl::cp_async_wait<0>()" in source) == manual_wait
+    assert "tl::robust_load" not in source
 
 
 if __name__ == "__main__":

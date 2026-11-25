@@ -1,6 +1,5 @@
 /* Lower robust copy reads and hoist host-evaluable MUSA bounds descriptors. */
 
-#include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/extra/structural_hash.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/transform.h>
@@ -49,11 +48,26 @@ private:
   }
 
   void VisitExpr_(const BufferLoadNode *op) final {
-    // Only uniform global loads may contribute to a device descriptor. Host
-    // descriptors must never read the contents of device memory.
-    if (!allow_device_loads_ || op->buffer.scope() != "global" ||
-        !allowed_vars_.count(op->buffer->data.get())) {
+    // Host descriptors must never read the contents of device memory. Device
+    // descriptor checks may also see scalar alloc_var bindings as local
+    // buffer loads; their data vars are admitted only after the binding has
+    // been proven uniform by the surrounding mutator.
+    bool allowed_scope = op->buffer.scope() == "global" ||
+                         op->buffer.scope() == "local" ||
+                         op->buffer.scope().find("local.") == 0;
+    if (!allow_device_loads_ || !allowed_scope ||
+        (op->buffer.scope() == "global" &&
+         !allowed_vars_.count(op->buffer->data.get()))) {
       valid_ = false;
+      return;
+    }
+    // A local alloc_var is a block-local scalar binding. Its data pointer is
+    // not a value dependency; only the access indices can vary by thread.
+    if (op->buffer.scope() == "local" ||
+        op->buffer.scope().find("local.") == 0) {
+      for (const PrimExpr &index : op->indices) {
+        VisitExpr(index);
+      }
       return;
     }
     ExprVisitor::VisitExpr_(op);
@@ -62,7 +76,12 @@ private:
   void VisitExpr_(const CallNode *op) final {
     if (op->op.same_as(builtin::address_of()) && op->args.size() == 1U) {
       const auto *load = op->args[0].as<BufferLoadNode>();
-      if (!load || !allowed_vars_.count(load->buffer->data.get())) {
+      // Forming an address is not a device-memory read. Preserve host
+      // descriptors for parameter buffers; device-only aliases may also form
+      // a uniform address, but must not escape into host initialization.
+      if (!load || load->buffer.scope() != "global" ||
+          (!allow_device_loads_ &&
+           !allowed_vars_.count(load->buffer->data.get()))) {
         valid_ = false;
         return;
       }
@@ -280,7 +299,9 @@ private:
   std::unordered_set<const VarNode *> uniform_vars_;
   PrimExpr source_desc_;
   const VarNode *source_buffer_{nullptr};
-  std::unordered_map<Call, Var, StructuralHash, StructuralEqual>
+  // Structurally identical Buffer declarations may still refer to distinct
+  // allocations. Descriptor reuse must preserve the source pointer identity.
+  std::unordered_map<Call, Var, StructuralHash, tirx::ExprDeepEqual>
       descriptor_map_;
   std::vector<std::pair<Call, Var>> descriptors_;
 };

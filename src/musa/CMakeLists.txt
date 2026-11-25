@@ -86,6 +86,8 @@ list(APPEND TILE_LANG_SRCS
   src/musa/op/transpose.cc
   src/musa/transform/async_copy_injector.cc
   src/musa/transform/lower_async_copy.cc
+  src/musa/transform/merge_async_copy.cc
+  src/musa/transform/merge_async_copy_guards.cc
   src/musa/transform/annotate_runtime_pointer_tme_copies.cc
   src/musa/transform/lower_ldg_stg.cc
   src/musa/transform/lower_lsu_copy.cc

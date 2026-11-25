@@ -167,3 +167,62 @@ def test_musa_clear_shared_runtime_values():
 
     ref = torch.zeros((_M, _K), dtype=torch.int32)
     torch.testing.assert_close(out.cpu(), ref, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("value", [-7, -128, -1, 5])
+@pytest.mark.parametrize("runtime", [False, True])
+def test_fill_negative_int8_region(value, runtime):
+    @T.prim_func
+    def kernel(out: T.Tensor((8, 128), T.int8), fill_value: T.int32):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared((8, 128), T.int8)
+            T.fill(shared, T.Cast(T.int8, fill_value) if runtime else value)
+            T.copy(shared, out)
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[0])
+    torch.testing.assert_close(compiled(value).cpu(), torch.full((8, 128), value, dtype=torch.int8), atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dynamic_region", [False, True])
+def test_fill_dynamic_buffer_region(dynamic_region):
+    length = T.dynamic("length")
+
+    @T.prim_func
+    def kernel(out: T.Tensor((length,), T.int64), start: T.int32, end: T.int32):
+        with T.Kernel(length, threads=128):
+            if dynamic_region:
+                lower = T.alloc_var(T.int32, init=start)
+                upper = T.alloc_var(T.int32, init=end)
+                T.fill(out[lower:upper], 0)
+            else:
+                T.fill(out[0:128], 0)
+
+    compiled = tilelang.compile(kernel, target="musa", pass_configs={"tl.disable_warp_specialized": True})
+    output = torch.ones((256,), dtype=torch.int64, device="musa")
+    compiled(output, 0, 128)
+    expected = torch.ones((256,), dtype=torch.int64)
+    expected[:128] = 0
+    torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+def test_clear_shared_operand_before_gemm():
+    @T.prim_func
+    def kernel(A: T.Tensor((1024, 1024), T.float16), B: T.Tensor((1024, 1024), T.float16), C: T.Tensor((1024, 1024), T.float16)):
+        with T.Kernel(8, 8, threads=128) as (bx, by):
+            a = T.alloc_shared((128, 32), T.float16)
+            b = T.alloc_shared((128, 32), T.float16)
+            accumulator = T.alloc_fragment((128, 128), T.float32)
+            T.clear(accumulator)
+            for k in T.Pipelined(32, num_stages=0):
+                T.copy(A[by * 128, k * 32], a)
+                T.clear(a)
+                T.copy(B[bx * 128, k * 32], b)
+                T.gemm(a, b, accumulator, transpose_B=True)
+            T.copy(accumulator, C[by * 128, bx * 128])
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[2])
+    a, b = [torch.randn((1024, 1024), dtype=torch.float16, device="musa") for _ in range(2)]
+    torch.testing.assert_close(compiled(a, b).cpu(), torch.zeros((1024, 1024), dtype=torch.float16), atol=0, rtol=0)

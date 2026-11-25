@@ -67,6 +67,11 @@ def test_lsu_copy_dtype_scope(dtype, scope, is_volatile):
 
 
 _POLICIES = [
+    ({"inner_cache_policy": "cache_persist", "outer_cache_policy": "cache_once", "chrnt": "l1", "l2": "new_alloc"}, "3, 1, 0, 0, false"),
+    (
+        {"inner_cache_policy": "last_use", "outer_cache_policy": "cache_persist", "chrnt": "l2_l3", "l2": "bypass", "is_volatile": True},
+        "5, 3, 1, 1, true",
+    ),
     ({"is_volatile": False}, "4, 2, 0, 0, false"),
     ({"inner_cache_policy": "last_use"}, "5, 2, 0, 0, false"),
     ({"inner_cache_policy": "no_override"}, "4, 2, 0, 0, false"),

@@ -31,14 +31,49 @@ namespace tl {
 using namespace tirx;
 using namespace ffi;
 
+// Ordered shared-layout annotations can leave (x % cycle) // line inside
+// the XOR phase. Normalize the quotient before simplifying the enclosing
+// expression, so aligned lane offsets disappear from the phase. This identity
+// holds for negative x as well; only positive, divisible hardware sizes
+// qualify.
+class SwizzleOffsetNormalizer : public StmtExprMutator {
+public:
+  explicit SwizzleOffsetNormalizer(arith::Analyzer *analyzer)
+      : analyzer_(analyzer) {}
+
+  PrimExpr VisitExpr_(const FloorDivNode *op) final {
+    PrimExpr expr = StmtExprMutator::VisitExpr_(op);
+    const auto *div = expr.as<FloorDivNode>();
+    if (!div) {
+      return expr;
+    }
+    const auto *mod = div->a.as<FloorModNode>();
+    const auto *line = div->b.as<IntImmNode>();
+    const auto *cycle = mod ? mod->b.as<IntImmNode>() : nullptr;
+    if (line && cycle && line->value > 0 && cycle->value > 0 &&
+        cycle->value % line->value == 0) {
+      PrimExpr quotient = analyzer_->Simplify(FloorDiv(mod->a, div->b));
+      return FloorMod(quotient,
+                      make_const(div->b.dtype(), cycle->value / line->value));
+    }
+    return expr;
+  }
+
+private:
+  arith::Analyzer *analyzer_;
+};
+
 class MUSAAsyncCopyInjector : public StmtMutator {
 public:
   explicit MUSAAsyncCopyInjector(const MUSAAsyncCopyOptions &options)
-      : async_without_async_commit_wait_(
+      : explicit_markers_only_(options.explicit_markers_only),
+        async_without_async_commit_wait_(
             options.async_without_async_commit_wait),
         automatic_conversion_(options.automatic_conversion),
         enable_auto_async_copy_(options.enable_auto_async_copy),
-        disable_predicated_async_copy_(options.disable_predicated_async_copy) {}
+        disable_predicated_async_copy_(options.disable_predicated_async_copy),
+        lower_force_async_copy_(options.lower_force_async_copy),
+        disable_force_async_wait_(options.disable_force_async_wait) {}
 
   bool InjectedMUSAAsyncCopy() const { return injected_ptx_async_copy_; }
 
@@ -59,7 +94,35 @@ public:
   }
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key == kForceMUSAAsyncCopy) {
+      if (!lower_force_async_copy_) {
+        return GetRef<AttrStmt>(op);
+      }
+      bool previous = in_force_async_copy_;
+      in_force_async_copy_ = true;
+      Stmt body = VisitStmt(op->body);
+      in_force_async_copy_ = previous;
+      return body;
+    }
+    if (op->attr_key == kExplicitMUSAScalarAsyncCopy) {
+      const int previous_count = injection_count_;
+      ++explicit_marker_depth_;
+      Stmt body = VisitStmt(op->body);
+      --explicit_marker_depth_;
+      ICHECK_GT(injection_count_, previous_count)
+          << "T.async_copy requires an eligible global-to-shared vectorized "
+             "copy; no SIMT fallback is allowed. vectorized lanes="
+          << current_vectorized_lanes_ << ", scalar copy=" << op->body;
+      if (current_vectorized_lanes_ > 1) {
+        ++deferred_commits_;
+        return body;
+      }
+      return SeqStmt({body, MakeCommitGroupStmt()});
+    }
     if (op->attr_key == kDisableMUSAAutoAsyncCopy) {
+      if (explicit_markers_only_ || lower_force_async_copy_) {
+        return GetRef<AttrStmt>(op);
+      }
       // A synchronous Copy is not a new automatic-conversion candidate.
       return op->body;
     }
@@ -101,6 +164,7 @@ public:
     // TileLang records logical element counts in tl.ptx_cp_async. The final
     // PTX byte width is derived later from the access_ptr dtype, so subbyte
     // dtypes such as int4/fp4/int2/int1 remain representable here.
+    const int previous_deferred_commits = deferred_commits_;
     int previous_vectorized_lanes = current_vectorized_lanes_;
     bool pushed_vectorized_loop = false;
     if (op->kind == ForKind::kVectorized) {
@@ -121,6 +185,17 @@ public:
       active_vectorized_loops_.pop_back();
     }
     current_vectorized_lanes_ = previous_vectorized_lanes;
+    if (pushed_vectorized_loop && previous_vectorized_lanes == 1 &&
+        deferred_commits_ != previous_deferred_commits) {
+      const auto analysis = AnalyzeCopyRegion(Downcast<For>(stmt)->body);
+      ICHECK(analysis.is_pure_copy_region && analysis.commit == 0 &&
+             analysis.wait == 0)
+          << "Vectorized scalar T.async_copy requires a pure copy region; "
+             "place waits and other effects outside the vectorized loop.";
+      // A commit inside the lane loop prevents VectorizeLoop from forming
+      // the final 4/8/16-byte packet. Commit once after that packet instead.
+      return SeqStmt({stmt, MakeCommitGroupStmt()});
+    }
     if (automatic_conversion_ && pending_sync_copies_ &&
         !UseExplicitAsyncSemantics()) {
       // A following iteration may overwrite the same shared addresses. Close
@@ -159,8 +234,10 @@ public:
       }
       return MakeCPAsyncStmtFromLoads(
           store,
-          /*dst_base_load=*/BufferLoad(store->buffer, store->indices),
-          /*src_base_load=*/BufferLoad(load->buffer, load->indices),
+          /*dst_base_load=*/
+          BufferLoad(store->buffer, NormalizeSwizzleIndices(store->indices)),
+          /*src_base_load=*/
+          BufferLoad(load->buffer, NormalizeSwizzleIndices(load->indices)),
           /*num_elems=*/index_info->per_access_num_elems, predicated,
           predicate_value);
     }
@@ -349,7 +426,9 @@ public:
   }
 
   Stmt VisitStmt_(const BufferStoreNode *store) final {
-    if (!IsSharedBuffer(store->buffer) || !enable_auto_async_copy_) {
+    if ((explicit_markers_only_ && explicit_marker_depth_ == 0) ||
+        !IsSharedBuffer(store->buffer) ||
+        (!enable_auto_async_copy_ && !in_force_async_copy_)) {
       return StmtMutator::VisitStmt_(store);
     }
 
@@ -366,9 +445,9 @@ public:
           return StmtMutator::VisitStmt_(store);
         }
       }
-      const bool apply_auto_policy = automatic_conversion_ &&
-                                     disable_predicated_async_copy_ &&
-                                     !UseExplicitAsyncSemantics();
+      const bool apply_auto_policy =
+          (automatic_conversion_ || lower_force_async_copy_) &&
+          disable_predicated_async_copy_ && !UseExplicitAsyncSemantics();
       bool nonuniform = predicate.defined() &&
                         (thread_vars_.empty() ||
                          UsesVar(predicate.value(), [&](const VarNode *v) {
@@ -379,12 +458,20 @@ public:
       }
       bool conditional =
           apply_auto_policy && predicate.defined() && !nonuniform;
+      // Only automatic conversion is disabled for robust reads. An explicit
+      // async Copy or cp_async preference must still issue its requested copy.
+      if (automatic_conversion_ && in_robust_source_ &&
+          explicit_marker_depth_ == 0) {
+        return StmtMutator::VisitStmt_(store);
+      }
       Optional<Stmt> injected =
           TryInjectMUSA(load, store, predicate.defined() && !conditional,
                         predicate.defined() ? predicate.value() : PrimExpr());
       if (injected.defined()) {
+        ++injection_count_;
         injected_ptx_async_copy_ = true;
-        if (!UseExplicitAsyncSemantics()) {
+        if (!UseExplicitAsyncSemantics() &&
+            !(in_force_async_copy_ && disable_force_async_wait_)) {
           pending_sync_copies_ = true;
           uncommitted_sync_copies_ = true;
           pending_destinations_.insert(store->buffer->data.get());
@@ -540,8 +627,10 @@ private:
       PrimExpr dst_base = ExtractVectorBase(dst_index);
       int elements = total_bits / load->buffer->dtype.bits();
       if (!src_base.defined() || !dst_base.defined() ||
-          !analyzer_.CanProveEqual(FloorMod(src_base, elements), 0) ||
-          !analyzer_.CanProveEqual(FloorMod(dst_base, elements), 0)) {
+          !analyzer_.CanProveEqual(
+              FloorMod(src_base, make_const(src_base.dtype(), elements)), 0) ||
+          !analyzer_.CanProveEqual(
+              FloorMod(dst_base, make_const(dst_base.dtype(), elements)), 0)) {
         return std::nullopt;
       }
     }
@@ -650,37 +739,29 @@ private:
   }
 
   // ---- Vectorized-offset contiguity helpers ----
-  static bool TryGetConstInt64(const PrimExpr &expr, int64_t *value) {
-    if (const auto *imm = expr.as<IntImmNode>()) {
-      *value = imm->value;
-      return true;
-    }
-    return false;
+  Array<PrimExpr> NormalizeSwizzleIndices(const Array<PrimExpr> &indices) {
+    SwizzleOffsetNormalizer normalizer(&analyzer_);
+    return indices.Map(
+        [&](const PrimExpr &index) { return normalizer(index); });
   }
 
   bool HasUnitStrideForVectorizedLoop(const PrimExpr &expr,
                                       const ActiveVectorizedLoop &loop) {
-    PrimExpr prev = analyzer_.Simplify(
-        Substitute(expr, {{loop.loop_var, IntImm(loop.loop_var->dtype, 0)}}));
+    SwizzleOffsetNormalizer normalizer(&analyzer_);
+    PrimExpr prev = analyzer_.Simplify(normalizer(
+        Substitute(expr, {{loop.loop_var, IntImm(loop.loop_var->dtype, 0)}})));
 
-    int64_t stride = 0;
     for (int value = 1; value < loop.extent; ++value) {
-      PrimExpr curr = analyzer_.Simplify(Substitute(
-          expr, {{loop.loop_var, IntImm(loop.loop_var->dtype, value)}}));
-      PrimExpr delta = analyzer_.Simplify(curr - prev);
-      int64_t delta_value = 0;
-      if (!TryGetConstInt64(delta, &delta_value)) {
-        return false;
-      }
-      if (value == 1) {
-        stride = delta_value;
-      } else if (delta_value != stride) {
+      PrimExpr curr = analyzer_.Simplify(normalizer(Substitute(
+          expr, {{loop.loop_var, IntImm(loop.loop_var->dtype, value)}})));
+      // Swizzled panel offsets can be provably consecutive even when the
+      // simplifier does not reduce their difference to an IntImm.
+      if (!analyzer_.CanProveEqual(curr, prev + 1)) {
         return false;
       }
       prev = curr;
     }
-
-    return stride == 1;
+    return true;
   }
 
   bool HasContiguousVectorizedOffsets(const PrimExpr &src_index,
@@ -841,11 +922,18 @@ private:
   // Note: AnalyzeCopyRegion replaces both the old `IsPureCopyRegion` and
   // `SummarizeAsyncIntrinsics` helpers to avoid redundant traversals.
 
+  bool explicit_markers_only_{false};
+  int explicit_marker_depth_{0};
+  int injection_count_{0};
+  int deferred_commits_{0};
   bool async_without_async_commit_wait_{false};
   bool automatic_conversion_{false};
   bool enable_auto_async_copy_{true};
   bool disable_predicated_async_copy_{true};
   bool in_robust_source_{false};
+  bool lower_force_async_copy_{false};
+  bool disable_force_async_wait_{false};
+  bool in_force_async_copy_{false};
   std::unordered_set<const VarNode *> thread_vars_;
   std::unordered_set<const ffi::Object *> completed_auto_scopes_;
   int current_vectorized_lanes_{1};

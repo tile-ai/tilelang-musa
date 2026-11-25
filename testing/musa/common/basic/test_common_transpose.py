@@ -52,23 +52,26 @@ def _make_input(shape, dtype):
     raise TypeError(f"unsupported dtype: {dtype}")
 
 
-def _make_transpose_kernel(dtype):
+def _make_transpose_kernel(dtype, shape=(_M, _N), block_shape=(_BLOCK_M, _BLOCK_N)):
+    m, n = shape
+    block_m, block_n = block_shape
+
     @T.prim_func
     def kernel(
-        src: T.Tensor((_M, _N), dtype),
-        dst: T.Tensor((_N, _M), dtype),
+        src: T.Tensor((m, n), dtype),
+        dst: T.Tensor((n, m), dtype),
     ):
-        with T.Kernel(T.ceildiv(_N, _BLOCK_N), T.ceildiv(_M, _BLOCK_M), threads=128) as (
+        with T.Kernel(T.ceildiv(n, block_n), T.ceildiv(m, block_m), threads=128) as (
             bx,
             by,
         ):
-            tile = T.alloc_shared((_BLOCK_M, _BLOCK_N), dtype)
-            tile_t = T.alloc_shared((_BLOCK_N, _BLOCK_M), dtype)
+            tile = T.alloc_shared((block_m, block_n), dtype)
+            tile_t = T.alloc_shared((block_n, block_m), dtype)
 
             T.copy(
                 src[
-                    by * _BLOCK_M : (by + 1) * _BLOCK_M,
-                    bx * _BLOCK_N : (bx + 1) * _BLOCK_N,
+                    by * block_m : (by + 1) * block_m,
+                    bx * block_n : (bx + 1) * block_n,
                 ],
                 tile,
             )
@@ -76,8 +79,8 @@ def _make_transpose_kernel(dtype):
             T.copy(
                 tile_t,
                 dst[
-                    bx * _BLOCK_N : (bx + 1) * _BLOCK_N,
-                    by * _BLOCK_M : (by + 1) * _BLOCK_M,
+                    bx * block_n : (bx + 1) * block_n,
+                    by * block_m : (by + 1) * block_m,
                 ],
             )
 
@@ -117,3 +120,24 @@ def test_musa_transpose_runtime_values(dtype):
     torch.musa.synchronize()
 
     torch.testing.assert_close(out.cpu(), src.cpu().T, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "shape,block_shape",
+    [
+        ((128, 128), (128, 128)),
+        ((256, 256), (128, 128)),
+        ((128, 256), (128, 256)),
+        ((512, 512), (128, 128)),
+    ],
+)
+def test_large_shared_transpose(shape, block_shape):
+    compiled = tilelang.compile(
+        _make_transpose_kernel(T.float16, shape, block_shape),
+        target="musa",
+        out_idx=[1],
+        pass_configs={"tl.disable_warp_specialized": True},
+    )
+    values = torch.randn(shape, dtype=torch.float16, device="musa")
+    torch.testing.assert_close(compiled(values).cpu(), values.cpu().T, atol=0, rtol=0)
