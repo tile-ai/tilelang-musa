@@ -33,6 +33,74 @@ def _compile(func, out_idx=(2,), configs=None):
     return tilelang.compile(func, out_idx=list(out_idx), target="musa", execution_backend="tvm_ffi", pass_configs=configs or {})
 
 
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("mode", ["ordinary", "slice", "ramp"])
+def test_small_mixed_multiply_forms(mode):
+    if mode == "ordinary":
+
+        @T.prim_func
+        def func(A: T.Tensor((4,), T.float16), B: T.Tensor((4,), T.float32), C: T.Tensor((4,), T.bfloat16)):
+            with T.Kernel(1, threads=1):
+                for i in T.Parallel(4):
+                    C[i] = T.Cast(T.bfloat16, A[i] * B[i])
+    else:
+        func, _ = _kernel(mode=mode, blocks=1, threads=1)
+
+    compiled = _compile(func, configs={"tl.enable_musa_burst": True, "tl.enable_fast_math": False})
+    if mode != "ordinary":
+        assert "tl::mul_half_float_to_bfloat16_x4<" in compiled.get_kernel_source()
+    generator = torch.Generator().manual_seed(2333)
+    a = torch.randn(4, generator=generator).half()
+    b = torch.randn(4, generator=generator)
+    inputs = (a.to("musa"), b.to("musa"))
+    actual = compiled(*inputs).cpu()
+    if mode == "ordinary":
+        expected = (a.float() * b).bfloat16()
+    else:
+
+        @T.prim_func
+        def native(A: T.Tensor((4,), T.float16), B: T.Tensor((4,), T.float32), C: T.Tensor((4,), T.bfloat16)):
+            with T.Kernel(1, threads=1):
+                T.import_source(_NATIVE)
+                T.call_extern("handle", "native_mixed_mul", A.data, B.data, C.data, 0)
+
+        # The native API rounds the product directly to BF16. FP32 multiply
+        # followed by a BF16 cast is not a valid oracle for all of its inputs.
+        expected = _compile(native)(*inputs).cpu()
+    torch.testing.assert_close(actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("burst", [False, True])
+def test_mixed_rounding_requires_explicit_interface(burst):
+    @T.prim_func
+    def ordinary(A: T.Tensor((4,), T.float16), B: T.Tensor((4,), T.float32), C: T.Tensor((4,), T.bfloat16)):
+        with T.Kernel(1, threads=1):
+            for i in T.Parallel(4):
+                C[i] = T.Cast(T.bfloat16, A[i] * B[i])
+
+    @T.prim_func
+    def native(A: T.Tensor((4,), T.float16), B: T.Tensor((4,), T.float32), C: T.Tensor((4,), T.bfloat16)):
+        with T.Kernel(1, threads=1):
+            T.import_source(_NATIVE)
+            T.call_extern("handle", "native_mixed_mul", A.data, B.data, C.data, 0)
+
+    configs = {"tl.enable_musa_burst": burst, "tl.enable_fast_math": False}
+    compiled = _compile(ordinary, configs=configs)
+    assert "tl::mul_half_float_to_bfloat16_x4<" not in compiled.get_kernel_source()
+    a = torch.full((4,), 1.2353515625, dtype=torch.float16)
+    b = torch.full((4,), 0.7446640133857727, dtype=torch.float32)
+    inputs = (a.to("musa"), b.to("musa"))
+    actual = compiled(*inputs).cpu()
+    explicit = _compile(_kernel(blocks=1, threads=1)[0], configs=configs)(*inputs).cpu()
+    sdk = _compile(native, configs=configs)(*inputs).cpu()
+    # These inputs distinguish an FP32 intermediate from direct mixed rounding.
+    torch.testing.assert_close(actual, (a.float() * b).bfloat16(), atol=0, rtol=0)
+    torch.testing.assert_close(actual, torch.full_like(actual, 0.921875), atol=0, rtol=0)
+    torch.testing.assert_close(explicit.view(torch.int16), sdk.view(torch.int16), atol=0, rtol=0)
+    torch.testing.assert_close(explicit, torch.full_like(explicit, 0.91796875), atol=0, rtol=0)
+
+
 def _inputs(shape, pattern):
     size = math.prod(shape)
     generator = torch.Generator().manual_seed(20261016)

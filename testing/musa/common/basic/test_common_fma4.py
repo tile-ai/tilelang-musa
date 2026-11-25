@@ -1,5 +1,6 @@
 """Explicit FP32 x4 FMA and signature validation, without auto contraction."""
 
+import itertools
 import os
 
 import pytest
@@ -104,6 +105,23 @@ def test_fma4_dialect_and_ir():
         assert all(x.same_as(y) for x, y in zip(call.args, args))
     call = T.fma4(1.25, tirx.Var("b", "float32x4"), -0.5)
     assert [str(arg.dtype) for arg in call.args] == ["float32", "float32x4", "float32"]
+
+
+@tilelang.testing.requires_musa
+def test_fma4_signature_matrix():
+    dtypes = ["float32", "float16", "bfloat16", "float32x4", "float16x4", "bfloat16x4", "int32x4", "float32x2"]
+    supported = {(dtype,) * 3 for dtype in ("float32x4", "float16x4", "bfloat16x4")}
+    supported.add(("float32", "float32x4", "float32"))
+    for signature in itertools.product(dtypes, repeat=3):
+        arguments = [tirx.Var(name, dtype) for name, dtype in zip("abc", signature)]
+        if signature in supported:
+            result = T.fma4(*arguments)
+            assert result.op.name == "tl.musa.fma4"
+            assert str(result.dtype) == signature[1]
+            assert tuple(str(arg.dtype) for arg in result.args) == signature
+        else:
+            with pytest.raises(ValueError):
+                T.fma4(*arguments)
 
 
 @pytest.mark.parametrize(

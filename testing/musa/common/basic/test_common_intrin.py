@@ -1,10 +1,16 @@
-import pytest
-import tilelang.testing
-import torch
 
-from tilelang import tvm
 import tilelang
+
+import pytest
+import torch
+from tvm import ir, tirx
+from tvm.ir.transform import PassContext
+
 import tilelang.language as T
+import tilelang.testing
+from tilelang import PassConfigKey, tvm
+from tilelang.language import builtin
+from tilelang.transform.pass_config import normalize_pass_configs
 
 _NUM_THREADS = 1024
 _DEFAULT_WARPS_PER_GROUP = 4
@@ -119,3 +125,128 @@ def test_buffer_logical_predicate(operation, scope, count):
     selected = values[:, 1 : count + 1]
     expected = (selected.all(dim=-1) if operation == "all" else selected.any(dim=-1)).int()
     torch.testing.assert_close(compiled(values.to("musa")).cpu(), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "operation,threads,warp_size,warps_per_group",
+    [
+        ("lane", 128, None, None),
+        ("lane", 256, 64, None),
+        ("warp_sync", 128, None, None),
+        ("warp_sync", 256, 16, None),
+        ("warp", 128, None, None),
+        ("warp", 320, 20, None),
+        ("group", 128, None, None),
+        ("group", 512, 32, 5),
+        ("elect", 256, 64, None),
+        ("elect", 128, 0, None),
+    ],
+)
+def test_custom_warp_coordinates(operation, threads, warp_size, warps_per_group):
+    @T.prim_func
+    def kernel(output: T.Tensor((threads,), T.int32)):
+        with T.Kernel(1, threads=threads):
+            tx = T.get_thread_binding()
+            if operation == "lane":
+                output[tx] = T.get_lane_idx(warp_size)
+            elif operation == "warp_sync":
+                output[tx] = T.get_warp_idx_sync(warp_size)
+            elif operation == "warp":
+                output[tx] = T.get_warp_idx(warp_size)
+            elif operation == "group":
+                output[tx] = T.get_warp_group_idx(warp_size, warps_per_group)
+            else:
+                output[tx] = T.shuffle_elect(warp_size)
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[0])
+    indices = torch.arange(threads, dtype=torch.int32)
+    native_width = 128 if torch.musa.get_device_capability()[0] <= 2 else 32
+    width = native_width if warp_size is None else warp_size
+    if operation == "lane":
+        expected = indices % width
+    elif operation in ("warp", "warp_sync"):
+        expected = indices // width
+    elif operation == "group":
+        expected = indices // (width * (4 if warps_per_group is None else warps_per_group))
+    else:
+        expected = ((indices == 0) if width == 0 else (indices % width == 0)).int()
+    torch.testing.assert_close(compiled().cpu(), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
+def test_musa_mbarrier_exports_build_existing_intrinsics():
+    barrier = tirx.decl_buffer((1,), "uint64", scope="shared.barrier")
+    ir.assert_structural_equal(T.mbarrier_arrive(barrier[0]), builtin.barrier_arrive(barrier[0]))
+    ir.assert_structural_equal(T.mbarrier_wait_parity(barrier[0], 0), builtin.barrier_wait(barrier[0], 0))
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("width", [8, 32])
+@pytest.mark.parametrize("dtype", ["float32", "int32"])
+def test_legacy_mask_first_shuffle_matches_value_first(width, dtype):
+    value = tirx.decl_buffer((1,), dtype)[0]
+    ir.assert_structural_equal(
+        T.shfl_sync(0xFFFFFFFF, value, 3, width),
+        T.shfl_sync(value, 3, width=width, mask=0xFFFFFFFF),
+    )
+
+
+@tilelang.testing.requires_musa
+def test_legacy_shuffle_default_width():
+    value = tirx.Var("value", "float32")
+    ir.assert_structural_equal(T.shfl_sync(0xFFFFFFFF, value, 0), T.shfl_sync(value, 0))
+
+
+@tilelang.testing.requires_musa
+def test_value_first_shuffle_accepts_literal():
+    ir.assert_structural_equal(T.shfl_sync(7, 0), T.shfl_sync(tirx.IntImm("int32", 7), 0))
+
+
+@tilelang.testing.requires_musa
+def test_value_first_literal_with_variable_lane():
+    lane = tirx.Var("lane", "int32")
+    ir.assert_structural_equal(T.shfl_sync(7, lane), T.shfl_sync(tirx.IntImm("int32", 7), lane))
+
+
+@tilelang.testing.requires_musa
+def test_value_first_full_mask_literal_is_not_reinterpreted_as_mask():
+    lane = tirx.Var("lane", "int32")
+    ir.assert_structural_equal(T.shfl_sync(0xFFFFFFFF, lane), T.shfl_sync(tirx.IntImm("int64", 0xFFFFFFFF), lane))
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "key",
+    [
+        PassConfigKey.TL_ENABLE_MUSA_BURST,
+        PassConfigKey.TL_ENABLE_REDUCE_BURST,
+        PassConfigKey.TL_DISABLE_INDEX_TYPE_PROMOTION,
+    ],
+)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_musa_pass_config_reaches_backend(key, enabled):
+    configs = normalize_pass_configs({key: enabled})
+    with PassContext(config=configs) as ctx:
+        assert bool(ctx.config[key.value]) == enabled
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("extent,offset,allowed", [(16, 0, True), (32, 0, False), (16, 4, False)])
+def test_musa_local_projection_validation_is_backend_specific(extent, offset, allowed):
+    from tilelang.musa.analysis import is_thread_local_projection
+
+    i = tirx.Var("i", "int32")
+    local = tirx.decl_buffer((4,), "float32", scope="local")
+    out = tirx.decl_buffer((32,), "float32")
+    body = tirx.For(i, offset, extent, tirx.ForKind.PARALLEL, tirx.BufferStore(out, local[i // 4], [i]))
+    program = tirx.PrimFunc([out.data], body, buffer_map={out.data: out})
+    mod = tvm.IRModule.from_expr(program)
+    message = "Local buffer.*is indexed by T.Parallel loop variable"
+    with pytest.raises(ValueError, match=message):
+        tilelang.analysis.ParallelLocalIndexChecker()(mod)
+    if allowed:
+        tilelang.analysis.ParallelLocalIndexChecker(is_thread_local_projection)(mod)
+    else:
+        with pytest.raises(ValueError, match=message):
+            tilelang.analysis.ParallelLocalIndexChecker(is_thread_local_projection)(mod)

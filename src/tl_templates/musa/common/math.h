@@ -31,6 +31,33 @@ TL_DEVICE mt_bfloat16 htan(mt_bfloat16 x) {
 
 namespace tl {
 
+// Bind arguments by value so NaN checks never repeat a caller's expression.
+TL_DEVICE float clamp(float x, float lo, float hi) {
+  if (isnan(x))
+    return x;
+  if (isnan(lo))
+    return lo;
+  if (isnan(hi))
+    return hi;
+  return fminf(fmaxf(x, lo), hi);
+}
+
+TL_DEVICE double clamp(double x, double lo, double hi) {
+  if (isnan(x))
+    return x;
+  if (isnan(lo))
+    return lo;
+  if (isnan(hi))
+    return hi;
+  return fmin(fmax(x, lo), hi);
+}
+
+// Scalar FP16/BF16/FP8 values are exactly representable in float. Vector
+// operands use the code generator's existing per-lane extern emission.
+template <typename T> TL_DEVICE T clamp(T x, T lo, T hi) {
+  return T(clamp(float(x), float(lo), float(hi)));
+}
+
 TL_DEVICE float4 add4(float4 a, float4 b) {
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
   return ::add(a, b);

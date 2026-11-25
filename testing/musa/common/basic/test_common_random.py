@@ -14,6 +14,67 @@ _GENERATORS = ["murandStatePhilox4_32_10_t", "murandStateMRG32k3a_t", "murandSta
 _KINDS = ["uint32", "uniform32", "uniform64", "normal32", "normal64"]
 
 
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("seed,generator", [(42, "curandStateMRG32k3a_t"), (123, "curandStatePhilox4_32_10_t"), (0, "curandStateXORWOW_t")])
+def test_rng_mixed_distributions(seed, generator):
+    public_generator = generator.replace("curand", "murand")
+    prelude = f"""
+#include <murand_kernel.h>
+__device__ __forceinline__ void mixed_rng_reference(
+    unsigned int *a, float *b, double *c, float *d, double *e, unsigned long long off) {{
+  {public_generator} state;
+  murand_init({seed}, 0, off, &state);
+  for (int i = 0; i < 8; ++i) a[i] = murand(&state);
+  for (int i = 0; i < 8; ++i) b[i] = murand_uniform(&state);
+  for (int i = 0; i < 8; ++i) c[i] = murand_uniform_double(&state);
+  for (int i = 0; i < 8; ++i) d[i] = murand_normal(&state);
+  for (int i = 0; i < 8; ++i) e[i] = murand_normal_double(&state);
+}}
+"""
+
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((64,), T.uint32),
+        B: T.Tensor((64,), T.float32),
+        C: T.Tensor((64,), T.float64),
+        D: T.Tensor((64,), T.float32),
+        E: T.Tensor((64,), T.float64),
+        RA: T.Tensor((64,), T.uint32),
+        RB: T.Tensor((64,), T.float32),
+        RC: T.Tensor((64,), T.float64),
+        RD: T.Tensor((64,), T.float32),
+        RE: T.Tensor((64,), T.float64),
+    ):
+        with T.Kernel(8, threads=1) as bx:
+            T.import_source(prelude)
+            T.rng_init(seed, 0, bx * 8, generator=generator)
+            for i, j in T.Parallel(1, 8):
+                A[(bx + i) * 8 + j] = T.rng_rand()
+            for i, j in T.Parallel(1, 8):
+                B[(bx + i) * 8 + j] = T.rng_rand_float()
+            for i, j in T.Parallel(1, 8):
+                C[(bx + i) * 8 + j] = T.rng_rand_float(bit=64)
+            for i, j in T.Parallel(1, 8):
+                D[(bx + i) * 8 + j] = T.rng_rand_float(dist="normal")
+            for i, j in T.Parallel(1, 8):
+                E[(bx + i) * 8 + j] = T.rng_rand_float(bit=64, dist="normal")
+            T.call_extern(
+                "void",
+                "mixed_rng_reference",
+                T.address_of(RA[bx * 8]),
+                T.address_of(RB[bx * 8]),
+                T.address_of(RC[bx * 8]),
+                T.address_of(RD[bx * 8]),
+                T.address_of(RE[bx * 8]),
+                bx * 8,
+            )
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=list(range(10)))
+    output = compiled()
+    for actual, expected in zip(output[:5], output[5:]):
+        _assert_bits(actual, expected)
+
+
 def _draw(kind):
     return T.rng_rand() if kind == "uint32" else T.rng_rand_float(bit=int(kind[-2:]), dist=kind[:-2])
 

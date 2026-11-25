@@ -13,6 +13,175 @@ _NUM_STANDARD_RESULTS = 12
 _NUM_FAST_RESULTS = 8
 
 
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", [T.float16, T.bfloat16, T.float32, T.float64])
+def test_infinity_fill_types(dtype):
+    @T.prim_func
+    def kernel(A: T.Tensor((32,), dtype)):
+        with T.Kernel(1, threads=32):
+            T.fill(A, T.infinity(dtype))
+
+    compiled = tilelang.compile(kernel, out_idx=[0], target="musa")
+    actual = compiled().cpu()
+    assert actual.dtype == _torch_dtype(dtype)
+    assert (actual == float("inf")).all()
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", [T.float16, T.float32])
+@pytest.mark.parametrize("dynamic_bounds", [False, True])
+def test_clamp_shared_and_fragment_bounds(dtype, dynamic_bounds):
+    @T.prim_func
+    def kernel(A: T.Tensor((1, 1024), dtype), B: T.Tensor((1, 1024), dtype)):
+        with T.Kernel(8, threads=128) as bx:
+            if dynamic_bounds:
+                fragment = T.alloc_fragment((1, 128), dtype)
+                lower = T.alloc_fragment((1,), dtype)
+                upper = T.alloc_fragment((1,), dtype)
+                T.copy(A[0, bx * 128], fragment)
+                T.reduce_min(fragment, lower, dim=1)
+                T.reduce_max(fragment, upper, dim=1)
+                for i in T.Parallel(128):
+                    fragment[0, i] = T.clamp(fragment[0, i], lower[0] * 0.5, upper[0] * 0.5)
+                T.copy(fragment, B[0, bx * 128])
+            else:
+                shared = T.alloc_shared((128,), dtype)
+                T.copy(A[0, bx * 128], shared)
+                for i in T.Parallel(128):
+                    shared[i] = T.clamp(shared[i], -0.05 if dtype == T.float16 else -0.06, 0.05)
+                T.copy(shared, B[0, bx * 128])
+
+    compiled = tilelang.compile(kernel, out_idx=[1], target="musa")
+    values = torch.randint(-5, 5, (1, 1024), generator=torch.Generator().manual_seed(814)).to(_torch_dtype(dtype))
+    if dynamic_bounds:
+        tiles = values.reshape(8, 128)
+        expected = torch.clamp(tiles, tiles.amin(dim=1, keepdim=True) * 0.5, tiles.amax(dim=1, keepdim=True) * 0.5).reshape(1, 1024)
+    else:
+        expected = values.clamp(-0.05 if dtype == T.float16 else -0.06, 0.05)
+    torch.testing.assert_close(compiled(values.to("musa")).cpu(), expected)
+
+
+@tilelang.testing.requires_musa
+def test_max_temporary_survives_input_store():
+    @T.prim_func
+    def kernel(A: T.Tensor((1024,), T.float32), B: T.Tensor((1024,), T.float32)):
+        with T.Kernel(8, threads=128) as bx:
+            for i in T.Parallel(128):
+                idx = bx * 128 + i
+                tmp = T.max(A[idx], 1)
+                B[idx] = tmp / 2
+                A[idx] = tmp * 2
+
+    compiled = tilelang.compile(kernel, out_idx=[1], target="musa")
+    values = torch.linspace(-3, 3, 1024)
+    a = values.to("musa")
+    b = compiled(a).cpu()
+    temporary = values.clamp_min(1)
+    torch.testing.assert_close(a.cpu(), temporary * 2, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(b, temporary / 2, rtol=1e-2, atol=1e-2)
+
+
+@tilelang.testing.requires_musa
+def test_local_max_with_integer_index_compiles():
+    @T.prim_func
+    def kernel():
+        with T.Kernel(4096, 1, threads=1):
+            _index = T.alloc_var(T.int32)
+            _index = 1
+            local = T.alloc_local((4,), T.float32)
+            maximum = T.alloc_var(T.float32)
+            j = 0
+            maximum = T.max(maximum, local[j])
+
+    # The original regression is compile-only: local values are uninitialized.
+    tilelang.compile(kernel, target="musa")
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32", "float64"])
+@pytest.mark.parametrize("width", [1, 4])
+def test_clamp_special_values_and_reversed_bounds(dtype, width):
+    size = 32 * width
+
+    @T.prim_func
+    def kernel(A: T.Tensor((size,), dtype), L: T.Tensor((size,), dtype), H: T.Tensor((size,), dtype), B: T.Tensor((size,), dtype)):
+        with T.Kernel(1, threads=32):
+            tx = T.get_thread_binding()
+            index = tx if width == 1 else T.Ramp(tx * width, 1, width)
+            B[index] = T.clamp(A[index], L[index], H[index])
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[3])
+    source = compiled.get_kernel_source()
+    assert "tl::clamp(" in source and "tl_templates/musa/common/math.h" in source
+    triples = torch.tensor(
+        [
+            [float("nan"), -1, 1],
+            [0.5, float("nan"), 1],
+            [0.5, -1, float("nan")],
+            [-float("inf"), -2, 2],
+            [float("inf"), -2, 2],
+            [3, 2, -2],
+            [0.5, -2, 2],
+            [-3, -2, 2],
+            [3, -2, 2],
+        ],
+        dtype=getattr(torch, dtype),
+    ).repeat((size + 8) // 9, 1)[:size]
+    a, lower, upper = [column.contiguous() for column in triples.unbind(dim=1)]
+    expected = torch.clamp(a, lower, upper)
+    torch.testing.assert_close(compiled(a.to("musa"), lower.to("musa"), upper.to("musa")).cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("form", ["scalar", "vector", "broadcast"])
+def test_clamp_evaluates_each_argument_once(form):
+    width = 1 if form == "scalar" else 4
+    prelude = """
+#include <musa_runtime.h>
+#include <math.h>
+__device__ __forceinline__ float clamp_counted1(void *address) {
+  int *counter = static_cast<int *>(address);
+  *counter += 1;
+  return 0.5f;
+}
+"""
+
+    @T.prim_func
+    def kernel(counter: T.Tensor((32,), T.int32), output: T.Tensor((32 * width,), T.float32)):
+        with T.Kernel(1, threads=32):
+            T.import_source(prelude)
+            tx = T.get_thread_binding()
+            index = tx if width == 1 else T.Ramp(tx * width, 1, width)
+            if form == "vector":
+                output[index] = T.clamp(
+                    T.call_extern("float32x4", "clamp_counted1", T.address_of(counter[tx])),
+                    T.call_extern("float32x4", "clamp_counted1", T.address_of(counter[tx])),
+                    T.call_extern("float32x4", "clamp_counted1", T.address_of(counter[tx])),
+                )
+            elif form == "broadcast":
+                output[index] = T.clamp(
+                    T.Broadcast(T.call_extern("float32", "clamp_counted1", T.address_of(counter[tx])), 4),
+                    T.Broadcast(T.call_extern("float32", "clamp_counted1", T.address_of(counter[tx])), 4),
+                    T.Broadcast(T.call_extern("float32", "clamp_counted1", T.address_of(counter[tx])), 4),
+                )
+            else:
+                output[tx] = T.clamp(
+                    T.call_extern("float32", "clamp_counted1", T.address_of(counter[tx])),
+                    T.call_extern("float32", "clamp_counted1", T.address_of(counter[tx])),
+                    T.call_extern("float32", "clamp_counted1", T.address_of(counter[tx])),
+                )
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1])
+    counter = torch.zeros(32, dtype=torch.int32, device="musa")
+    actual = compiled(counter).cpu()
+    # Generic vector externs call the scalar ABI once per lane. A broadcast,
+    # by contrast, must evaluate its scalar once and reuse that value.
+    calls = 12 if form == "vector" else 3
+    torch.testing.assert_close(counter.cpu(), torch.full((32,), calls, dtype=torch.int32), rtol=0, atol=0)
+    expected = torch.full((32 * width,), 0.5)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+
 def _torch_dtype(dtype):
     return {
         T.float64: torch.float64,

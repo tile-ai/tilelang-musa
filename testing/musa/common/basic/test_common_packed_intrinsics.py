@@ -1,3 +1,5 @@
+import itertools
+
 import pytest
 import torch
 
@@ -12,6 +14,21 @@ from tvm import tirx
 _OPS = ("add2", "sub2", "mul2", "fma2", "max2", "min2", "abs2")
 _DTYPES = ("float16", "bfloat16")
 _TARGET = {"kind": "musa"}
+
+
+@tilelang.testing.requires_musa
+def test_fma2_signature_matrix():
+    dtypes = ["float32", "float16", "bfloat16", "float32x2", "float16x2", "bfloat16x2", "int32x2", "float32x4"]
+    supported = {(dtype,) * 3 for dtype in ("float32x2", "float16x2", "bfloat16x2")}
+    for signature in itertools.product(dtypes, repeat=3):
+        arguments = [tirx.Var(name, dtype) for name, dtype in zip("abc", signature)]
+        if signature in supported:
+            result = T.fma2(*arguments)
+            assert result.op.name == "tl.fma2" and str(result.dtype) == signature[0]
+            assert tuple(str(arg.dtype) for arg in result.args) == signature
+        else:
+            with pytest.raises(ValueError):
+                T.fma2(*arguments)
 
 
 def _lower(func, configs=None):

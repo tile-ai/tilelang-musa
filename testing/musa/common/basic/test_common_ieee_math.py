@@ -29,6 +29,43 @@ _UNSUPPORTED = [("ieee_sub", "float32", mode) for mode in _MODES[1:]] + [
 ]
 
 
+@tilelang.testing.requires_musa
+def test_ieee_invalid_rounding_modes():
+    for name, arguments, mode in [
+        ("ieee_add", (1.0, 2.0), "invalid_mode"),
+        ("ieee_mul", (1.0, 2.0), "xy"),
+        ("ieee_fsqrt", (4.0,), "bad_mode"),
+    ]:
+        with pytest.raises(ValueError, match="Invalid rounding mode"):
+            getattr(T, name)(*arguments, rounding_mode=mode)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("name,mode", [(name, mode) for name, dtype, mode in _VALID if dtype == "float32"])
+def test_tiled_ieee_math_matches_sdk(name, mode):
+    prelude = _oracle_source(name, "float32", mode)
+
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((32, 32), T.float32),
+        B: T.Tensor((32, 32), T.float32),
+        C: T.Tensor((32, 32), T.float32),
+        D: T.Tensor((32, 32), T.float32),
+        E: T.Tensor((32, 32), T.float32),
+    ):
+        with T.Kernel(2, 2, threads=128) as (bx, by):
+            T.import_source(prelude)
+            for i, j in T.Parallel(16, 16):
+                row, col = by * 16 + i, bx * 16 + j
+                D[row, col] = _apply(name, A[row, col], B[row, col], C[row, col], mode)
+                E[row, col] = T.call_extern(T.float32, "ieee_sdk_reference", A[row, col], B[row, col], C[row, col])
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[3, 4], pass_configs={"tl.enable_fast_math": False})
+    assert f"tl::{name}_{mode}(" in compiled.get_kernel_source()
+    actual, expected = compiled(*[value.reshape(32, 32).to("musa") for value in _inputs("float32", 1024)])
+    _assert_bits(actual, expected)
+
+
 def _apply(name, x, y, z, mode):
     op = getattr(T, name)
     if name == "ieee_frsqrt":

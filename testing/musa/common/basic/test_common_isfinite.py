@@ -36,6 +36,10 @@ def test_musa_common_isfinite_codegen(dtype):
 
     assert "isfinite(" in artifact.kernel_source
     assert "tirx.isfinite" not in artifact.kernel_source
+    assert "isinf(" not in artifact.kernel_source
+    assert "isnan(" not in artifact.kernel_source
+    compiled = tilelang.compile(_make_isfinite_kernel(dtype), target="musa", out_idx=[1])
+    assert "isfinite(" in compiled.get_kernel_source()
 
 
 @pytest.mark.parametrize(

@@ -65,6 +65,24 @@ TVM_REGISTER_OP("tl.musa.fast_mod")
     .set_attr<TGlobalSymbol>("TGlobalSymbol", "tl::fast_mod")
     .set_attr<TScriptPrinterName>("TScriptPrinterName", "fast_mod");
 
+// Keep the legacy MATE spelling available.  MATE emits the precomputed
+// multiplier and shift as explicit operands, so these aliases must remain
+// four-input operations rather than being redirected through the two-input
+// lowering above.
+TVM_REGISTER_OP("tl.musa_fast_div")
+    .set_num_inputs(4)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque))
+    .set_attr<TGlobalSymbol>("TGlobalSymbol", "tl::fast_div")
+    .set_attr<TScriptPrinterName>("TScriptPrinterName", "musa_fast_div");
+
+TVM_REGISTER_OP("tl.musa_fast_mod")
+    .set_num_inputs(4)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kPure))
+    .set_attr<TGlobalSymbol>("TGlobalSymbol", "tl::fast_mod")
+    .set_attr<TScriptPrinterName>("TScriptPrinterName", "musa_fast_mod");
+
 // The quotient remains opaque so later simplification retains a shared Bind
 // for fast_divmod.  The remainder marker is pure once its inputs are prepared.
 TVM_REGISTER_OP("tl.musa.fast_div_precomputed")

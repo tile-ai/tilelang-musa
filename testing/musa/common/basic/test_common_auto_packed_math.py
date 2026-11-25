@@ -16,6 +16,78 @@ from testing.musa.common.basic.packed_math_utils import sdk_math
 _DTYPES = ("float16", "bfloat16", "float32")
 _OPS = {"add": operator.add, "sub": operator.sub, "mul": operator.mul}
 _TARGET = {"kind": "musa"}
+_PACKED_WIDTHS = {"float16": (2, 4, 8, 12, 16), "bfloat16": (2, 4, 8, 12, 16), "float32": (2, 4, 6, 8)}
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "dtype,lanes,subtract,scalar_operands",
+    [(dtype, lanes, False, (False, False, False)) for dtype in _DTYPES for lanes in (2, 4)]
+    + [
+        ("float32", 4, True, flags)
+        for flags in [(False, False, False), (True, False, True), (False, True, True), (True, True, False), (False, True, False)]
+    ],
+    ids=[f"{dtype}x{lanes}-add-vvv" for dtype in _DTYPES for lanes in (2, 4)]
+    + [f"float32x4-sub-{form}" for form in ("vvv", "svs", "vss", "ssv", "vsv")],
+)
+def test_parallel_multiply_add_subtract(dtype, lanes, subtract, scalar_operands):
+    a_scalar, b_scalar, c_scalar = scalar_operands
+
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((128, 1 if a_scalar else lanes), dtype),
+        B: T.Tensor((128, 1 if b_scalar else lanes), dtype),
+        C: T.Tensor((128, 1 if c_scalar else lanes), dtype),
+        D: T.Tensor((128, lanes), dtype),
+    ):
+        with T.Kernel(1, 1, threads=128):
+            for i, v in T.Parallel(128, lanes):
+                product = A[i, 0 if a_scalar else v] * B[i, 0 if b_scalar else v]
+                if subtract:
+                    D[i, v] = product - C[i, 0 if c_scalar else v]
+                else:
+                    D[i, v] = product + C[i, 0 if c_scalar else v]
+
+    compiled = _compile(kernel, out_idx=(3,))
+    source = compiled.get_kernel_source()
+    assert "tl::fma" not in source
+    _check_packed_source(source, "sub" if subtract else "add")
+    if not (a_scalar and b_scalar):
+        _check_packed_source(source, "mul")
+    generator = torch.Generator().manual_seed(2333)
+    values = [torch.randn((128, 1 if scalar else lanes), generator=generator).to(getattr(torch, dtype)) for scalar in scalar_operands]
+    a, b, c = [value.double() for value in values]
+    expected = (a * b - c if subtract else a * b + c).to(values[0].dtype)
+    actual = compiled(*[value.to("musa") for value in values]).cpu()
+    if dtype == "float32":
+        torch.testing.assert_close(actual, expected)
+    else:
+        torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-1)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype,lanes", [("float16", 4), ("bfloat16", 4), ("float32", 4), ("float32", 8)])
+@pytest.mark.parametrize("name", ["min", "max"])
+def test_ordinary_vector_min_max_values(dtype, lanes, name):
+    operation = getattr(T, name)
+
+    @T.prim_func
+    def kernel(A: T.Tensor((128, lanes), dtype), B: T.Tensor((128, lanes), dtype), C: T.Tensor((128, lanes), dtype)):
+        with T.Kernel(1, 1, threads=128):
+            if lanes == 8:
+                tx = T.get_thread_binding()
+                index = T.Ramp(0, 1, lanes)
+                C[tx, index] = operation(A[tx, index], B[tx, index])
+            else:
+                for i, v in T.Parallel(128, lanes):
+                    C[i, v] = operation(A[i, v], B[i, v])
+
+    compiled = _compile(kernel)
+    source = compiled.get_kernel_source()
+    assert all(f"tl::{name}{width}(" not in source for width in (2, 4, 8))
+    a, b = [value.reshape(128, lanes) for value in _inputs(dtype, 128 * lanes)]
+    expected = (torch.minimum if name == "min" else torch.maximum)(a, b)
+    torch.testing.assert_close(compiled(a.to("musa"), b.to("musa")).cpu(), expected, atol=0, rtol=0)
 
 
 def _lower(func):
@@ -30,11 +102,12 @@ def _compile(func, out_idx=(2,), configs=None):
 
 def _kernel(name, dtype, form="ramp", lanes=2, blocks=1, threads=128):
     size = blocks * threads * lanes
+    shape = (blocks * threads, lanes) if form == "matrix" else (size,)
     apply = _OPS[name]
     coalesced_width = tirx.IntImm("int32", lanes)
 
     @T.prim_func
-    def kernel(a: T.Tensor((size,), dtype), b: T.Tensor((size,), dtype), out: T.Tensor((size,), dtype)):
+    def kernel(a: T.Tensor(shape, dtype), b: T.Tensor(shape, dtype), out: T.Tensor(shape, dtype)):
         with T.Kernel(blocks, threads=threads) as bx:
             tx = T.get_thread_binding()
             if form == "ramp":
@@ -44,6 +117,10 @@ def _kernel(name, dtype, form="ramp", lanes=2, blocks=1, threads=128):
                 for j in T.vectorized(lanes):
                     idx = (bx * threads + tx) * lanes + j
                     out[idx] = apply(a[idx], b[idx])
+            elif form == "matrix":
+                for row, col in T.Parallel(threads, lanes):
+                    index = bx * threads + row
+                    out[index, col] = apply(a[index, col], b[index, col])
             else:
                 for j in T.Parallel(threads * lanes, coalesced_width=coalesced_width):
                     idx = bx * threads * lanes + j
@@ -74,23 +151,36 @@ def _check_packed_source(source, name):
     assert "tl::sync_warp" not in source
 
 
-@pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("name", _OPS)
-@pytest.mark.parametrize("lanes", [2, 4, 8])
-@pytest.mark.parametrize("form", ["ramp", "vectorized", "parallel"])
+@pytest.mark.parametrize(
+    "dtype,lanes,name,form",
+    [
+        pytest.param(dtype, lanes, name, form, id=f"{form}-{lanes}-{name}-{dtype}")
+        for form in ("ramp", "vectorized", "parallel", "matrix")
+        for dtype, widths in _PACKED_WIDTHS.items()
+        for lanes in widths
+        if form != "matrix" or lanes in (2, 4)
+        for name in _OPS
+    ],
+)
 @tilelang.testing.requires_musa
 def test_auto_packed_codegen_and_values(dtype, name, lanes, form):
     func = _kernel(name, dtype, form, lanes=lanes)
     source = _lower(func)
+    assert "\x00" not in source
     _check_packed_source(source, name)
     calls = _packed_calls(source, name)
     if form == "ramp":
-        assert calls == lanes // (2 if lanes == 2 else 4)
-    else:
+        assert calls == lanes // (2 if lanes in (2, 6) else 4)
+    elif form != "matrix":
         # Existing vectorization may keep a loop over smaller vectors, e.g.
         # two float32x4 iterations for vectorized(8). Do not change that policy.
         assert 1 <= calls <= lanes // 2
+    # Matrix loops can coalesce adjacent rows; their inner dimension does not
+    # constrain the automatically chosen per-thread width. Ramp cases above
+    # separately verify the exact native chunk widths.
     a, b = _inputs(dtype, size=128 * lanes)
+    if form == "matrix":
+        a, b = a.reshape(128, lanes), b.reshape(128, lanes)
     actual = _compile(func)(a.to("musa"), b.to("musa"))
     expected = _OPS[name](a.double(), b.double()).to(a.dtype)
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)

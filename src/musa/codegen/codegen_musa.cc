@@ -28,6 +28,7 @@
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/s_tir/stmt.h>
+#include <tvm/tirx/analysis.h>
 #include <tvm/tirx/index_map.h>
 #include <tvm/tirx/stmt_functor.h>
 
@@ -62,6 +63,19 @@ namespace tvm {
 namespace codegen {
 
 namespace {
+
+// Enforce clamp's single-evaluation contract without changing other intrinsic
+// lowering (in particular the existing per-lane RNG draw path).
+class ClampArgumentBinder : public ExprMutator {
+  PrimExpr VisitExpr_(const BroadcastNode *op) final {
+    auto broadcast = Downcast<Broadcast>(ExprMutator::VisitExpr_(op));
+    if (SideEffect(broadcast->value) <= CallEffectKind::kPure) {
+      return broadcast;
+    }
+    Var value("clamp_scalar", broadcast->value.dtype());
+    return Let(value, broadcast->value, Broadcast(value, broadcast->lanes));
+  }
+};
 
 std::string GetTmeCacheCallee(const CallNode *op, const char *callee) {
   const auto *inner = op->args[op->args.size() - 2].as<IntImmNode>();
@@ -1480,9 +1494,9 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
   if (global_symbol == "tl::fast_div" || global_symbol == "tl::fast_mod") {
     need_fast_divmod_h_ = true;
   }
-  if (global_symbol == "tl::RoundTiesAwayFromZero" ||
-      global_symbol == "RoundTiesAwayFromZero" ||
-      global_symbol == "htan" ||
+  if (global_symbol == "tl::clamp" ||
+      global_symbol == "tl::RoundTiesAwayFromZero" ||
+      global_symbol == "RoundTiesAwayFromZero" || global_symbol == "htan" ||
       global_symbol == "tl::max_nan" || global_symbol == "tl::min_nan" ||
       global_symbol == "tl::max2_nan" || global_symbol == "tl::min2_nan") {
     need_math_h_ = true;
@@ -2577,6 +2591,23 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
           << "Invalid number of lanes for float4_e2m1fn reinterpret: " << lanes;
     }
     EndScope(ssa_scope);
+  } else if (op->op.same_as(tl::clamp())) {
+    ICHECK_EQ(op->args.size(), 3U);
+    ffi::Array<PrimExpr> args;
+    for (PrimExpr arg : op->args) {
+      ICHECK(arg.dtype() == op->dtype)
+          << "MUSA clamp operands must have matching types";
+      if (!op->dtype.is_scalar() && SideEffect(arg) > CallEffectKind::kPure) {
+        arg = ClampArgumentBinder()(arg);
+        // Vector extern emission caches printed arguments. Distinct effectful
+        // expressions must each execute once, even when they print identically.
+        Var value("clamp_arg", arg.dtype());
+        arg = Let(value, arg, value);
+      }
+      args.push_back(arg);
+    }
+    PrintCallExtern(GetType(ffi::GetRef<PrimExpr>(op)), "tl::clamp", args,
+                    false, os);
   } else if (op->op.same_as(Op::Get("tl.get_lane_idx"))) {
     ICHECK_LE(op->args.size(), 1U)
         << "tl.get_lane_idx expects at most one argument <warp_size>.";

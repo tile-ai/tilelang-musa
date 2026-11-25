@@ -1,5 +1,7 @@
 """Compile unary math in isolation so unrelated operators cannot supply headers."""
 
+import re
+
 import pytest
 import torch
 
@@ -9,6 +11,102 @@ import tilelang.testing
 
 
 _DTYPES = ("float16", "bfloat16", "float32", "float64")
+_STANDARD_OPS = (
+    "exp",
+    "exp2",
+    "exp10",
+    "log",
+    "log2",
+    "log10",
+    "sin",
+    "cos",
+    "tan",
+    "sinh",
+    "cosh",
+    "tanh",
+    "atan",
+    "sqrt",
+    "rsqrt",
+    "erf",
+    "floor",
+    "ceil",
+    "trunc",
+    "nearbyint",
+)
+_FAST_OPS = ("__exp", "__exp10", "__log", "__log2", "__log10", "__tan", "__cos", "__sin")
+
+
+def _check_math_selection(source, name, fast):
+    stem = name.lstrip("_")
+    accelerated = re.search(rf"\b__{stem}f?\s*\(", source)
+    if fast:
+        assert accelerated, source
+    else:
+        assert accelerated is None, source
+        assert re.search(rf"(?<![\w])(?:{stem}f?|(?:tl::)?vec_{stem}_f[24])\s*\(", source), source
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("name", _STANDARD_OPS + _FAST_OPS)
+def test_tiled_math_instruction_selection(name):
+    operation = getattr(T, name)
+    fast = name.startswith("__")
+
+    @T.prim_func
+    def kernel(A: T.Tensor((128, 128), T.float32), B: T.Tensor((128, 128), T.float32)):
+        with T.Kernel(4, 4, threads=128) as (bx, by):
+            for i, j in T.Parallel(32, 32):
+                B[by * 32 + i, bx * 32 + j] = operation(A[by * 32 + i, bx * 32 + j])
+
+    compiled = tilelang.compile(kernel, out_idx=[1], target="musa", pass_configs={"tl.enable_fast_math": fast})
+    _check_math_selection(compiled.get_kernel_source(), name, fast)
+    values = torch.linspace(0.125, 0.75, 128 * 128, dtype=torch.float32).reshape(128, 128)
+    stem = name.lstrip("_")
+    if stem == "exp10":
+        expected = torch.pow(10.0, values)
+    elif stem == "nearbyint":
+        expected = torch.round(values)
+    else:
+        expected = getattr(torch, stem)(values)
+    tolerance = 1e-3 if fast else 1e-5
+    torch.testing.assert_close(compiled(values.to("musa")).cpu(), expected, rtol=tolerance, atol=tolerance)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("name", ["pow", "fmod"])
+def test_tiled_binary_math_ignores_fastmath(name):
+    operation = getattr(T, name)
+
+    @T.prim_func
+    def kernel(A: T.Tensor((128, 128), T.float32), B: T.Tensor((128, 128), T.float32), C: T.Tensor((128, 128), T.float32)):
+        with T.Kernel(4, 4, threads=128) as (bx, by):
+            for i, j in T.Parallel(32, 32):
+                C[by * 32 + i, bx * 32 + j] = operation(A[by * 32 + i, bx * 32 + j], B[by * 32 + i, bx * 32 + j])
+
+    a = torch.linspace(0.1 if name == "pow" else -3.0, 3.0, 128 * 128).reshape(128, 128)
+    b = torch.linspace(-3.0 if name == "pow" else 0.2, 3.0 if name == "pow" else 2.5, 128 * 128).reshape(128, 128)
+    expected = getattr(torch, name)(a, b)
+    outputs = []
+    for fast in (False, True):
+        compiled = tilelang.compile(kernel, out_idx=[2], target="musa", pass_configs={"tl.enable_fast_math": fast})
+        _check_math_selection(compiled.get_kernel_source(), name, False)
+        outputs.append(compiled(a.to("musa"), b.to("musa")).cpu())
+        torch.testing.assert_close(outputs[-1], expected, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(outputs[0], outputs[1], rtol=1e-3, atol=1e-3)
+
+
+@tilelang.testing.requires_musa
+def test_tiled_abs_uses_standard_fabs():
+    @T.prim_func
+    def kernel(A: T.Tensor((128, 128), T.float32), B: T.Tensor((128, 128), T.float32)):
+        with T.Kernel(4, 4, threads=128) as (bx, by):
+            for i, j in T.Parallel(32, 32):
+                B[by * 32 + i, bx * 32 + j] = T.abs(A[by * 32 + i, bx * 32 + j])
+
+    compiled = tilelang.compile(kernel, out_idx=[1], target="musa", pass_configs={"tl.enable_fast_math": False})
+    _check_math_selection(compiled.get_kernel_source(), "fabs", False)
+    values = torch.linspace(-3, 3, 128 * 128).reshape(128, 128)
+    torch.testing.assert_close(compiled(values.to("musa")).cpu(), values.abs(), rtol=1e-5, atol=1e-5)
 
 
 def _inputs(dtype, size, op):
