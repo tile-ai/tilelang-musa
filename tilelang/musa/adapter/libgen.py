@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import tempfile
 
-from tilelang.env import TILELANG_TEMPLATE_PATH
+from tilelang.env import TILELANG_TEMPLATE_PATH, env
 from tilelang.jit.adapter.libgen import LibraryGenerator
 from tilelang.musa.target import target_get_arch
 
@@ -19,7 +19,9 @@ class MUSALibraryGenerator(LibraryGenerator):
         if executable is None:
             raise RuntimeError(f"MUSA compiler not found: {compiler}")
         sdk = Path(os.environ.get("MUSA_HOME", Path(executable).parent.parent))
-        directory = Path(tempfile.mkdtemp(prefix="tilelang-musa-cython-"))
+        temporary_root = Path(env.TILELANG_TMP_DIR)
+        temporary_root.mkdir(parents=True, exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix="tilelang-musa-cython-", dir=temporary_root))
         source = directory / "kernel.mu"
         library = directory / "kernel.so"
         source.write_text(self.lib_code)

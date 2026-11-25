@@ -1122,3 +1122,16 @@ def test_let_vectorize_load():
     program = let_vectorize_load()
     kernel = tilelang.compile(program, target="musa")
     assert _has_float4_variable(kernel.get_kernel_source(), "b")
+
+
+@tilelang.testing.requires_musa
+def test_annotate_min_blocks_per_sm_launch_bounds():
+    @T.prim_func
+    def main(A: T.Tensor((128, 128), T.float32), B: T.Tensor((128, 128), T.float32), C: T.Tensor((128, 128), T.float32)):
+        with T.Kernel(128, threads=128) as bx:
+            T.annotate_min_blocks_per_sm(2)
+            for i in T.serial(128):
+                C[bx, i] = A[bx, i] + B[bx, i]
+
+    kernel = tilelang.compile(main, out_idx=[2], target="musa")
+    assert "__launch_bounds__(128, 2)" in kernel.get_kernel_source()

@@ -378,6 +378,11 @@ private:
           iv->thread_tag == "threadIdx.z") {
         threadIdx_z_ext = op->value;
       }
+    } else if (op->attr_key == tl::attr::kMinBlocksPerSM) {
+      const auto *value = op->value.as<IntImmNode>();
+      ICHECK(value && value->value > 0)
+          << "min_blocks_per_sm must be a positive integer";
+      min_blocks_per_sm = value->value;
     }
     StmtVisitor::VisitStmt_(op);
   }
@@ -386,6 +391,7 @@ public:
   PrimExpr threadIdx_x_ext = Integer(1);
   PrimExpr threadIdx_y_ext = Integer(1);
   PrimExpr threadIdx_z_ext = Integer(1);
+  int64_t min_blocks_per_sm = 1;
 };
 
 void CodeGenMUSA::PrintExtraAttrs(const PrimFunc &f, std::ostream &os) {
@@ -402,7 +408,8 @@ void CodeGenMUSA::PrintExtraAttrs(const PrimFunc &f, std::ostream &os) {
       // return
       return;
     }
-    os << " __launch_bounds__(" << threadIdx_ext_int->value << ", 1)";
+    os << " __launch_bounds__(" << threadIdx_ext_int->value << ", "
+       << extractor.min_blocks_per_sm << ")";
   }
 }
 
@@ -3574,6 +3581,11 @@ std::string MTCompile(const std::string &code, const Target &target) {
 
   std::filesystem::path base_dir =
       std::filesystem::temp_directory_path() / "tvm";
+  if (const char *temporary_path = std::getenv("TILELANG_TMP_DIR")) {
+    base_dir = temporary_path;
+  } else if (const char *cache_path = std::getenv("TILELANG_CACHE_DIR")) {
+    base_dir = std::filesystem::path(cache_path) / "tmp";
+  }
   std::error_code dir_err;
   std::filesystem::create_directories(base_dir, dir_err);
   ICHECK(!dir_err) << "MTCompile: cannot create cache directory "
@@ -3615,6 +3627,12 @@ std::string MTCompile(const std::string &code, const Target &target) {
   }
   args.push_back("--cuda-device-only");
   args.push_back("--cuda-gpu-arch=" + std::string(arch.value()));
+  args.push_back("-std=c++17");
+  // Match MUSA's Cython compiler path: the device shared-memory layout starts
+  // at zero. Otherwise MCC can reserve a 4 KiB static prefix, preventing a
+  // full-capacity dynamic shared-memory allocation.
+  args.push_back("-mllvm");
+  args.push_back("-mtgpu-alloc-shared-memory-from-zero=1");
 
   if (const char *extra_env = std::getenv("TVM_MUSA_FLAGS")) {
     std::istringstream flags_stream(extra_env);
@@ -3634,12 +3652,20 @@ std::string MTCompile(const std::string &code, const Target &target) {
     cmd_builder << " " << arg;
   }
 
-  std::string err_msg;
-  int ret_code = support::Execute(cmd_builder.str(), &err_msg);
-  TVM_FFI_CHECK_EQ(ret_code, 0, RuntimeError)
-      << "MTCompile failed (code " << ret_code << ")\n"
-      << "Command: " << cmd_builder.str() << "\n"
-      << err_msg;
+  if (auto run = ffi::Function::GetGlobal("tl.musa.run_compiler")) {
+    ffi::Array<ffi::String> command{compiler};
+    for (const auto &arg : args)
+      command.push_back(arg);
+    (*run)(command, code, target);
+  } else {
+    // Keep standalone C++ builds usable without the Python backend module.
+    std::string err_msg;
+    int ret_code = support::Execute(cmd_builder.str(), &err_msg);
+    TVM_FFI_CHECK_EQ(ret_code, 0, RuntimeError)
+        << "MTCompile failed (code " << ret_code << ")\n"
+        << "Command: " << cmd_builder.str() << "\n"
+        << err_msg;
+  }
 
   std::string compiled;
   std::ifstream ifs(output_path, std::ios::binary);
