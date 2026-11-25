@@ -332,3 +332,346 @@ def test_allocation_planner_keeps_loop_header_local_variables_in_outer_scope():
     loop = _nodes(mod["main"].body, tvm.tirx.For)[0]
     inner = {buffer.name for block in _nodes(loop.body, tvm.tirx.SBlock) for buffer in block.alloc_buffers if buffer.scope() == "local.var"}
     assert "b" not in inner
+
+
+def _split_run_split_host_device_passes(func: tvm.tirx.PrimFunc):
+    """Run the necessary passes before and including SplitHostDevice."""
+    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    mod = tvm.tirx.transform.BindTarget(tvm.target.Target("musa", "c"))(mod)
+    mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+    mod = tilelang.transform.InjectAssumes()(mod)
+    mod = tilelang.transform.AnnotateDeviceRegions()(mod)
+    mod = tilelang.transform.SplitHostDevice()(mod)
+    return mod
+
+
+def _split_get_device_func(mod: tvm.IRModule):
+    """Get the device kernel function from the module."""
+    for gvar, func in mod.functions.items():
+        if "kernel" in gvar.name_hint:
+            return func
+    return None
+
+
+def _split_get_host_func(mod: tvm.IRModule):
+    """Get the host function from the module."""
+    for gvar, func in mod.functions.items():
+        if "kernel" not in gvar.name_hint:
+            return func
+    return None
+
+
+def _split_collect_assume_vars(func: tvm.tirx.PrimFunc):
+    """Collect all variables used in assume statements."""
+    assume_vars = set()
+    assume_nodes = []
+
+    def collect_assumes(stmt):
+        if isinstance(stmt, tirx.AttrStmt) and stmt.attr_key == "tl.assume":
+            assume_nodes.append(stmt.node)
+
+    tirx.stmt_functor.post_order_visit(func.body, collect_assumes)
+
+    # Now collect variables from assume nodes
+    def collect_vars_from_expr(expr):
+        if isinstance(expr, tirx.Var):
+            assume_vars.add(expr)
+
+    for node in assume_nodes:
+        tirx.stmt_functor.post_order_visit(node, collect_vars_from_expr)
+
+    return assume_vars
+
+
+def _split_get_var_name(var):
+    """Get the name of a Var, handling different TVM versions."""
+    if hasattr(var, "name_hint"):
+        return var.name_hint
+    elif hasattr(var, "name"):
+        return var.name
+    else:
+        # Try to get name from string representation
+        return str(var).split(":")[0].strip()
+
+
+def _split_get_param_by_name(func: tvm.tirx.PrimFunc, name: str):
+    """Get a parameter by name_hint."""
+    for param in func.params:
+        if _split_get_var_name(param) == name:
+            return param
+    return None
+
+
+@tilelang.testing.requires_musa
+def test_split_host_device_freshens_duplicate_decl_buffer():
+    """Storage-rewritten branch-local views must remain valid buffer SSA."""
+    scratch = tirx.decl_buffer((1,), "float32", name="scratch", scope="local")
+    device_body = tirx.SeqStmt(
+        [
+            tirx.DeclBuffer(scratch),
+            tirx.BufferStore(scratch, tirx.const(1, "float32"), [0]),
+            tirx.DeclBuffer(scratch),
+            tirx.BufferStore(scratch, tirx.const(2, "float32"), [0]),
+        ]
+    )
+    device_region = tirx.AttrStmt(tvm.target.Target("musa"), "target", 0, device_body)
+    func = tirx.PrimFunc([], device_region).with_attr("global_symbol", "main")
+    mod = tilelang.transform.SplitHostDevice()(tvm.IRModule({"main": func}))
+
+    device_func = _split_get_device_func(mod)
+    assert device_func is not None
+    declarations = []
+    stores = []
+
+    def collect_decl_buffer(stmt):
+        if isinstance(stmt, tirx.DeclBuffer):
+            declarations.append(stmt.buffer)
+        if isinstance(stmt, tirx.BufferStore):
+            stores.append(stmt.buffer)
+
+    tirx.stmt_functor.post_order_visit(device_func.body, collect_decl_buffer)
+    assert len(declarations) == 2
+    assert len(stores) == 2
+    assert not declarations[0].same_as(declarations[1])
+    assert declarations[0].data.same_as(declarations[1].data)
+    assert stores[0].same_as(declarations[0])
+    assert stores[1].same_as(declarations[1])
+
+
+@tilelang.testing.requires_musa
+def test_split_host_device_with_user_assume():
+    """Test that user-defined assumes are correctly copied to device function
+    with proper variable substitution.
+
+    This test verifies that:
+    1. Assumes are copied from host to device function
+    2. Variables in assumes refer to the device function parameters (not dangling)
+    3. Host function correctly calls the kernel with original variables
+    """
+    n = T.dynamic("n")
+
+    @T.prim_func
+    def main(a: T.Tensor[(n,), T.int32]):
+        T.assume(n >= 233 and n <= 1000)
+        with T.Kernel(1, threads=128):
+            for i in T.serial(T.ceildiv(n - 233, 123)):
+                a[i] = 1
+
+    mod = _split_run_split_host_device_passes(main)
+
+    # Check that we have both host and device functions
+    assert len(mod.functions) == 2, "Expected 2 functions (host and device)"
+
+    device_func = _split_get_device_func(mod)
+    host_func = _split_get_host_func(mod)
+
+    assert device_func is not None, "Device function not found"
+    assert host_func is not None, "Host function not found"
+
+    # Check that device function has assume statements
+    device_str = str(device_func)
+    assert "tl.assume" in device_str, "Device function should have assume statements"
+
+    # Check that assume variables are the same objects as function parameters
+    # (not dangling variables like n_1)
+    assume_vars = _split_collect_assume_vars(device_func)
+    param_n = _split_get_param_by_name(device_func, "n")
+
+    assert param_n is not None, "Device function should have parameter 'n'"
+
+    # All 'n' variables in assumes should be the same object as the parameter
+    for var in assume_vars:
+        if _split_get_var_name(var) == "n":
+            assert var.same_as(param_n), (
+                f"Assume variable 'n' (id={id(var)}) should be the same object "
+                f"as parameter 'n' (id={id(param_n)}). "
+                "This indicates a variable substitution bug in SplitHostDevice."
+            )
+
+
+@tilelang.testing.requires_musa
+def test_split_host_device_with_buffer_shape_assume():
+    """Test that buffer shape assumes (auto-generated) are correctly handled."""
+    n = T.dynamic("n")
+    m = T.dynamic("m")
+
+    @T.prim_func
+    def main(a: T.Tensor[(n, m), T.float32]):
+        with T.Kernel(1, threads=128):
+            for i in T.serial(n):
+                for j in T.serial(m):
+                    a[i, j] = 1.0
+
+    mod = _split_run_split_host_device_passes(main)
+
+    device_func = _split_get_device_func(mod)
+    assert device_func is not None
+
+    # Check that assumes exist
+    device_str = str(device_func)
+    assert "tl.assume" in device_str, "Device function should have assume statements"
+
+    # Check that assume variables match parameters
+    assume_vars = _split_collect_assume_vars(device_func)
+    param_n = _split_get_param_by_name(device_func, "n")
+    param_m = _split_get_param_by_name(device_func, "m")
+
+    for var in assume_vars:
+        if _split_get_var_name(var) == "n" and param_n is not None:
+            assert var.same_as(param_n), "Assume 'n' should match parameter 'n'"
+        elif _split_get_var_name(var) == "m" and param_m is not None:
+            assert var.same_as(param_m), "Assume 'm' should match parameter 'm'"
+
+
+@tilelang.testing.requires_musa
+def test_split_host_device_multiple_assumes():
+    """Test with multiple user assumes on the same variable."""
+    n = T.dynamic("n")
+
+    @T.prim_func
+    def main(a: T.Tensor[(n,), T.int32]):
+        T.assume(n > 0)
+        T.assume(n < 10000)
+        T.assume(n % 128 == 0)
+        with T.Kernel(1, threads=128):
+            for i in T.serial(n):
+                a[i] = i
+
+    mod = _split_run_split_host_device_passes(main)
+
+    device_func = _split_get_device_func(mod)
+    assert device_func is not None
+
+    device_str = str(device_func)
+    # Should have multiple assume statements
+    assert device_str.count("tl.assume") >= 3, "Should have at least 3 assume statements"
+
+    # All assumes should use the parameter, not dangling variables
+    assume_vars = _split_collect_assume_vars(device_func)
+    param_n = _split_get_param_by_name(device_func, "n")
+
+    assert param_n is not None
+    for var in assume_vars:
+        if _split_get_var_name(var) == "n":
+            assert var.same_as(param_n), "All assume variables should match parameter"
+
+
+@tilelang.testing.requires_musa
+def test_split_host_device_no_dangling_vars():
+    """Verify that no dangling variable declarations (like n_1 = T.int32())
+    appear in the device function due to incorrect variable handling.
+    """
+    n = T.dynamic("n")
+
+    @T.prim_func
+    def main(a: T.Tensor[(n,), T.int32]):
+        T.assume(n >= 100)
+        with T.Kernel(1, threads=128):
+            for i in T.serial(n):
+                a[i] = 1
+
+    mod = _split_run_split_host_device_passes(main)
+
+    device_func = _split_get_device_func(mod)
+    assert device_func is not None
+
+    device_str = str(device_func)
+
+    # Check for common patterns of dangling variables
+    # These patterns indicate that ConvertSSA created separate variables
+    # for assumes that should have used the function parameters
+    import re
+
+    # Look for patterns like "n_1 = T.int32()" which indicate dangling vars
+    # Filter out legitimate uses (like in blocks that might have their own scope)
+    # We're specifically looking for dangling declarations at function level
+    lines = device_str.split("\n")
+    dangling_decls = []
+    for line in lines:
+        # Check if this is a top-level dangling declaration
+        # (not inside a block's T.reads()/T.writes())
+        stripped = line.strip()
+        if re.match(r"^n_\d+\s*=\s*T\.int32\(\)$", stripped):
+            dangling_decls.append(stripped)
+    assert not dangling_decls
+
+    # If assume is immediately followed by a dangling var declaration, that's the bug
+    assume_indices = [i for i, line in enumerate(lines) if "tl.assume" in line]
+    for idx in assume_indices:
+        # Check if line before assume has dangling var
+        if idx > 0:
+            prev_line = lines[idx - 1].strip()
+            if re.match(r"^n_\d+\s*=\s*T\.int32\(\)$", prev_line):
+                raise AssertionError(
+                    f"Found dangling variable declaration '{prev_line}' before assume. "
+                    "This indicates SplitHostDevice did not properly substitute variables."
+                )
+
+
+@tilelang.testing.requires_musa
+def test_c_host_call_with_wrong_argument_count():
+    """Argument counts must be checked before accessing the type codes"""
+
+    @CT.prim_func
+    def func(
+        A: CT.Buffer([16, 16], "int32"),
+        B: CT.Buffer([16, 16], "int32"),
+        C: CT.Buffer([16, 16], "int32"),
+        D: CT.Buffer([16, 16], "int32"),
+    ):
+        pass
+
+    built = tvm.compile(func, target="c")
+
+    with pytest.raises(tvm.TVMError):
+        built()
+
+
+@tilelang.testing.requires_musa
+def test_c_host_call_with_wrong_type_code():
+    """Type codes must be checked before accessing the arguments"""
+
+    @CT.prim_func
+    def func(A: CT.Buffer([16, 16], "int32")):
+        pass
+
+    built = tvm.compile(func, target="c")
+
+    with pytest.raises(tvm.TVMError):
+        built(0)
+
+
+@tilelang.testing.requires_musa
+def test_c_host_call_with_null_data_pointer():
+    """The data pointer must be checked before accessing the array"""
+
+    @CT.prim_func
+    def func(A: CT.Buffer([16, 16], "int32"), B: CT.Buffer([16, 16], "int32")):
+        for i, j in CT.grid(16, 16):
+            B[i, j] = A[i, j]
+
+    built = tvm.compile(func, target="c")
+
+    A = tvm.runtime.tensor(np.zeros([16], dtype="int32"))
+    B = tvm.runtime.empty([16, 16], "int32", tvm.cpu())
+
+    with pytest.raises(tvm.TVMError):
+        built(A, B)
+
+
+@tilelang.testing.requires_musa
+def test_c_host_call_with_wrong_dimensionality():
+    """The dimensionality must be checked before validating the shape"""
+
+    @CT.prim_func
+    def func(A: CT.Buffer([16, 16], "int32"), B: CT.Buffer([16, 16], "int32")):
+        for i, j in CT.grid(16, 16):
+            B[i, j] = A[i, j]
+
+    built = tvm.compile(func, target="c")
+
+    A = tvm.runtime.tensor(np.zeros([16], dtype="int32"))
+    B = tvm.runtime.empty([16], "int32", tvm.cpu())
+
+    with pytest.raises(tvm.TVMError):
+        built(A, B)

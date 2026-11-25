@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+import warnings
 
 import tilelang
 import tilelang.language as T
@@ -9,6 +10,77 @@ import tilelang.testing
 from tilelang.transform import PassConfigKey
 from tvm.script.ir_builder.base import IRBuilderFrame
 from tvm.tirx.expr import IntImm, Var
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("kind", ["unused", "add", "initializer", "multiple"])
+def test_local_variable_allocation_and_initialization(kind):
+    size, block, dtype = (1024, 128, T.float16) if kind in ("unused", "add") else (256, 64, T.int32)
+
+    @T.prim_func
+    def program(src: T.Tensor((size,), dtype), dst: T.Tensor((size,), dtype)):
+        with T.Kernel(size // block, threads=block) as bx:
+            if kind in ("unused", "add"):
+                shared = T.alloc_shared((block,), dtype)
+                tmp = T.alloc_var(dtype)
+                tmp = 1
+                T.copy(src[bx * block], shared)
+                if kind == "add":
+                    for i in T.Parallel(block):
+                        shared[i] += tmp
+                T.copy(shared, dst[bx * block])
+            elif kind == "initializer":
+                tmp = T.alloc_var(dtype, 5)
+                T.copy(src[bx * block], dst[bx * block])
+                for i in T.Parallel(block):
+                    dst[bx * block + i] = tmp
+            else:
+                tmp0 = T.alloc_var(dtype, 1)
+                tmp1 = T.alloc_var(dtype, 2)
+                T.copy(src[bx * block], dst[bx * block])
+                for i in T.Parallel(block):
+                    dst[bx * block + i] = tmp0 + tmp1
+
+    kernel = tilelang.compile(program, target="musa", out_idx=[1])
+    code = kernel.get_kernel_source()
+    if kind in ("unused", "add"):
+        assert "tmp =" in code or "tmp[0] =" in code
+    elif kind == "initializer":
+        assert "= 5;" in code
+    else:
+        assert code.count("= 1;") == 1
+        assert code.count("= 2;") == 1
+    values = torch.arange(size, dtype=torch.float32).remainder(31).to(getattr(torch, str(dtype)))
+    expected = values + 1 if kind == "add" else torch.full_like(values, 5 if kind == "initializer" else 3)
+    if kind == "unused":
+        expected = values
+    assert torch.equal(kernel(values.to("musa")).cpu(), expected)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("eager", [False, True])
+def test_global_workspace_allocation(eager):
+    @T.prim_func
+    def program(src: T.Tensor((1024,), T.float16), dst: T.Tensor((1024,), T.float16)):
+        workspace = T.alloc_global((1024,), T.float16)
+        with T.Kernel(8, threads=128) as bx:
+            T.copy(src[bx * 128 : (bx + 1) * 128], workspace[bx * 128 : (bx + 1) * 128])
+            T.copy(workspace[bx * 128 : (bx + 1) * 128], dst[bx * 128 : (bx + 1) * 128])
+
+    @tilelang.jit(target="musa")
+    def eager_program(src):
+        size = T.const("size")
+        src: T.Tensor((size,), T.float16)
+        dst = T.empty((size,), T.float16)
+        workspace = T.alloc_global((size,), T.float16)
+        with T.Kernel(T.ceildiv(size, 128), threads=128) as bx:
+            T.copy(src[bx * 128 : (bx + 1) * 128], workspace[bx * 128 : (bx + 1) * 128])
+            T.copy(workspace[bx * 128 : (bx + 1) * 128], dst[bx * 128 : (bx + 1) * 128])
+        return dst
+
+    kernel = eager_program.compile(size=1024) if eager else tilelang.compile(program, target="musa", out_idx=[1])
+    values = torch.randn(1024, dtype=torch.float16)
+    assert torch.equal(kernel(values.to("musa")).cpu(), values)
 
 
 @tilelang.testing.requires_musa
@@ -1122,6 +1194,315 @@ def test_let_vectorize_load():
     program = let_vectorize_load()
     kernel = tilelang.compile(program, target="musa")
     assert _has_float4_variable(kernel.get_kernel_source(), "b")
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("equal", [False, True])
+def test_local_bool_variable_comparison(equal):
+    @tilelang.jit(target="musa")
+    def kernel(data):
+        N = T.dynamic("N")
+        data: T.Tensor((N,), T.int32)
+        out = T.empty((N,), T.int32)
+        with T.Kernel(1):
+            for i in T.serial(N):
+                cond = T.alloc_var(T.bool)
+                if equal:
+                    cond = data[i] == 2
+                else:
+                    cond = data[i] != 0
+                if cond:
+                    out[i] = 1
+                else:
+                    out[i] = 0
+        return out
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="Immutable value.*is re-bound")
+        values = torch.tensor([0, 1, 2, 3, 2] if equal else [0, 1, 2, 3, 0], dtype=torch.int32, device="musa")
+        expected = torch.tensor([0, 0, 1, 0, 1] if equal else [0, 1, 1, 1, 0], dtype=torch.int32)
+        torch.testing.assert_close(kernel(values).cpu(), expected)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("kind", ["simple", "nested", "dataflow", "load", "invariant", "shared", "local", "serial"])
+def test_dynamic_fragment_loop_checker(kind):
+    @T.prim_func
+    def kernel(A: T.int32):
+        with T.Kernel(1, threads=128):
+            fragment = T.alloc_fragment((128,), T.float32)
+            shared = T.alloc_shared((128,), T.float32)
+            local = T.alloc_local((128,), T.float32)
+            if kind == "simple":
+                for i in T.Parallel(A):
+                    fragment[i] = 0
+            elif kind == "nested":
+                for i in T.Parallel(A // 64):
+                    for j in T.Parallel(64):
+                        fragment[i * 64 + j] = 0
+            elif kind == "dataflow":
+                for i in T.Parallel(A):
+                    fragment[i // 64 + i % 64] = 0
+            elif kind == "load":
+                for i in T.serial(128):
+                    fragment[i] = 0
+                for i in T.Parallel(A):
+                    shared[i] = fragment[i]
+            elif kind == "invariant":
+                for _i in T.Parallel(A):
+                    for j in T.Parallel(64):
+                        fragment[j] = 0
+            elif kind == "shared":
+                for i in T.Parallel(A):
+                    shared[i] = 0
+            elif kind == "local":
+                for i in T.Parallel(A):
+                    local[i] = 0
+            else:
+                for i in T.serial(A):
+                    fragment[i] = 0
+
+    # These are semantic-checking graphs without externally visible output.
+    # Keep the original dynamic extents and do not execute any of them.
+    if kind in ("simple", "nested", "dataflow", "load"):
+        with pytest.raises(ValueError, match="fragment buffer"):
+            tilelang.compile(kernel, target="musa")
+    elif kind == "local":
+        # This check only constrains fragment access, as in the original
+        # positive case. The current independent local-indexing checker
+        # correctly rejects distributing a thread-private buffer afterwards.
+        tilelang.analysis.FragmentLoopChecker()(tilelang.tvm.IRModule.from_expr(kernel))
+        with pytest.raises(ValueError, match="Local buffer.*indexed by T.Parallel"):
+            tilelang.compile(kernel, target="musa")
+    else:
+        tilelang.compile(kernel, target="musa")
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "parallel2",
+        "parallel3",
+        "parallel-disjoint",
+        "serial",
+        "serial-disjoint",
+        "serial-parallel",
+        "parallel-serial",
+        "parallel-serial-parallel",
+        "serial-parallel-serial",
+        "tir-op",
+        "atomic-op",
+    ],
+)
+def test_nested_loop_semantics(kind):
+    @T.prim_func
+    def kernel(A: T.Tensor((256,), T.float32), B: T.Tensor((256,), T.float32)):
+        with T.Kernel(1, threads=256):
+            if kind in ("parallel2", "parallel-disjoint", "tir-op", "atomic-op"):
+                for i in T.Parallel(16):
+                    if kind == "parallel-disjoint":
+                        B[i] = 0
+                    for j in T.Parallel(16):
+                        if kind == "tir-op":
+                            B[i * 16 + j] = T.max(A[i * 16 + j], 0.0)
+                        elif kind == "atomic-op":
+                            B[i * 16 + j] = A[i * 16 + j]
+                            T.atomic_add(B[i * 16 + j], 1.0)
+                        else:
+                            B[i * 16 + j] = A[i * 16 + j] + 1.0
+            elif kind == "parallel3":
+                for i in T.Parallel(16):
+                    for j in T.Parallel(8):
+                        for k in T.Parallel(2):
+                            B[i * 16 + j * 2 + k] = A[i * 16 + j * 2 + k] + 1.0
+            elif kind in ("serial", "serial-disjoint"):
+                # Keep serial work single-writer; the original all-thread
+                # identical stores do not contribute to the nesting contract.
+                if T.get_thread_binding() == 0:
+                    for i in T.serial(16):
+                        if kind == "serial-disjoint":
+                            B[i] = 0
+                        for j in T.serial(16):
+                            B[i * 16 + j] = A[i * 16 + j] + 1.0
+            elif kind == "serial-parallel":
+                for i in T.serial(16):
+                    for j in T.Parallel(16):
+                        B[i * 16 + j] = A[i * 16 + j] + 1.0
+            elif kind == "parallel-serial":
+                for i in T.Parallel(16):
+                    for j in T.serial(16):
+                        B[i * 16 + j] = A[i * 16 + j] + 1.0
+            elif kind == "parallel-serial-parallel":
+                for i in T.Parallel(2):
+                    for j in T.serial(16):
+                        for k in T.Parallel(8):
+                            B[i * 128 + j * 8 + k] = A[i * 128 + j * 8 + k] + 1.0
+            else:
+                for i in T.serial(16):
+                    for j in T.Parallel(8):
+                        for k in T.serial(2):
+                            B[i * 16 + j * 2 + k] = A[i * 16 + j * 2 + k] + 1.0
+
+    if kind in ("parallel-disjoint", "parallel-serial-parallel"):
+        with pytest.raises(ValueError):
+            tilelang.compile(kernel, target="musa")
+        return
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1])
+    if kind == "serial-disjoint":
+        return  # The original noncontinuous-serial graph was compile-only.
+    values = torch.randn(256, device="musa")
+    expected = torch.relu(values) if kind == "tir-op" else values + 1
+    torch.testing.assert_close(compiled(values), expected, atol=1e-5, rtol=1e-5)
+
+
+@tilelang.testing.requires_musa
+def test_eager_many_annot():
+    @T.macro
+    def copy_impl(A, B):
+        M, N = A.shape
+        M_, N_ = B.shape
+        assert M == M_, f"M mismatch {M} {M_}"
+        assert N == N_, f"N mismatch {N} {N_}"
+        # assert tuple(A.shape) == tuple(B.shape), f"Invalid tensor shape: {A.shape}, {B.shape}"
+        with T.Kernel(T.ceildiv(M, 128), T.ceildiv(N, 128), threads=128) as (bx, by):
+            T.copy(A[bx * 128 : bx * 128 + 128, by * 128 : by * 128 + 128], B[bx * 128 : bx * 128 + 128, by * 128 : by * 128 + 128])
+
+    @tilelang.jit
+    def copy1(A, B):
+        N, M = T.const("N, M")
+        A: T.Tensor[[N, M], T.float32]
+        B: T.Tensor[[N, M], T.float32]
+        copy_impl(A, B)
+
+    @tilelang.jit
+    def copy2(
+        A: T.Tensor[[128, 128], T.float32],
+        B: T.Tensor[[128, 128], T.float32],
+    ):
+        copy_impl(A, B)
+
+    @tilelang.jit
+    def copy3(A, B):
+        N = T.const("N")
+        A: T.Tensor[[N, 128], T.float32]
+        B: T.Tensor[[N, 128], T.float32]
+        copy_impl(A, B)
+
+    @tilelang.jit
+    def copy4(A, B):
+        N = T.dynamic("N")
+        M = T.const("M")
+        A: T.Tensor[[N, M], T.float32]
+        B: T.Tensor[[N, M], T.float32]
+        copy_impl(A, B)
+
+    @tilelang.jit
+    def copy5(A, B):
+        N, M, N_, M_ = T.const("N, M, N_, M_")
+        A: T.StridedTensor[[N, M], [N_, M_], T.float32]
+        B: T.StridedTensor[[N, M], [N_, M_], T.float32]
+        copy_impl(A, B)
+
+    @tilelang.jit
+    def copy6(A, B):
+        N = T.dynamic("N")
+        M, N_, M_ = T.const("M, N_, M_")
+        A: T.StridedTensor[[N, M], [N_, M_], T.float32]
+        B: T.StridedTensor[[N, M], [N_, M_], T.float32]
+        copy_impl(A, B)
+
+    tilelang.par_compile([copy.get_tir(T.Tensor((128, 128)), T.Tensor((128, 128))) for copy in [copy1, copy2, copy3, copy4]])
+
+    for copy in [copy1, copy2, copy3, copy4]:
+        A = torch.randn(128, 128, device="musa")
+        B = torch.empty(128, 128, device="musa")
+        copy(A, B)
+        assert torch.equal(B, A)
+
+    for copy in [copy5, copy6]:
+        A = torch.randn(128, 2, 128, 2, device="musa")
+        B = torch.randn(128, 2, 128, 2, device="musa")
+        copy(A[:, 0, :, 0], B[:, 0, :, 0])
+        assert torch.equal(A[:, 0, :, 0], B[:, 0, :, 0])
+
+
+@tilelang.testing.requires_musa
+def test_eager_return():
+    @T.macro
+    def copy_impl(A):
+        M, N = A.shape
+        B = T.empty(M, N, dtype=A.dtype)
+        with T.Kernel(T.ceildiv(M, 128), T.ceildiv(N, 128), threads=128) as (bx, by):
+            T.copy(A[bx * 128 : bx * 128 + 128, by * 128 : by * 128 + 128], B[bx * 128 : bx * 128 + 128, by * 128 : by * 128 + 128])
+        return B
+
+    @tilelang.jit
+    def copy1(A):
+        M, N = T.const("M, N")
+        A: T.Tensor[[M, N], T.float32]
+        return copy_impl(A)
+
+    @tilelang.jit
+    def copy2(A):
+        A: T.Tensor[[128, 128], T.float32]
+        return copy_impl(A)
+
+    @tilelang.jit
+    def copy3(A):
+        N = T.const("N")
+        A: T.Tensor[[N, 128], T.float32]
+        return copy_impl(A)
+
+    @tilelang.jit
+    def copy4(A):
+        N = T.dynamic("N")
+        M = T.const("M")
+        A: T.Tensor[[N, M], T.float32]
+        return copy_impl(A)
+
+    @tilelang.jit
+    def copy5(A):
+        N, M, N_, M_ = T.const("N, M, N_, M_")
+        A: T.StridedTensor[[N, M], [N_, M_], T.float32]
+        return copy_impl(A)
+
+    @tilelang.jit
+    def copy6(A):
+        N = T.dynamic("N")
+        M, N_, M_ = T.const("M, N_, M_")
+        A: T.StridedTensor[[N, M], [N_, M_], T.float32]
+        return copy_impl(A)
+
+    for copy in [copy1, copy2, copy3, copy4]:
+        A = torch.randn(128, 128, device="musa")
+        B = copy(A)
+        assert torch.equal(B, A)
+
+    for copy in [copy5, copy6]:
+        A = torch.randn(128, 2, 128, 2, device="musa")
+        B = copy(A[:, 0, :, 0])
+        assert torch.equal(A[:, 0, :, 0], B)
+
+
+@tilelang.testing.requires_musa
+def test_eager_compile_with_consts():
+    @tilelang.jit
+    def transpose(X, Y, block_M, block_N):
+        M, N = T.const("M N")
+        X: T.Tensor[[M, N], T.float32]
+        Y: T.Tensor[[N, M], T.float32]
+
+        with T.Kernel(T.ceildiv(M, block_M), T.ceildiv(N, block_N), threads=128) as (bx, by):
+            X_tile = T.alloc_shared((block_M, block_N), T.float32)
+            Y_tile = T.alloc_shared((block_N, block_M), T.float32)
+
+            T.copy(X[bx * block_M, by * block_N], X_tile)
+            for i, j in T.Parallel(block_M, block_N):
+                Y_tile[j, i] = X_tile[i, j]
+            T.copy(Y_tile, Y[by * block_N, bx * block_M])
+
+    transpose.compile(M=1024, N=1024, block_M=64, block_N=64)
 
 
 @tilelang.testing.requires_musa

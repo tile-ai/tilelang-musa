@@ -12,6 +12,47 @@ from tilelang.jit.kernel import JITKernel
 from tilelang.musa.adapter import MUSACythonKernelAdapter
 
 
+def _pointer_table_copy(groups, size):
+    shape = (size,) if groups == 1 else (groups, size)
+
+    @T.prim_func
+    def kernel(pointers: T.Tensor((groups,), T.ptr), output: T.Tensor(shape, T.float16)):
+        with T.Kernel(groups, threads=1) as bx:
+            source = T.make_tensor(pointers[bx], (size,), T.float16)
+            for i in T.serial(size):
+                if groups == 1:
+                    output[i] = source[i]
+                else:
+                    output[bx, i] = source[i]
+
+    return kernel
+
+
+@tilelang.testing.requires_musa
+def test_pointer_table_annotation_uses_int64_storage():
+    program = _pointer_table_copy(4, 8)
+    buffer = program.buffer_map[program.params[0]]
+    assert buffer.dtype == "int64"
+    assert tuple(map(int, buffer.shape)) == (4,)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("groups", [1, 2])
+def test_pointer_table_copy_both_execution_adapters(groups):
+    program = _pointer_table_copy(groups, 64)
+    values = [torch.randn(64, device="musa", dtype=torch.float16) for _ in range(groups)]
+    pointers = torch.tensor([value.data_ptr() for value in values], device="musa", dtype=torch.int64)
+    expected = values[0] if groups == 1 else torch.stack(values)
+    results = []
+    for backend in ("tvm_ffi", "cython"):
+        compiled = tilelang.compile(program, target="musa", execution_backend=backend)
+        result = torch.empty_like(expected)
+        compiled(pointers, result)
+        torch.testing.assert_close(result, expected)
+        results.append(result)
+    torch.testing.assert_close(results[0], results[1])
+
+
 def _copy(dtype="float32", require_device_fast_math=False):
     @T.prim_func
     def program(A: T.Tensor((128,), dtype), B: T.Tensor((128,), dtype)):

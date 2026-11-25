@@ -27,6 +27,7 @@ from collections.abc import Iterable
 from tilelang import tvm as tvm
 from tilelang.language.eager import PrimFunc, prim_func, JITFunc
 from tilelang.language.eager.builder import _make_jit_key
+from tilelang.language.eager.builder import _freeze_jit_key_part
 from tvm.target import Target
 from contextlib import nullcontext
 
@@ -51,6 +52,7 @@ TargetLike = str | dict[str, object] | Target
 _CallFormKey = tuple[tuple[Any, ...], tuple[tuple[str, Any], ...]]
 _CALL_FORM_CACHE_MISS = object()
 _DEBUG_COMPILE_LOCK = threading.RLock()
+_EAGER_CALL_CACHE_MISS = object()
 
 
 @dataclass
@@ -97,6 +99,89 @@ class _CallFormCache:
     def store(self, call_form_key: _CallFormKey, kernel: Kernel) -> None:
         self.entries[call_form_key] = kernel
         self._remember(call_form_key, kernel)
+
+
+def _runtime_buffer_metadata(value: Any) -> tuple[Any, ...] | None:
+    """Record lowering metadata, never runtime storage or tensor identities."""
+    if not hasattr(value, "shape") and not hasattr(value, "dtype"):
+        return (type(value),)
+    try:
+        stride = getattr(value, "stride", None)
+        stride = stride() if callable(stride) else value.strides
+        return type(value), tuple(value.shape), tuple(stride), value.dtype, getattr(value, "device", None)
+    except (AttributeError, RuntimeError, TypeError):
+        return None
+
+
+@dataclass
+class _EagerCallEntry:
+    func: JITFunc
+    kernel: Kernel
+    arg_count: int
+    runtime_indices: tuple[int, ...]
+    compile_indices: tuple[int, ...]
+    compile_key: tuple[Any, ...]
+    buffer_indices: tuple[int, ...]
+    buffer_metadata: tuple[tuple[Any, ...], ...]
+
+
+@dataclass
+class _EagerCallCache:
+    """Reuse the last positional eager binding without retaining tensors.
+
+    Inspect metadata on every call, including calls with identical tensor
+    objects: resize_, set_ and storage replacement must not reuse stale shapes.
+    Other call forms retain the normal argument binder and diagnostics.
+    """
+
+    entry: _EagerCallEntry | None = None
+
+    def clear(self) -> None:
+        self.entry = None
+
+    @staticmethod
+    def _compile_key(args: tuple[Any, ...], indices: tuple[int, ...]) -> tuple[Any, ...]:
+        return tuple(_freeze_jit_key_part(args[index]) for index in indices)
+
+    def lookup(self, func: JITFunc, args: tuple[Any, ...], kwargs: dict[str, Any]):
+        entry = self.entry
+        if entry is None or kwargs or entry.func is not func or len(args) != entry.arg_count:
+            return _EAGER_CALL_CACHE_MISS
+        try:
+            if self._compile_key(args, entry.compile_indices) != entry.compile_key:
+                return _EAGER_CALL_CACHE_MISS
+        except TypeError:
+            return _EAGER_CALL_CACHE_MISS
+        metadata = tuple(_runtime_buffer_metadata(args[index]) for index in entry.buffer_indices)
+        if metadata != entry.buffer_metadata:
+            return _EAGER_CALL_CACHE_MISS
+        return entry.kernel, tuple(args[index] for index in entry.runtime_indices)
+
+    def store(self, func: JITFunc, args: tuple[Any, ...], kwargs: dict[str, Any], kernel: Kernel) -> None:
+        binder = func._argument_binder
+        if (
+            kwargs
+            or binder.use_signature_bind
+            or len(args) != len(binder.param_names)
+            or binder.positional_param_count != len(binder.param_names)
+        ):
+            self.clear()
+            return
+        runtime = tuple(index for index, name in enumerate(binder.param_names) if name in binder.tensor_arg_names)
+        # Include nullable/scalar arguments too, so None -> Tensor or pointer
+        # representation changes go through normal binding and validation.
+        buffers = runtime
+        metadata = tuple(_runtime_buffer_metadata(args[index]) for index in buffers)
+        if not runtime or any(item is None for item in metadata):
+            self.clear()
+            return
+        compile_indices = tuple(index for index in range(len(args)) if index not in runtime)
+        try:
+            compile_key = self._compile_key(args, compile_indices)
+        except TypeError:
+            self.clear()
+            return
+        self.entry = _EagerCallEntry(func, kernel, len(args), runtime, compile_indices, compile_key, buffers, metadata)
 
 
 def _merge_func_compile_args(
@@ -572,6 +657,7 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
                 self.debug_root_path = path.abspath(self.debug_root_path)
         self._kernel_cache: dict[tuple, Kernel] = {}
         self._call_form_cache: _CallFormCache = _CallFormCache()
+        self._eager_call_cache = _EagerCallCache()
         self._tuner_cache: dict[tuple, Kernel] = {}
 
     def _get_frontend_target_context(self):
@@ -770,6 +856,12 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             if kernel is not _CALL_FORM_CACHE_MISS:
                 return kernel
 
+        if self.mode == "eager" and not has_tune_params:
+            hot_call = self._eager_call_cache.lookup(self.func, args, kwargs)
+            if hot_call is not _EAGER_CALL_CACHE_MISS:
+                kernel, runtime_args = hot_call
+                return kernel(*runtime_args)
+
         key, kernel_args = self.func.parse_args(*args, **kwargs)
         kernel = self._kernel_cache.get(key, None)
         if kernel is None:
@@ -782,6 +874,8 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
         # eager mode: execute kernel immediately and return result
         # lazy mode: return kernel object for manual invocation
         if self.mode == "eager":
+            if not has_tune_params:
+                self._eager_call_cache.store(self.func, args, kwargs, kernel)
             return kernel(*kernel_args.values())
         else:
             return kernel

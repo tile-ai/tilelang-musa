@@ -58,6 +58,26 @@ using namespace tirx;
 // 3. Call SplitDeviceFunc, which will create a new device function and replace
 //    the original body with a call to that function. Host-evaluable runtime
 //    checks found in the device body are attached to that host-side call.
+class DuplicateDeclBufferFreshener final : public tirx::StmtExprMutator {
+protected:
+  tirx::Stmt VisitStmt_(const tirx::DeclBufferNode *op) final {
+    tirx::Buffer buffer = op->buffer;
+    if (defined_buffers_.insert(buffer.get()).second) {
+      return tirx::StmtExprMutator::VisitStmt_(op);
+    }
+    // StorageRewrite can emit repeated views onto coalesced physical storage.
+    // Preserve the data pointer while giving every declaration its own Buffer
+    // identity, then let the base mutator remap subsequent accesses.
+    auto fresh_node = ffi::make_object<tirx::BufferNode>(*buffer.get());
+    tirx::Buffer fresh(fresh_node);
+    buffer_remap_.Set(buffer, fresh);
+    return tirx::DeclBuffer(fresh, op->span);
+  }
+
+private:
+  std::unordered_set<const tirx::BufferNode *> defined_buffers_;
+};
+
 class HostDeviceSplitter : public tirx::StmtMutator {
 public:
   explicit HostDeviceSplitter(
@@ -591,6 +611,10 @@ private:
 tirx::PrimFunc
 SplitHostDevice(tirx::PrimFunc func, IRModule *device_mod,
                 std::function<GlobalVar(Optional<String>)> var_supply) {
+  if (tirx::Stmt body = DuplicateDeclBufferFreshener()(func->body);
+      !body.same_as(func->body)) {
+    func.CopyOnWrite()->body = std::move(body);
+  }
   HostDeviceSplitter splitter(device_mod, std::move(var_supply));
   splitter.SetHostFuncSignature(func);
   splitter.SetSourceSpan(func->span);
