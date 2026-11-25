@@ -27,7 +27,6 @@ from collections.abc import Iterable
 from tilelang import tvm as tvm
 from tilelang.language.eager import PrimFunc, prim_func, JITFunc
 from tilelang.language.eager.builder import _make_jit_key
-from tilelang.language.eager.builder import _freeze_jit_key_part
 from tvm.target import Target
 from contextlib import nullcontext
 
@@ -141,7 +140,7 @@ class _EagerCallCache:
 
     @staticmethod
     def _compile_key(args: tuple[Any, ...], indices: tuple[int, ...]) -> tuple[Any, ...]:
-        return tuple(_freeze_jit_key_part(args[index]) for index in indices)
+        return _make_jit_key(tuple(args[index] for index in indices))
 
     def lookup(self, func: JITFunc, args: tuple[Any, ...], kwargs: dict[str, Any]):
         entry = self.entry

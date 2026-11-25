@@ -88,7 +88,6 @@ def do_bench(
             _n_warmup=_n_warmup,
             _n_repeat=_n_repeat,
             quantiles=quantiles,
-            fast_flush=fast_flush,
             backend=backend,
             return_mode=return_mode,
             device=device,
