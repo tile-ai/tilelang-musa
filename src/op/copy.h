@@ -144,9 +144,15 @@ struct CopyImpl {
 
   Stmt (*lower)(const CopyNode &op, const LowerArgs &lower_args,
                 arith::Analyzer *analyzer);
+
+  // Optional pre-layout capability query for software-pipeline planning.
+  // Backends can reject copies that cannot issue raw asynchronous transfers.
+  bool (*can_pipeline_async)(const CopyNode &op, Target target) = nullptr;
 };
 
 void RegisterCopyImpl(CopyImpl impl);
+
+bool CanPipelineCopyAsAsync(const CopyNode &op, Target target);
 
 Stmt LowerNormalCopy(const CopyNode &op, const LowerArgs &lower_args,
                      arith::Analyzer *analyzer);

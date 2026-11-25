@@ -203,3 +203,510 @@ def test_async_schedule_uniform_guard(enabled):
     out = compiled(src.to("musa"), enabled)
     torch.musa.synchronize()
     torch.testing.assert_close(out.cpu(), src * enabled, atol=0, rtol=0)
+
+
+def _pipeline_target():
+    major, minor = torch.musa.get_device_capability()
+    return tvm.target.Target({"kind": "musa", "arch": f"mp_{major}{minor}"})
+
+
+@tilelang.testing.requires_musa
+def test_simt_only_zero_stage_pipeline_keeps_launch_shape():
+    # develop's producer_threads argument was unused. Preserve its actual
+    # contract: a SIMT-only zero-stage loop must not add producer threads.
+    @T.prim_func
+    def program(A: T.Tensor((512,), T.float16), B: T.Tensor((512,), T.float16)):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared((128,), T.float16)
+            output = T.alloc_shared((128,), T.float16)
+            for stage in T.Pipelined(4, num_stages=0):
+                for i in T.Parallel(128):
+                    shared[i] = A[stage * 128 + i]
+                for i in T.Parallel(128):
+                    output[i] = shared[i] + T.float16(1)
+                T.copy(output, B[stage * 128 : (stage + 1) * 128], prefer_instruction="sync")
+
+    kernel = tilelang.compile(program, target="musa", out_idx=[1], execution_backend="tvm_ffi")
+    source = kernel.get_kernel_source()
+    assert "__launch_bounds__(128, 1)" in source and "vthread" not in source
+    values = torch.randn((512,), dtype=torch.float16)
+    torch.testing.assert_close(kernel(values.to("musa")).cpu(), values + 1, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("guarded", [False, True])
+@pytest.mark.parametrize("disable_ws", [False, True])
+def test_pipeline_dangling_producer_scalar_bind_compiles(guarded, disable_ws):
+    @T.prim_func
+    def program(KV: T.Tensor((1024, 128), T.bfloat16), ids: T.Tensor((4,), T.int32), ids2: T.Tensor((4,), T.int32)):
+        with T.Kernel(4, threads=1):
+            first = T.alloc_shared((128,), T.bfloat16)
+            second = T.alloc_shared((128,), T.bfloat16)
+            for i in T.Pipelined(4, num_stages=1):
+                index = ids[i]
+                row = ids2[index]
+                if guarded:
+                    if row > 1:
+                        T.copy(KV[row, :], first)
+                        T.clear(second)
+                else:
+                    T.copy(KV[row, :], first)
+                    T.clear(second)
+
+    # Frozen issue 1263 is compile-only: there is deliberately no consumer.
+    kernel = tilelang.compile(program, target="musa", pass_configs={"tl.disable_warp_specialized": disable_ws})
+    assert kernel.get_kernel_source()
+
+
+def _run_pipeline_planning(program, target=None):
+    mod = tvm.IRModule.from_expr(program.with_attr("global_symbol", "main"))
+    mod = tirx.transform.BindTarget(target or _pipeline_target())(mod)
+    mod = tilelang.transform.IfStmtBinding()(mod)
+    return tilelang.transform.PipelinePlanning()(mod)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("renamed", [False, True])
+def test_pipeline_stage_stride_matches_physical_tile(renamed):
+    # Keep the frozen PH1 geometries, but test the current layout contract,
+    # not develop's A_shared/B_shared name-dependent 4KB stage padding.
+    pointer_type = tvm.ir.PointerType(tvm.ir.PrimType("float32"), "shared.dyn")
+    a_data = tirx.Var("scratch_a" if renamed else "A_shared", pointer_type)
+    b_data = tirx.Var("scratch_b" if renamed else "B_shared", pointer_type)
+
+    @T.prim_func
+    def before(A: T.Tensor((4, 16, 32), T.float32), B: T.Tensor((4, 32, 64), T.float32), C: T.Tensor((4,), T.float32)):
+        with T.sblock("root"):
+            first = T.sblock_alloc_buffer((16, 32), T.float32, data=a_data, scope="shared.dyn")
+            second = T.sblock_alloc_buffer((32, 64), T.float32, data=b_data, scope="shared.dyn")
+            for k in T.serial(4, annotations={"software_pipeline_stage": [0, 1], "software_pipeline_order": [0, 1]}):
+                with T.sblock("load"):
+                    T.reads(A[k, 0, 0], B[k, 0, 0])
+                    T.writes(first[0, 0], second[0, 0])
+                    first[0, 0] = A[k, 0, 0]
+                    second[0, 0] = B[k, 0, 0]
+                with T.sblock("consume"):
+                    T.reads(first[0, 0], second[0, 0])
+                    T.writes(C[k])
+                    C[k] = first[0, 0] + second[0, 0]
+
+    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tirx.transform.BindTarget(_pipeline_target())(mod)
+    mod = tilelang.transform.InjectSoftwarePipeline()(mod)
+    allocated = []
+
+    def collect(node):
+        if isinstance(node, tirx.SBlock):
+            allocated.extend(node.alloc_buffers)
+
+    tirx.stmt_functor.post_order_visit(mod["main"].body, collect)
+    for data, rows, cols in ((a_data, 16, 32), (b_data, 32, 64)):
+        buffer = next(buf for buf in allocated if buf.data.name == data.name)
+        assert tuple(map(int, buffer.shape)) == (2, rows, cols)
+        strides = tuple(map(int, buffer.strides)) if len(buffer.strides) else (rows * cols, cols, 1)
+        assert strides == (rows * cols, cols, 1)
+        # The next stage starts beyond every byte of the current tile.
+        footprint_bytes = ((rows - 1) * strides[1] + cols) * 4
+        assert strides[0] * 4 >= footprint_bytes
+
+    @T.prim_func
+    def program(
+        A: T.Tensor((4, 16, 32), T.float32),
+        B: T.Tensor((4, 32, 64), T.float32),
+        C: T.Tensor((4, 16, 32), T.float32),
+        D: T.Tensor((4, 32, 64), T.float32),
+    ):
+        with T.Kernel(1, threads=128):
+            first = T.sblock_alloc_buffer((16, 32), T.float32, data=a_data, scope="shared.dyn")
+            second = T.sblock_alloc_buffer((32, 64), T.float32, data=b_data, scope="shared.dyn")
+            for k in T.Pipelined(4, num_stages=2):
+                T.copy(A[k, :, :], first, prefer_instruction="sync")
+                T.copy(B[k, :, :], second, prefer_instruction="sync")
+                T.copy(first, C[k, :, :], prefer_instruction="sync")
+                T.copy(second, D[k, :, :], prefer_instruction="sync")
+
+    kernel = tilelang.compile(
+        program, target="musa", execution_backend="tvm_ffi", out_idx=[2, 3], pass_configs={"tl.disable_warp_specialized": True}
+    )
+    a = torch.arange(4 * 16 * 32, dtype=torch.float32).reshape(4, 16, 32)
+    b = -torch.arange(4 * 32 * 64, dtype=torch.float32).reshape(4, 32, 64)
+    c, d = kernel(a.to("musa"), b.to("musa"))
+    torch.testing.assert_close(c.cpu(), a, rtol=0, atol=0)
+    torch.testing.assert_close(d.cpu(), b, rtol=0, atol=0)
+
+
+def _collect_pipeline_loop_annotations(program):
+    from tvm.tirx.stmt_functor import post_order_visit
+
+    annotations = []
+
+    def visit(node):
+        if isinstance(node, tirx.For) and "software_pipeline_stage" in node.annotations:
+            annotations.append(node.annotations)
+
+    post_order_visit(program.body, visit)
+    return annotations
+
+
+@tilelang.testing.requires_musa
+def test_musa_pipeline_only_marks_cp_async_compatible_copies_async():
+    def make_copy(src_dtype, dst_dtype):
+        @T.prim_func
+        def before(
+            A: T.Tensor((64,), src_dtype),
+            C: T.Tensor((64,), dst_dtype),
+        ):
+            with T.Kernel(1, threads=16):
+                A_shared = T.alloc_shared((16,), dst_dtype)
+                for i in T.Pipelined(4, num_stages=2):
+                    T.copy(A[i * 16], A_shared)
+                    T.copy(A_shared, C[i * 16])
+
+        return before
+
+    converted = _run_pipeline_planning(make_copy(T.bfloat16, T.float32), _pipeline_target())
+    converted_annos = _collect_pipeline_loop_annotations(converted["main"])
+    assert converted_annos
+    assert "software_pipeline_async_producers" not in converted_annos[0]
+    assert "software_pipeline_async_producer_groups" not in converted_annos[0]
+    assert "software_pipeline_async_stages" not in converted_annos[0]
+
+    same_dtype = _run_pipeline_planning(make_copy(T.bfloat16, T.bfloat16), _pipeline_target())
+    same_dtype_annos = _collect_pipeline_loop_annotations(same_dtype["main"])
+    assert same_dtype_annos
+    async_producers = [int(v) for v in same_dtype_annos[0]["software_pipeline_async_producers"]]
+    assert async_producers == [1, 0]
+
+
+@tilelang.testing.requires_musa
+def test_pipeline_planning_keeps_pointer_bind_out_of_replayable_mask():
+    @T.prim_func
+    def before(
+        A: T.Tensor((64,), T.float16),
+        C: T.Tensor((64,), T.float16),
+    ):
+        with T.Kernel(1, threads=16):
+            A_shared = T.alloc_shared((16,), T.float16)
+            for i in T.Pipelined(4, num_stages=2):
+                ptr = T.bind(A.data, type_annotation=A.data)
+                B = T.Buffer((64,), T.float16, data=ptr)
+                T.copy(B[i * 16], A_shared)
+                T.copy(A_shared, C[i * 16])
+
+    mod = _run_pipeline_planning(before, _pipeline_target())
+    annos = _collect_pipeline_loop_annotations(mod["main"])
+    assert annos, "Expected at least one loop annotated by PipelinePlanning"
+    # An omitted mask represents all-zero entries in the current IR. Also
+    # verify the real dependency: this pointer must exist before its copy.
+    stages = [int(v) for v in annos[0]["software_pipeline_stage"]]
+    orders = [int(v) for v in annos[0]["software_pipeline_order"]]
+    assert len(stages) == 3
+    mask = annos[0].get("software_pipeline_replayable_scalar_binds", [0] * 3)
+    replayable_binds = [int(v) for v in mask]
+    assert replayable_binds[0] == 0
+    assert stages[0] == stages[1]
+    assert orders[0] < orders[1]
+    kernel = tilelang.compile(
+        before,
+        target=_pipeline_target(),
+        out_idx=[1],
+        pass_configs={"tl.disable_warp_specialized": True, "tl.disable_tma_lower": True},
+    )
+    values = torch.arange(64, dtype=torch.float16)
+    torch.testing.assert_close(kernel(values.to("musa")).cpu(), values, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+def test_pipeline_rejects_overlapping_explicit_async_groups():
+    @T.prim_func
+    def program(A: T.Tensor((16,), T.uint8), B: T.Tensor((16,), T.uint8)):
+        shared = T.alloc_buffer((16,), dtype=T.uint8, scope="shared")
+        for i in T.Pipelined(4, num_stages=2):
+            T.ptx_cp_async(T.access_ptr(shared[0], "w", 4), T.access_ptr(A[0], "r", 4), 4)
+            T.ptx_commit_group()
+            T.ptx_cp_async(T.access_ptr(shared[0], "w", 4), T.access_ptr(A[4], "r", 4), 4)
+            T.ptx_commit_group()
+            T.ptx_wait_group(0)
+            B[i] = shared[0]
+
+    with pytest.raises(tvm.TVMError, match="Multiple writes to overlapping buffer regions"):
+        _run_pipeline_planning(program)
+
+
+@tilelang.testing.requires_musa
+def test_pipeline_planning_binds_commit_to_cp_async_stage():
+    @T.prim_func
+    def before(A: T.Tensor((16,), T.uint8), B: T.Tensor((16,), T.uint8)):
+        S = T.alloc_buffer((16,), dtype=T.uint8, scope="shared")
+        for i in T.Pipelined(4, num_stages=2):
+            with T.sblock():
+                T.ptx_cp_async(
+                    T.access_ptr(S[i * 4], "w", 4),
+                    T.access_ptr(A[i * 4], "r", 4),
+                    4,
+                )
+            with T.sblock():
+                T.ptx_commit_group()
+            with T.sblock():
+                B[i * 4] = S[i * 4]
+
+    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm.tirx.transform.BindTarget(_pipeline_target())(mod)
+    mod = tilelang.transform.PipelinePlanning()(mod)
+    annos = _collect_pipeline_loop_annotations(mod["main"])
+    assert annos, "Expected at least one loop annotated by PipelinePlanning"
+    stages = [int(v) for v in annos[0]["software_pipeline_stage"]]
+    orders = [int(v) for v in annos[0]["software_pipeline_order"]]
+    assert len(stages) == 3, f"Expected 3 pipeline stages for 3 statements, got {len(stages)}"
+    assert stages[0] == 0 < stages[2]
+    assert stages[0] == stages[1], f"Expected cp.async and commit to be in the same stage, got stages={stages}"
+    assert orders[0] < orders[1], f"Expected cp.async to be ordered before commit in the same stage, got orders={orders}"
+
+
+@tilelang.testing.requires_musa
+def test_pipeline_planning_binds_wait_to_cp_async_consumer_stage():
+    @T.prim_func
+    def before(A: T.Tensor((16,), T.uint8), B: T.Tensor((16,), T.uint8)):
+        S = T.alloc_buffer((16,), dtype=T.uint8, scope="shared")
+        for i in T.Pipelined(4, num_stages=2):
+            with T.sblock():
+                T.ptx_cp_async(
+                    T.access_ptr(S[i * 4], "w", 4),
+                    T.access_ptr(A[i * 4], "r", 4),
+                    4,
+                )
+            with T.sblock():
+                T.ptx_commit_group()
+            with T.sblock():
+                T.ptx_wait_group(0)
+            with T.sblock():
+                B[i * 4] = S[i * 4]
+
+    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm.tirx.transform.BindTarget(_pipeline_target())(mod)
+    mod = tilelang.transform.PipelinePlanning()(mod)
+    annos = _collect_pipeline_loop_annotations(mod["main"])
+    assert annos, "Expected at least one loop annotated by PipelinePlanning"
+    stages = [int(v) for v in annos[0]["software_pipeline_stage"]]
+    orders = [int(v) for v in annos[0]["software_pipeline_order"]]
+    assert len(stages) == 4, f"Expected 4 pipeline stages for 4 statements, got {len(stages)}"
+    assert stages[0] == 0 < stages[3]
+    assert stages[0] == stages[1], f"Expected cp.async and commit to be in the same stage, got stages={stages}"
+    assert stages[2] == stages[3], f"Expected wait and its dependent consumer to be in the same stage, got stages={stages}"
+    assert stages[2] >= stages[1], f"Expected wait stage to not precede commit stage, got stages={stages}"
+    assert orders[2] < orders[3], f"Expected wait to stay ordered before consumer, got orders={orders}"
+
+
+@tilelang.testing.requires_musa
+def test_pipeline_planning_delays_wait_order_within_consumer_stage():
+    @T.prim_func
+    def before(A: T.Tensor((16,), T.uint8), B: T.Tensor((16,), T.uint8), C: T.Tensor((16,), T.uint8)):
+        S = T.alloc_buffer((16,), dtype=T.uint8, scope="shared")
+        for i in T.Pipelined(4, num_stages=2):
+            with T.sblock():
+                T.ptx_cp_async(
+                    T.access_ptr(S[i * 4], "w", 4),
+                    T.access_ptr(A[i * 4], "r", 4),
+                    4,
+                )
+            with T.sblock():
+                T.ptx_commit_group()
+            with T.sblock():
+                T.ptx_wait_group(0)
+            # Independent prep work that does not touch waited shared buffers.
+            with T.sblock():
+                C[i * 4] = A[i * 4] + T.uint8(1)
+            with T.sblock():
+                B[i * 4] = S[i * 4]
+
+    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm.tirx.transform.BindTarget(_pipeline_target())(mod)
+    mod = tilelang.transform.PipelinePlanning()(mod)
+    annos = _collect_pipeline_loop_annotations(mod["main"])
+    assert annos, "Expected at least one loop annotated by PipelinePlanning"
+    stages = [int(v) for v in annos[0]["software_pipeline_stage"]]
+    orders = [int(v) for v in annos[0]["software_pipeline_order"]]
+    assert len(stages) == 5, f"Expected 5 pipeline stages for 5 statements, got {len(stages)}"
+    assert stages[0] == 0 < stages[4]
+    assert stages[2] == stages[4], f"Expected wait and consumer to share a stage, got stages={stages}"
+    assert orders[3] < orders[2] < orders[4], (
+        f"Expected independent prep stmt to be scheduled before wait, and wait before consumer, got stages={stages}, orders={orders}"
+    )
+
+
+@tilelang.testing.requires_musa
+def test_pipeline_planning_prioritizes_groups_by_consumer_and_rebinds_wait0():
+    @T.prim_func
+    def before(A: T.Tensor((64,), T.uint8), B: T.Tensor((64,), T.uint8), C: T.Tensor((64,), T.uint8)):
+        SA = T.alloc_buffer((64,), dtype=T.uint8, scope="shared")
+        SB = T.alloc_buffer((64,), dtype=T.uint8, scope="shared")
+        TMP = T.alloc_buffer((64,), dtype=T.uint8, scope="local")
+        for i in T.Pipelined(4, num_stages=2):
+            with T.sblock():
+                T.ptx_cp_async(
+                    T.access_ptr(SA[(i + 1) * 4], "w", 4),
+                    T.access_ptr(A[(i + 1) * 4], "r", 4),
+                    4,
+                )
+            with T.sblock():
+                T.ptx_commit_group()
+            with T.sblock():
+                T.ptx_wait_group(0)
+            with T.sblock():
+                T.ptx_cp_async(
+                    T.access_ptr(SB[(i + 1) * 4], "w", 4),
+                    T.access_ptr(B[(i + 1) * 4], "r", 4),
+                    4,
+                )
+            with T.sblock():
+                T.ptx_commit_group()
+            with T.sblock():
+                T.ptx_wait_group(0)
+            with T.sblock():
+                TMP[i * 4] = SB[i * 4]
+            with T.sblock():
+                C[i * 4] = SA[i * 4] + TMP[i * 4]
+
+    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm.tirx.transform.BindTarget(_pipeline_target())(mod)
+    mod = tilelang.transform.PipelinePlanning()(mod)
+    annos = _collect_pipeline_loop_annotations(mod["main"])
+    assert annos, "Expected at least one loop annotated by PipelinePlanning"
+    stages = [int(v) for v in annos[0]["software_pipeline_stage"]]
+    orders = [int(v) for v in annos[0]["software_pipeline_order"]]
+    assert len(stages) == 8, f"Expected 8 pipeline statements, got {len(stages)}"
+    assert stages[0] == 0 < stages[7]
+
+    # Statements:
+    #   0 cpA, 1 commitA, 2 wait0, 3 cpB, 4 commitB, 5 wait0, 6 consumeB, 7 consumeA
+    assert orders[3] < orders[0], f"Expected cp_async(B) before cp_async(A), got orders={orders}"
+    assert orders[4] < orders[1], f"Expected commit(B) before commit(A), got orders={orders}"
+    assert stages[2] == stages[5] == stages[6] == stages[7], f"Expected waits and consumers in the same consumer stage, got stages={stages}"
+    assert orders[2] < orders[6] < orders[5] < orders[7], (
+        f"Expected wait for B before consumeB, then second wait before consumeA, got stages={stages}, orders={orders}"
+    )
+
+
+@tilelang.testing.requires_musa
+def test_pipeline_planning_orders_cp_async_groups_by_group_last_use():
+    @T.prim_func
+    def before(
+        A: T.Tensor((64,), T.uint8),
+        B: T.Tensor((64,), T.uint8),
+        C: T.Tensor((64,), T.uint8),
+        D: T.Tensor((64,), T.uint8),
+    ):
+        SA = T.alloc_buffer((64,), dtype=T.uint8, scope="shared")
+        SB = T.alloc_buffer((64,), dtype=T.uint8, scope="shared")
+        for i in T.Pipelined(4, num_stages=2):
+            with T.sblock():
+                T.ptx_cp_async(
+                    T.access_ptr(SA[(i + 1) * 4], "w", 4),
+                    T.access_ptr(A[(i + 1) * 4], "r", 4),
+                    4,
+                )
+            with T.sblock():
+                T.ptx_commit_group()
+            with T.sblock():
+                T.ptx_wait_group(0)
+            with T.sblock():
+                T.ptx_cp_async(
+                    T.access_ptr(SB[(i + 1) * 4], "w", 4),
+                    T.access_ptr(B[(i + 1) * 4], "r", 4),
+                    4,
+                )
+            with T.sblock():
+                T.ptx_commit_group()
+            with T.sblock():
+                T.ptx_wait_group(0)
+            # SA is consumed earlier, but it is also consumed again later.
+            with T.sblock():
+                C[i * 4] = SA[i * 4]
+            # SB is only consumed once, between the two SA consumers.
+            with T.sblock():
+                C[i * 4 + 1] = SB[i * 4]
+            with T.sblock():
+                D[i * 4] = SA[i * 4 + 1]
+
+    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm.tirx.transform.BindTarget(_pipeline_target())(mod)
+    mod = tilelang.transform.PipelinePlanning()(mod)
+    annos = _collect_pipeline_loop_annotations(mod["main"])
+    assert annos, "Expected at least one loop annotated by PipelinePlanning"
+    stages = [int(v) for v in annos[0]["software_pipeline_stage"]]
+    orders = [int(v) for v in annos[0]["software_pipeline_order"]]
+    assert len(stages) == 9, f"Expected 9 pipeline statements, got {len(stages)}"
+    assert stages[0] == 0 < stages[8]
+
+    # Statements:
+    #   0 cpA, 1 commitA, 2 waitA, 3 cpB, 4 commitB, 5 waitB,
+    #   6 consumeA(early), 7 consumeB, 8 consumeA(late)
+    #
+    # Group A has earlier first-consumer (stmt 6) but later last-use (stmt 8).
+    # Group B has later first-consumer (stmt 7) but earlier last-use (stmt 7).
+    # PipelinePlanning should keep the synthetic cp.async producer groups
+    # ordered by group placement/last-use, so B is scheduled ahead of A.
+    assert orders[3] < orders[0], f"Expected cp_async(B) before cp_async(A), got orders={orders}"
+    assert orders[4] < orders[1], f"Expected commit(B) before commit(A), got orders={orders}"
+    assert stages[0] == stages[1] == stages[3] == stages[4], (
+        f"Expected both cp.async groups and their commits to stay in the same producer stage, got stages={stages}"
+    )
+
+
+@tilelang.testing.requires_musa
+def test_pipeline_predicated_copy_preserves_shared_fill_correctness():
+    @T.prim_func
+    def main(
+        A: T.Tensor((8,), T.float16),
+        B: T.Tensor((16,), T.float16),
+    ):
+        with T.Kernel(1, threads=32):
+            S = T.alloc_shared((16,), T.float16)
+            for _ in T.Pipelined(1, num_stages=2):
+                T.fill(S, 0)
+                T.ptx_cp_async(
+                    T.access_ptr(S[0], "w", 16),
+                    T.access_ptr(A[0], "r", 16),
+                    8,
+                    True,
+                )
+                T.ptx_cp_async(
+                    T.access_ptr(S[8], "w", 16),
+                    T.access_ptr(A[0], "r", 16),
+                    8,
+                    False,
+                )
+                T.ptx_commit_group()
+                T.ptx_wait_group(0)
+                # Keep the output path synchronous so this regression isolates
+                # predicated cp.async and shared-fill pipeline ordering.
+                T.copy(S, B[0:16], prefer_instruction="sync")
+
+    # Preserve frozen develop's lowering-only conditional-copy contract.
+    # The numerical control below separately checks the initialized shared tile.
+    target = _pipeline_target()
+    with target:
+        artifact = tilelang.lower(main, target=target, enable_device_compile=False)
+    src = str(artifact.kernel_source)
+    assert "cp_async_gs_conditional<16>" in src, "Expected predicated cp.async in generated MUSA source"
+
+    @T.prim_func
+    def main_sync(
+        A: T.Tensor((8,), T.float16),
+        B: T.Tensor((16,), T.float16),
+    ):
+        with T.Kernel(1, threads=32):
+            S = T.alloc_shared((16,), T.float16)
+            T.fill(S, 0)
+            for i in T.Parallel(8):
+                S[i] = A[i]
+            T.copy(S, B[0:16], prefer_instruction="sync")
+
+    kernel = tilelang.compile(main_sync, out_idx=[1], target=target)
+
+    a = torch.randn((8,), dtype=torch.float16, device="musa")
+    b = kernel(a)
+
+    expected = torch.zeros((16,), dtype=torch.float16, device="musa")
+    expected[:8] = a
+    torch.testing.assert_close(b.cpu(), expected.cpu(), rtol=0, atol=0)

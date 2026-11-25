@@ -1,0 +1,550 @@
+"""Private frozen develop MLA dependency, adapted to current MUSA APIs."""
+
+import torch
+import tilelang
+import tilelang.testing
+from tilelang import language as T
+from tilelang.musa.layout import make_mp31_sqmma_shared_ab
+from tvm import tirx as tir
+
+
+@tilelang.jit(
+    out_idx=[-2, -1],
+    pass_configs={
+        tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
+        tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+        tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+        tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
+        "tl.enable_musa_burst": True,
+        "tl.enable_reduce_burst": True,
+        tilelang.PassConfigKey.TL_DISABLE_SAFE_MEMORY_ACCESS: True,
+        "tl.disable_index_type_promotion": True,
+    },
+    compile_flags=[
+        "-fmusa-flush-denormals-to-zero",
+        "-fno-signed-zeros",
+        "-fno-strict-aliasing",
+        "-mllvm",
+        "-misched=mtgpu-max-ilp",
+        "-mllvm",
+        "-mtgpu-tiny-offset-hint=1",
+        "-mllvm",
+        "-misched-recompute-slotindex=1",
+        "-mllvm",
+        "-mtgpu-combine-fop-instr=1",
+    ],
+    target="musa",
+    execution_backend="tvm_ffi",
+)
+def sparse_attention_fwd_kernel_v2(num_heads, dim, tail_dim, topk, *, kv_group=1, sm_scale=None, block_H=64, block_I=64, threads=640):
+    assert dim == tilelang.math.next_power_of_2(dim), f"haven't check padding correctness yet, dim={dim}"
+    assert tail_dim == tilelang.math.next_power_of_2(tail_dim), f"haven't check padding correctness yet, dim={tail_dim}"
+    assert topk % block_I == 0, "otherwise will load some index=0 thus causing wrong kv to be loaded"
+    if sm_scale is None:
+        sm_scale = (1.0 / (dim + tail_dim)) ** 0.5 * 1.44269504
+    else:
+        sm_scale = sm_scale * 1.44269504
+    seq_len = T.dynamic("seq_len")
+    seq_len_kv = T.dynamic("seq_len_kv")
+    head_kv = num_heads // kv_group
+    [seq_len, num_heads, dim + tail_dim]
+    [seq_len_kv, kv_group, dim + tail_dim]
+    o_shape = [seq_len, num_heads, dim]
+    indices_shape = [seq_len, kv_group, topk]
+    indices_dtype = "int32"
+    dtype = "bfloat16"
+    accum_dtype = "float"
+    H = head_kv
+    padded_H = max(tilelang.math.next_power_of_2(head_kv), block_H)
+    if padded_H != H:
+        assert kv_group == 1
+    kv_latent_dtype = "float8_e4m3fn"
+    BI = block_I
+    tilelang.cdiv(topk, block_I)
+    D = dim
+    D_tail = tail_dim
+    L = block_I // 8
+    dim_bytes = 656
+    if head_kv > block_H:
+        assert head_kv % block_H == 0, "head_kv should be a multiple of block_H"
+        REPLICATE_H = head_kv // block_H
+    else:
+        REPLICATE_H = 1
+    H_per_block = padded_H if REPLICATE_H == 1 else block_H
+
+    @T.prim_func
+    def main(
+        Q: T.Tensor([seq_len, num_heads, dim + tail_dim], dtype),
+        KV: T.Tensor([seq_len_kv, kv_group, dim_bytes], kv_latent_dtype),
+        K_pe: T.Tensor([seq_len_kv, kv_group, dim_bytes // 2], dtype),
+        Quant_scales: T.Tensor([seq_len_kv, kv_group, dim_bytes // 4], T.float32),
+        Indices: T.Tensor(indices_shape, indices_dtype),
+        Output: T.Tensor(o_shape, dtype),
+        debug_K: T.Tensor([seq_len_kv, kv_group, 512], kv_latent_dtype),
+    ):
+        with T.Kernel(seq_len * REPLICATE_H, kv_group, threads=threads) as (bx, by):
+            KV_shared_l = T.alloc_shared([BI, D // 2], dtype)
+            KV_shared_r = T.alloc_shared([BI, D // 2], dtype)
+            Q_shared_l = T.alloc_shared([H_per_block, D // 2], dtype)
+            Q_shared_r = T.alloc_shared([H_per_block, D // 2], dtype)
+            Q_tail_shared = T.alloc_shared([H_per_block, D_tail], dtype)
+            K_tail_shared = T.alloc_shared([BI, D_tail], dtype)
+            V_shared_0 = T.alloc_shared([BI, D // 4], dtype)
+            V_shared_1 = T.alloc_shared([BI, D // 4], dtype)
+            S_shared = T.alloc_shared([H_per_block, BI], dtype)
+            sum_exp_inv_shared = T.alloc_shared([H_per_block], accum_dtype)
+            alpha_shared = T.alloc_shared([H_per_block], accum_dtype)
+            is_kv_valid = T.alloc_shared([BI], "bool", scope="shared")
+            kv_indices = T.alloc_shared([BI], "int32", scope="shared")
+            Quant_shared = T.alloc_shared([BI, 4], "float32")
+            bar_kv_mask_ready = T.alloc_barrier(arrive_count=128)
+            bar_kv_mask_free = T.alloc_barrier(arrive_count=256)
+            bar_q = T.alloc_barrier(arrive_count=512)
+            bar_indices_ready = T.alloc_barrier(arrive_count=128)
+            bar_kv0_ready = T.alloc_barrier(arrive_count=128)
+            bar_kv1_ready = T.alloc_barrier(arrive_count=128)
+            bar_kv0_quant_ready = T.alloc_barrier(arrive_count=256)
+            bar_kv1_quant_ready = T.alloc_barrier(arrive_count=256)
+            bar_kv0_free = T.alloc_barrier(arrive_count=256)
+            bar_kv1_free = T.alloc_barrier(arrive_count=256)
+            bar_vl0_ready = T.alloc_barrier(arrive_count=256)
+            bar_vl1_ready = T.alloc_barrier(arrive_count=256)
+            bar_vr0_ready = T.alloc_barrier(arrive_count=256)
+            bar_vr1_ready = T.alloc_barrier(arrive_count=256)
+            bar_vl0_free = T.alloc_barrier(arrive_count=256)
+            bar_vl1_free = T.alloc_barrier(arrive_count=256)
+            bar_p_ready = T.alloc_barrier(arrive_count=256)
+            bar_final = T.alloc_barrier(arrive_count=256)
+            q_robust_desc = T.make_robust_desc(T.address_of(Q[0, 0, 0]), seq_len * num_heads * (dim + tail_dim) * 2)
+            kv_robust_desc = T.make_robust_desc(T.address_of(KV[0, 0, 0]), seq_len_kv * kv_group * dim_bytes)
+            T.sync_threads()
+            T.alloc_fragment([BI], "bool")
+            g_i = by
+            s_i = bx if REPLICATE_H == 1 else bx // REPLICATE_H
+            H0 = g_i * padded_H + (0 if REPLICATE_H == 1 else bx % REPLICATE_H * 64)
+            H1 = H0 + H_per_block
+            tid = T.get_thread_binding()
+            if tid < 512:
+                T.async_copy(Q[s_i, H0:H1, 0 : D // 2], Q_shared_l, src_robust_desc=q_robust_desc)
+                T.async_copy(Q[s_i, H0:H1, D // 2 : D], Q_shared_r, src_robust_desc=q_robust_desc)
+                T.async_copy(Q[s_i, H0:H1, D:], Q_tail_shared, src_robust_desc=q_robust_desc)
+                tir.call_extern("void", "__musa_memcpy_g2s_commit_group")
+                tir.call_extern("void", "__musa_memcpy_g2s_wait_group", 0)
+                T.barrier_arrive(bar_q)
+                T.barrier_wait(bar_q, 0)
+            if tid < 256:
+                sumexp = T.alloc_fragment([H_per_block], accum_dtype)
+                sumexp_i = T.alloc_fragment([H_per_block], accum_dtype)
+                sumexp_inv = T.alloc_fragment([H_per_block], accum_dtype)
+                alpha_local = T.alloc_fragment([H_per_block], accum_dtype)
+                m_i = T.alloc_fragment([H_per_block], accum_dtype)
+                m_i_prev = T.alloc_fragment([H_per_block], accum_dtype)
+                acc_s = T.alloc_fragment([H_per_block, BI], accum_dtype)
+                acc_s_cast = T.alloc_fragment([H_per_block, BI], dtype)
+                acc_o_l_0 = T.alloc_fragment([H_per_block, D // 4], accum_dtype)
+                acc_o_l_1 = T.alloc_fragment([H_per_block, D // 4], accum_dtype)
+                kv_reg_l = T.alloc_local([64], dtype)
+                kv_reg_l_fp16 = T.view(kv_reg_l, [64], T.float16)
+                kv_reg_l_bf16_load = T.alloc_local([32], T.bfloat16)
+                kv_reg_l_fp8 = T.view(kv_reg_l_bf16_load, [64], kv_latent_dtype)
+                quant_local_l = T.alloc_local([2, 2], T.float32)
+                ldg_tx = tid % 8
+                ldg_ty = tid // 8
+                T.fill(sumexp, 0)
+                T.fill(m_i, -(2**30))
+                T.fill(acc_o_l_0, 0)
+                T.fill(acc_o_l_1, 0)
+                for i_i in range(T.ceildiv(topk, block_I)):
+                    T.barrier_wait(bar_kv0_ready, i_i & 1)
+                    T.copy(Quant_shared[ldg_ty, 0:2], quant_local_l[0, :])
+                    T.copy(Quant_shared[ldg_ty + 32, 0:2], quant_local_l[1, :])
+                    T.annotate_layout(
+                        {KV_shared_l[:, :]: make_mp31_sqmma_shared_ab(KV_shared_l[:, :], k_major=True)},
+                        allow_reannotation=True,
+                        allow_buffer_region=True,
+                    )
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(4):
+                                kv_reg_l_bf16_load[r * 16 + u * 4 + v] = KV_shared_l[ldg_ty + r * 32, 64 * u + ldg_tx * 8 + v]
+                    tir.call_extern("void", "__musa_lma_wait")
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                idx = r * 32 + u * 8 + v
+                                kv_reg_l_fp16[idx] = kv_reg_l_fp8[idx]
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                idx = r * 32 + u * 8 + v
+                                kv_reg_l[idx] = T.Cast("bfloat16", kv_reg_l_fp16[idx] * quant_local_l[r, 0])
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                KV_shared_l[ldg_ty + r * 32, 64 * u + ldg_tx * 8 + v] = kv_reg_l[r * 32 + u * 8 + v]
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(4):
+                                kv_reg_l_bf16_load[r * 16 + (u + 2) * 4 + v] = KV_shared_l[ldg_ty + r * 32, 64 * (u + 2) + ldg_tx * 8 + v]
+                    tir.call_extern("void", "__musa_lma_wait")
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                idx = r * 32 + (u + 2) * 8 + v
+                                kv_reg_l_fp16[idx] = kv_reg_l_fp8[idx]
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                idx = r * 32 + (u + 2) * 8 + v
+                                kv_reg_l[idx] = T.Cast("bfloat16", kv_reg_l_fp16[idx] * quant_local_l[r, 1])
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                KV_shared_l[ldg_ty + r * 32, 64 * (u + 2) + ldg_tx * 8 + v] = kv_reg_l[r * 32 + (u + 2) * 8 + v]
+                    tir.call_extern("void", "__musa_lma_wait")
+                    T.barrier_arrive(bar_kv0_quant_ready)
+                    T.barrier_wait(bar_kv_mask_ready, i_i & 1)
+                    for h_i, bi_i in T.Parallel(H_per_block, BI):
+                        acc_s[h_i, bi_i] = T.if_then_else(is_kv_valid[bi_i % 8 * 8 + bi_i // 8], 0, -(2**30))
+                    tir.call_extern("void", "__musa_lma_wait")
+                    T.barrier_arrive(bar_kv_mask_free)
+                    T.barrier_wait(bar_kv0_quant_ready, i_i & 1)
+                    T.sqmma_gemm(Q_shared_l[:, :], KV_shared_l[:, :], acc_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+                    tir.call_extern("void", "__musa_tce_commit_group")
+                    tir.call_extern("void", "__musa_tce_wait_group", 0)
+                    T.barrier_arrive(bar_kv0_free)
+                    T.barrier_wait(bar_kv1_quant_ready, i_i & 1)
+                    T.annotate_layout(
+                        {KV_shared_r[:, :]: make_mp31_sqmma_shared_ab(KV_shared_r[:, :], k_major=True)},
+                        allow_reannotation=True,
+                        allow_buffer_region=True,
+                    )
+                    T.sqmma_gemm(Q_shared_r, KV_shared_r[:, :], acc_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+                    tir.call_extern("void", "__musa_tce_commit_group")
+                    tir.call_extern("void", "__musa_tce_wait_group", 0)
+                    T.annotate_layout(
+                        {K_tail_shared[:, :]: make_mp31_sqmma_shared_ab(K_tail_shared[:, :], k_major=True)},
+                        allow_reannotation=True,
+                        allow_buffer_region=True,
+                    )
+                    T.sqmma_gemm(Q_tail_shared, K_tail_shared[:, :], acc_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+                    tir.call_extern("void", "__musa_tce_commit_group")
+                    tir.call_extern("void", "__musa_tce_wait_group", 0)
+                    T.barrier_arrive(bar_kv1_free)
+                    T.copy(m_i, m_i_prev)
+                    T.reduce_max(acc_s, m_i, dim=1, clear=False)
+                    for h_i in T.Parallel(H_per_block):
+                        m_i[h_i] = T.max(m_i_prev[h_i], m_i[h_i])
+                    for h_i in T.Parallel(H_per_block):
+                        alpha_local[h_i] = T.exp2((m_i_prev[h_i] - m_i[h_i]) * sm_scale)
+                    for h_i, bi_i in T.Parallel(H_per_block, BI):
+                        acc_s[h_i, bi_i] = T.exp2(acc_s[h_i, bi_i] * sm_scale - m_i[h_i] * sm_scale)
+                    T.reduce_sum(acc_s, sumexp_i, dim=1)
+                    for h_i in T.Parallel(H_per_block):
+                        sumexp[h_i] = sumexp[h_i] * alpha_local[h_i] + sumexp_i[h_i]
+                    for h_i, d_i in T.Parallel(H_per_block, D // 4):
+                        acc_o_l_0[h_i, d_i] *= alpha_local[h_i]
+                        acc_o_l_1[h_i, d_i] *= alpha_local[h_i]
+                    T.copy(alpha_local, alpha_shared)
+                    T.copy(acc_s, acc_s_cast)
+                    for i, t in T.Parallel(H_per_block, 8):
+                        base = t * L
+                        for l in T.vectorized(L):
+                            S_shared[i, base + l] = acc_s_cast[i, l * 8 + t]
+                    tir.call_extern("void", "__musa_lma_wait")
+                    T.barrier_arrive(bar_p_ready)
+                    T.annotate_layout(
+                        {V_shared_0[:, :]: make_mp31_sqmma_shared_ab(V_shared_0[:, :], k_major=False)},
+                        allow_reannotation=True,
+                        allow_buffer_region=True,
+                    )
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                V_shared_0[(ldg_ty + r * 32) % 8 * (block_I // 8) + (ldg_ty + r * 32) // 8, 64 * u + ldg_tx * 8 + v] = (
+                                    kv_reg_l[r * 32 + u * 8 + v]
+                                )
+                    tir.call_extern("void", "__musa_lma_wait")
+                    T.barrier_arrive(bar_vl0_ready)
+                    T.barrier_wait(bar_vl0_ready, i_i & 1)
+                    T.sqmma_gemm(S_shared, V_shared_0, acc_o_l_0, policy=T.GemmWarpPolicy.FullRow)
+                    tir.call_extern("void", "__musa_tce_commit_group")
+                    T.annotate_layout(
+                        {V_shared_1[:, :]: make_mp31_sqmma_shared_ab(V_shared_1[:, :], k_major=False)},
+                        allow_reannotation=True,
+                        allow_buffer_region=True,
+                    )
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                V_shared_1[(ldg_ty + r * 32) % 8 * (block_I // 8) + (ldg_ty + r * 32) // 8, 64 * u + ldg_tx * 8 + v] = (
+                                    kv_reg_l[r * 32 + (u + 2) * 8 + v]
+                                )
+                    tir.call_extern("void", "__musa_tce_wait_group", 0)
+                    T.barrier_arrive(bar_vl0_free)
+                    tir.call_extern("void", "__musa_lma_wait")
+                    T.barrier_arrive(bar_vl1_ready)
+                    T.barrier_wait(bar_vl1_ready, i_i & 1)
+                    T.sqmma_gemm(S_shared, V_shared_1, acc_o_l_1, transpose_B=False, policy=T.GemmWarpPolicy.FullRow)
+                    tir.call_extern("void", "__musa_tce_commit_group")
+                    tir.call_extern("void", "__musa_tce_wait_group", 0)
+                    T.barrier_arrive(bar_vl1_free)
+                for h_i in T.Parallel(H_per_block):
+                    sumexp_inv[h_i] = 1 / (sumexp[h_i] + 1e-08)
+                for h_i in T.Parallel(H_per_block):
+                    sum_exp_inv_shared[h_i] = sumexp_inv[h_i]
+                tir.call_extern("void", "__musa_lma_wait")
+                T.barrier_arrive(bar_final)
+                for h_i, d_i in T.Parallel(H_per_block, D // 4):
+                    acc_o_l_0[h_i, d_i] *= sumexp_inv[h_i]
+                    acc_o_l_1[h_i, d_i] *= sumexp_inv[h_i]
+                for h_i in T.Parallel(H_per_block):
+                    sumexp[h_i] = T.log2(sumexp[h_i]) + m_i[h_i] * sm_scale
+                T.copy(acc_o_l_0, Output[s_i, H0:H1, 0 : D // 4])
+                T.copy(acc_o_l_1, Output[s_i, H0:H1, D // 4 : D // 2])
+            elif tid >= 256 and tid < 512:
+                acc_o_r_0 = T.alloc_fragment([H_per_block, D // 4], accum_dtype)
+                acc_o_r_1 = T.alloc_fragment([H_per_block, D // 4], accum_dtype)
+                kv_reg_r = T.alloc_local([64], dtype)
+                kv_reg_r_fp16 = T.view(kv_reg_r, [64], T.float16)
+                kv_reg_r_fp8 = T.alloc_local([64], kv_latent_dtype)
+                kv_reg_r_bf16 = T.view(kv_reg_r_fp8, [32], T.bfloat16)
+                quant_local_r = T.alloc_local([2, 2], T.float32)
+                T.fill(acc_o_r_0, 0)
+                T.fill(acc_o_r_1, 0)
+                ldg_tx = (tid - 256) % 8
+                ldg_ty = (tid - 256) // 8
+                for i_i in range(T.ceildiv(topk, block_I)):
+                    T.barrier_wait(bar_kv1_ready, i_i & 1)
+                    T.copy(Quant_shared[ldg_ty, 2:4], quant_local_r[0, :])
+                    T.copy(Quant_shared[ldg_ty + 32, 2:4], quant_local_r[1, :])
+                    T.annotate_layout(
+                        {KV_shared_r[:, :]: make_mp31_sqmma_shared_ab(KV_shared_r[:, :], k_major=True)},
+                        allow_reannotation=True,
+                        allow_buffer_region=True,
+                    )
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(4):
+                                kv_reg_r_bf16[r * 16 + u * 4 + v] = KV_shared_r[ldg_ty + r * 32, 64 * u + ldg_tx * 8 + v]
+                    tir.call_extern("void", "__musa_lma_wait")
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                idx = r * 32 + u * 8 + v
+                                kv_reg_r_fp16[idx] = kv_reg_r_fp8[idx]
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                idx = r * 32 + u * 8 + v
+                                kv_reg_r[idx] = T.Cast("bfloat16", kv_reg_r_fp16[idx] * quant_local_r[r, 0])
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                KV_shared_r[ldg_ty + r * 32, 64 * u + ldg_tx * 8 + v] = kv_reg_r[r * 32 + u * 8 + v]
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(4):
+                                kv_reg_r_bf16[r * 16 + (u + 2) * 4 + v] = KV_shared_r[ldg_ty + r * 32, 64 * (u + 2) + ldg_tx * 8 + v]
+                    tir.call_extern("void", "__musa_lma_wait")
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                idx = r * 32 + (u + 2) * 8 + v
+                                kv_reg_r_fp16[idx] = kv_reg_r_fp8[idx]
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                idx = r * 32 + (u + 2) * 8 + v
+                                kv_reg_r[idx] = T.Cast("bfloat16", kv_reg_r_fp16[idx] * quant_local_r[r, 1])
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                KV_shared_r[ldg_ty + r * 32, 64 * (u + 2) + ldg_tx * 8 + v] = kv_reg_r[r * 32 + (u + 2) * 8 + v]
+                    tir.call_extern("void", "__musa_lma_wait")
+                    T.barrier_arrive(bar_kv1_quant_ready)
+                    T.barrier_wait(bar_vl0_free, i_i & 1)
+                    T.annotate_layout(
+                        {V_shared_0[:, :]: make_mp31_sqmma_shared_ab(V_shared_0[:, :], k_major=False)},
+                        allow_reannotation=True,
+                        allow_buffer_region=True,
+                    )
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                V_shared_0[(ldg_ty + r * 32) % 8 * (block_I // 8) + (ldg_ty + r * 32) // 8, 64 * u + ldg_tx * 8 + v] = (
+                                    kv_reg_r[r * 32 + u * 8 + v]
+                                )
+                    tir.call_extern("void", "__musa_lma_wait")
+                    T.barrier_arrive(bar_vr0_ready)
+                    T.barrier_wait(bar_vr0_ready, i_i & 1)
+                    T.barrier_wait(bar_p_ready, i_i & 1)
+                    for h_i, d_i in T.Parallel(H_per_block, D // 4):
+                        acc_o_r_0[h_i, d_i] *= alpha_shared[h_i]
+                        acc_o_r_1[h_i, d_i] *= alpha_shared[h_i]
+                    T.sqmma_gemm(S_shared, V_shared_0, acc_o_r_0, policy=T.GemmWarpPolicy.FullRow)
+                    tir.call_extern("void", "__musa_tce_commit_group")
+                    T.barrier_wait(bar_vl1_free, i_i & 1)
+                    T.annotate_layout(
+                        {V_shared_1[:, :]: make_mp31_sqmma_shared_ab(V_shared_1[:, :], k_major=False)},
+                        allow_reannotation=True,
+                        allow_buffer_region=True,
+                    )
+                    for r in T.unroll(2):
+                        for u in T.unroll(2):
+                            for v in T.vectorized(8):
+                                V_shared_1[(ldg_ty + r * 32) % 8 * (block_I // 8) + (ldg_ty + r * 32) // 8, 64 * u + ldg_tx * 8 + v] = (
+                                    kv_reg_r[r * 32 + (u + 2) * 8 + v]
+                                )
+                    tir.call_extern("void", "__musa_lma_wait")
+                    tir.call_extern("void", "__musa_tce_wait_group", 0)
+                    T.barrier_arrive(bar_vr1_ready)
+                    T.barrier_wait(bar_vr1_ready, i_i & 1)
+                    T.sqmma_gemm(S_shared, V_shared_1, acc_o_r_1, policy=T.GemmWarpPolicy.FullRow)
+                    tir.call_extern("void", "__musa_tce_commit_group")
+                    tir.call_extern("void", "__musa_tce_wait_group", 0)
+                T.barrier_wait(bar_final, 0)
+                for h_i, d_i in T.Parallel(H_per_block, D // 4):
+                    acc_o_r_0[h_i, d_i] *= sum_exp_inv_shared[h_i]
+                    acc_o_r_1[h_i, d_i] *= sum_exp_inv_shared[h_i]
+                T.copy(acc_o_r_0, Output[s_i, H0:H1, D // 2 : D // 2 + D // 4])
+                T.copy(acc_o_r_1, Output[s_i, H0:H1, D // 2 + D // 4 : D])
+            elif tid >= 512:
+                T.alloc_local([4], "bool")
+                T.alloc_local([4], indices_dtype)
+                kperm_mask_local = T.alloc_local([4], "bool")
+                kperm_indices_local = T.alloc_local([4], "int32")
+                ldg_tx = (tid - 512) % 8
+                ldg_ty = (tid - 512) // 8
+                ldg_scale_tx = (tid - 512) % 2
+                ldg_scale_ty = (tid - 512) // 2
+                for i_i in range(T.ceildiv(topk, block_I)):
+                    for r in T.unroll(4):
+                        kperm_indices_local[r] = Indices[
+                            s_i, g_i, i_i * block_I + (r * 16 + ldg_ty) % 8 * (block_I // 8) + (r * 16 + ldg_ty) // 8
+                        ]
+                    for r in T.unroll(4):
+                        kperm_mask_local[r] = kperm_indices_local[r] >= 0 and kperm_indices_local[r] < seq_len_kv
+                        kperm_indices_local[r] = T.if_then_else(kperm_mask_local[r], kperm_indices_local[r], seq_len_kv)
+                    T.barrier_wait(bar_kv_mask_free, i_i & 1 ^ 1)
+                    if ldg_tx == 0:
+                        for r in T.unroll(4):
+                            is_kv_valid[(r * 16 + ldg_ty) % 8 * (block_I // 8) + (r * 16 + ldg_ty) // 8] = kperm_mask_local[r]
+                            kv_indices[r * 16 + ldg_ty] = kperm_indices_local[r]
+                    T.barrier_wait(bar_kv0_free, i_i & 1 ^ 1)
+                    T.annotate_layout(
+                        {KV_shared_l[:, :]: make_mp31_sqmma_shared_ab(KV_shared_l[:, :], k_major=True)},
+                        allow_reannotation=True,
+                        allow_buffer_region=True,
+                    )
+                    for r in T.unroll(4):
+                        for u in T.unroll(4):
+                            for v in T.vectorized(4):
+                                pass
+                                T.async_copy(
+                                    K_pe[kperm_indices_local[r], g_i, 32 * u + ldg_tx * 4 + v],
+                                    KV_shared_l[r * 16 + ldg_ty, 64 * u + ldg_tx * 8 + v],
+                                    src_robust_desc=kv_robust_desc,
+                                )
+                    tir.call_extern("void", "__musa_lma_wait")
+                    T.barrier_arrive(bar_kv_mask_ready)
+                    T.barrier_arrive(bar_indices_ready)
+                    T.barrier_wait(bar_indices_ready, i_i & 1)
+                    for c in T.vectorized(2):
+                        T.async_copy(
+                            Quant_scales[kv_indices[ldg_scale_ty], g_i, 128 + ldg_scale_tx * 2 + c],
+                            Quant_shared[ldg_scale_ty, ldg_scale_tx * 2 + c],
+                            src_robust_desc=kv_robust_desc,
+                        )
+                    tir.call_extern("void", "__musa_memcpy_g2s_commit_group")
+                    tir.call_extern("void", "__musa_memcpy_g2s_wait_group", 0)
+                    T.barrier_arrive(bar_kv0_ready)
+                    T.barrier_wait(bar_kv1_free, i_i & 1 ^ 1)
+                    T.annotate_layout(
+                        {K_tail_shared[:, :]: make_mp31_sqmma_shared_ab(K_tail_shared[:, :], k_major=True)},
+                        allow_reannotation=True,
+                        allow_buffer_region=True,
+                    )
+                    for r in T.unroll(4):
+                        for v in T.vectorized(8):
+                            pass
+                            T.async_copy(
+                                K_pe[kperm_indices_local[r], g_i, D // 2 + 8 + ldg_tx * 8 + v],
+                                K_tail_shared[r * 16 + ldg_ty, ldg_tx * 8 + v],
+                                src_robust_desc=kv_robust_desc,
+                            )
+                    T.annotate_layout(
+                        {KV_shared_r[:, :]: make_mp31_sqmma_shared_ab(KV_shared_r[:, :], k_major=True)},
+                        allow_reannotation=True,
+                        allow_buffer_region=True,
+                    )
+                    for r in T.unroll(4):
+                        for u in T.unroll(4):
+                            for v in T.vectorized(4):
+                                pass
+                                T.async_copy(
+                                    K_pe[kperm_indices_local[r], g_i, D // 4 + 32 * u + ldg_tx * 4 + v],
+                                    KV_shared_r[r * 16 + ldg_ty, 64 * u + ldg_tx * 8 + v],
+                                    src_robust_desc=kv_robust_desc,
+                                )
+                    tir.call_extern("void", "__musa_memcpy_g2s_commit_group")
+                    tir.call_extern("void", "__musa_memcpy_g2s_wait_group", 0)
+                    T.barrier_arrive(bar_kv1_ready)
+
+    return main
+
+
+def tilelang_sparse_mla_fwd_interface(q, kv, indices, sm_scale=None, return_p_sum: bool = False, d_v=512, threads=512, verbose=False):
+    assert not return_p_sum, "This kernel file is for fwd only"
+    assert q.is_contiguous() and kv.is_contiguous() and indices.is_contiguous()
+    seq_len, heads, dim_plus_tail_dim = q.shape
+    seq_len_kv, kv_group, _ = kv.shape
+    dim = d_v
+    dim_bytes = 656
+    assert kv.shape[-1] == dim_bytes
+    tail_dim = dim_plus_tail_dim - dim
+    _, _, topk = indices.shape
+    assert indices.shape == (seq_len, kv_group, topk)
+    threads = 640
+    kernel = sparse_attention_fwd_kernel_v2(heads, dim, tail_dim, topk, kv_group=kv_group, sm_scale=sm_scale, threads=threads)
+    if verbose:
+        kernel.show_source()
+    kv_latent_f8 = kv.view(torch.float8_e4m3fn)
+    k_rope = kv.view(torch.bfloat16)
+    scales = kv.view(torch.float32)
+    out = kernel(q, kv_latent_f8, k_rope, scales, indices)
+    return out
+
+
+def ref_sparse_mla_fwd_interface(q, kv, indices, sm_scale=None, is_casual=True):
+    q = q.float()
+    kv = kv.float()
+    indices = indices.transpose(0, 1).long()
+    sq, h, dim_q = q.shape
+    sk, g, _ = kv.shape
+    dim = 512
+    v = kv[..., :dim]
+    _, _, dim_v = v.shape
+    g_index = g
+    h_index = h // g
+    valid_mask = (indices >= 0) & (indices < sk)
+    indices_clamped = torch.where(valid_mask, indices, indices.new_full((), sk))
+    kv_by_group = kv.permute(1, 0, 2).contiguous()
+    v_by_group = v.permute(1, 0, 2).contiguous()
+    kv_with_padding = torch.cat([kv_by_group, kv_by_group.new_zeros(g_index, 1, kv.shape[-1])], dim=1)
+    v_with_padding = torch.cat([v_by_group, v_by_group.new_zeros(g_index, 1, dim_v)], dim=1)
+    group_idx = torch.arange(g_index, device=q.device)[:, None, None]
+    k_selected = kv_with_padding[group_idx, indices_clamped]
+    v_selected = v_with_padding[group_idx, indices_clamped]
+    q = q.view(sq, g, -1, dim_q).permute(1, 2, 0, 3).contiguous()
+    score = torch.einsum("ghmd,gmnd->ghmn", q, k_selected)
+    sm_scale = dim_q ** (-0.5) if sm_scale is None else sm_scale
+    score = score.mul(sm_scale)
+    score = score.masked_fill(~valid_mask[:, None, :, :], float("-inf"))
+    p = score.softmax(dim=-1)
+    p = torch.nan_to_num(p, nan=0.0)
+    p = p.view(g_index, h_index, sq, indices.shape[-1])
+    p = p.view(g, -1, sq, indices.shape[-1])
+    o = torch.einsum("ghmn,gmnd->mghd", p.type(v_selected.dtype), v_selected)
+    o = o.reshape(sq, h, dim_v)
+    return (o.to(torch.bfloat16), score)

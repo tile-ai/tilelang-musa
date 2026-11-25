@@ -1786,9 +1786,11 @@ private:
     }
 
     // --- Compute arrive_counts (after producer_extent is finalized) ---
-    // MP31 TME completion still requires a software arrival from the producer
-    // warp-group, including pure-TME producer groups.
-    PrimExpr fwd_arrive_count = producer_extent;
+    // Pure TME uses one software arrival from the issuing leader, matching
+    // develop. Mixed producers still wait for all producer-side copies.
+    const bool pure_tme = !has_simt_producer && !has_cp_async_producer;
+    PrimExpr fwd_arrive_count =
+        pure_tme ? PrimExpr(Integer(1)) : producer_extent;
     Array<PrimExpr> arrive_counts;
     for (int i = 0; i < num_fwd; ++i) {
       arrive_counts.push_back(fwd_arrive_count);
@@ -1898,6 +1900,13 @@ private:
           // barrier so Lower() uses the WS barrier instead of its own.
           tma_call = AnnotateTileOpBarrier(tile_call, barrier_buf, fwd_id);
         }
+        if (pure_tme && (!can_merge_tma_barriers || tma_idx == last_tma_idx)) {
+          Call call = Downcast<Call>(tma_call);
+          auto annotations = call->annotations;
+          annotations.Set("emit_arrive", Integer(1));
+          tma_call =
+              Call(call->dtype, call->op, call->args, annotations, call->span);
+        }
         producer_stmts.push_back(Evaluate(tma_call));
         ++tma_idx;
       }
@@ -1909,18 +1918,6 @@ private:
     if (!simt_stmts_emitted && !simt_producer_stmts.empty()) {
       for (const auto &s : simt_producer_stmts) {
         producer_stmts.push_back(s);
-      }
-    }
-    if (!has_simt_producer && !has_cp_async_producer &&
-        num_producer_groups > 0) {
-      // Merged TME copies share one forward group. Iterating over the
-      // original copy count would arrive on back-pressure slots as well,
-      // releasing shared stages before a slower consumer has finished.
-      const int forward_groups = can_merge_tma_barriers ? 1 : num_producer_groups;
-      for (int g = 0; g < forward_groups; ++g) {
-        int fwd_base = g * num_stages;
-        producer_stmts.push_back(MakeArriveBarrier(
-            barrier_buf, IntImm(DataType::Int(32), fwd_base) + p_stage_expr));
       }
     }
     // MUSA has no cp.async-to-mbarrier binding instruction.  Complete the

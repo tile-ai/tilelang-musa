@@ -3,6 +3,7 @@ import torch
 
 import tilelang
 import tilelang.language as T
+import tilelang.musa.transform
 import tilelang.testing
 from tilelang import tvm
 from tvm import tirx
@@ -129,6 +130,158 @@ def _sqmma_with_unsliced_leading_dimension():
         T.evaluate(_unchecked_sqmma(A_shared, B_shared, C_local))
 
 
+def _ws_prelude_bound_index(block=64, iters=2, dtype="float16", threads=128):
+    """Pre-loop TMA load uses a scalar bind that is also consumed in the WS branch."""
+
+    @T.prim_func
+    def main(
+        Q: T.Tensor((iters * block, block), dtype),
+        K_in: T.Tensor((iters * block, block), dtype),
+        idx: T.Tensor((1,), "int32"),
+        O: T.Tensor((block, block), dtype),
+    ):
+        with T.Kernel(1, threads=threads) as _:
+            K_shared = T.alloc_shared((block, block), dtype)
+            q = T.alloc_shared((block, block), dtype)
+            acc = T.alloc_fragment((block, block), "float32")
+            out = T.alloc_fragment((block, block), "float32")
+
+            start = idx[0]
+            T.copy(K_in[start, 0], K_shared)
+            T.clear(out)
+            for ko in T.Pipelined(iters, num_stages=2):
+                T.copy(Q[ko * block, 0], q)
+                T.clear(acc)
+                T.gemm(K_shared, q, acc, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+                for i, j in T.Parallel(block, block):
+                    out[i, j] += acc[i, j] + T.cast(start, "float32")
+
+            T.copy(out, O[0, 0])
+
+    return main
+
+
+def _ws_guarded_prelude_postloop(block=64, iters=2, dtype="float16", threads=128):
+    """Nested guarded pipeline whose post-loop consumer uses a prelude scalar."""
+
+    @T.prim_func
+    def main(
+        Q: T.Tensor((iters * block * 2, block), dtype),
+        K: T.Tensor((iters * block * 2, block), dtype),
+        LSE: T.Tensor((block * 2, block), dtype),
+        idx: T.Tensor((1,), "int32"),
+        O: T.Tensor((block, block), dtype),
+    ):
+        with T.Kernel(1, threads=threads) as _:
+            Q_shared = T.alloc_shared((block, block), dtype)
+            K_shared = T.alloc_shared((block, block), dtype)
+            LSE_shared = T.alloc_shared((block, block), dtype)
+            acc = T.alloc_fragment((block, block), "float32")
+
+            base = idx[0]
+            T.clear(acc)
+            if base < block:
+                T.copy(LSE[base, 0], LSE_shared)
+                for ko in T.Pipelined(iters, num_stages=2):
+                    T.copy(Q[ko * block + base, 0], Q_shared)
+                    T.copy(K[ko * block + base, 0], K_shared)
+                    T.gemm(Q_shared, K_shared, acc, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+                for i, j in T.Parallel(block, block):
+                    O[i, j] = acc[i, j] + LSE_shared[i, j] + T.cast(base, "float32")
+
+    return main
+
+
+def _ws_grouped_gemm_padded(
+    batch_sizes,
+    K,
+    N,
+    block_M=64,
+    block_N=64,
+    block_K=32,
+    num_stages=2,
+    threads=256,
+    dtype="float16",
+):
+    """Grouped GEMM with padded M tiles to exercise WS shared-prelude local vars."""
+
+    batch_sizes = tuple(batch_sizes)
+    batch_count = len(batch_sizes)
+    batch_sum = sum(batch_sizes)
+    total_m_blocks = sum((size + block_M - 1) // block_M for size in batch_sizes)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((batch_sum, K), dtype),
+        B: T.Tensor((batch_count, K, N), dtype),
+        C: T.Tensor((batch_sum, N), dtype),
+        batch_sizes_buf: T.Tensor((batch_count,), "int32"),
+        batch_offsets: T.Tensor((batch_count,), "int32"),
+        batch_padded_offsets: T.Tensor((batch_count,), "int32"),
+    ):
+        with T.Kernel(total_m_blocks, T.ceildiv(N, block_N), threads=threads) as (bx, by):
+            A_shared = T.alloc_shared((block_M, block_K), dtype)
+            B_shared = T.alloc_shared((block_K, block_N), dtype)
+            C_local = T.alloc_fragment((block_M, block_N), "float32")
+            cur_batch_idx = T.alloc_var("int32", init=0)
+            cur_batch_size = T.alloc_var("int32")
+
+            m_start_padded = bx * block_M
+            for i in range(batch_count):
+                in_cur_batch_idx = m_start_padded >= batch_padded_offsets[i]
+                cur_batch_idx = T.if_then_else(in_cur_batch_idx, i, cur_batch_idx)
+
+            cur_batch_size = batch_sizes_buf[cur_batch_idx]
+            m_start = m_start_padded - batch_padded_offsets[cur_batch_idx] + batch_offsets[cur_batch_idx]
+            actual_rows = T.max(
+                0,
+                T.min(block_M, cur_batch_size + batch_padded_offsets[cur_batch_idx] - m_start_padded),
+            )
+
+            T.clear(C_local)
+            for ko in T.Pipelined(T.ceildiv(K, block_K), num_stages=num_stages):
+                T.copy(A[m_start, ko * block_K], A_shared)
+                T.copy(B[cur_batch_idx, ko * block_K, by * block_N], B_shared)
+                T.gemm(A_shared, B_shared, C_local)
+
+            for i, j in T.Parallel(block_M, block_N):
+                if i < actual_rows:
+                    C[m_start + i, by * block_N + j] = C_local[i, j]
+
+    return main
+
+
+def _ws_grouped_reference(A, B, batch_sizes):
+    import torch
+
+    outputs = []
+    start = 0
+    for idx, size in enumerate(batch_sizes):
+        end = start + size
+        outputs.append(torch.mm(A[start:end], B[idx]))
+        start = end
+    return torch.cat(outputs, dim=0)
+
+
+def _ws_grouped_inputs(batch_sizes, K, N, block_M, dtype="float16", device="musa"):
+    import math
+    import torch
+
+    batch_sizes = list(batch_sizes)
+    batch_offsets = [0]
+    batch_padded_offsets = [0]
+    for i in range(len(batch_sizes) - 1):
+        batch_offsets.append(batch_offsets[-1] + batch_sizes[i])
+        batch_padded_offsets.append(batch_padded_offsets[-1] + math.ceil(batch_sizes[i] / block_M) * block_M)
+
+    A = torch.randn(sum(batch_sizes), K, dtype=getattr(torch, dtype), device=device)
+    B = torch.randn(len(batch_sizes), K, N, dtype=getattr(torch, dtype), device=device)
+    batch_sizes_t = torch.tensor(batch_sizes, dtype=torch.int32, device=device)
+    batch_offsets_t = torch.tensor(batch_offsets, dtype=torch.int32, device=device)
+    batch_padded_offsets_t = torch.tensor(batch_padded_offsets, dtype=torch.int32, device=device)
+    return A, B, batch_sizes_t, batch_offsets_t, batch_padded_offsets_t
+
+
 def _lower(func):
     target = tvm.target.Target({"kind": "musa", "arch": "mp_31"})
     with target:
@@ -234,3 +387,250 @@ def test_mp31_tme_warp_specialized_mixed_copy_codegen_and_runtime():
     C = kernel(A.to("musa"), B.to("musa"))
     torch.musa.synchronize()
     torch.testing.assert_close(C.cpu(), A + B, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("producers,consumers", [(32, 128), (32, 512), (128, 128), (128, 512)])
+def test_annotated_fragment_consumer_thread_range(producers, consumers):
+    @T.prim_func
+    def program(dst: T.Tensor((producers + consumers,), T.float32)):
+        with T.Kernel(1, threads=producers + consumers):
+            thread = T.get_thread_binding()
+            if thread < producers:
+                dst[thread] = T.float32(0)
+            else:
+                fragment = T.alloc_fragment((consumers,), T.float32)
+                T.annotate_layout({fragment: T.Fragment(fragment.shape, lambda i: (i, 0))})
+                T.fill(fragment, T.float32(1))
+                for i in T.Parallel(consumers):
+                    fragment[i] += T.float32(1)
+                for i in T.Parallel(consumers):
+                    dst[producers + i] = fragment[i]
+
+    source = _lower(program).kernel_source
+    consumer = source[source.index("} else {") :]
+    assert f"threadIdx.x) < {consumers}" not in consumer
+    assert "dst)[((int)threadIdx.x)] = fragment[0]" in consumer
+    kernel = tilelang.compile(program, target="musa", out_idx=[0])
+    expected = torch.cat((torch.zeros(producers), torch.full((consumers,), 2)))
+    assert torch.equal(kernel().cpu(), expected)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("kind", ["sqmma", "wmma", "fma"])
+def test_manual_gemm_consumer_nonzero_thread_offset(kind):
+    threads = 512 if kind == "sqmma" else 256
+    end = 384 if kind == "sqmma" else 256
+
+    @T.prim_func
+    def program(A: T.Tensor((64, 64), T.float16), B: T.Tensor((64, 64), T.float16), C: T.Tensor((64, 64), T.float32)):
+        with T.Kernel(1, threads=threads):
+            a = T.alloc_shared((64, 64), T.float16)
+            b = T.alloc_shared((64, 64), T.float16)
+            # Load cooperatively before the split; the user owns the barrier.
+            T.copy(A, a, prefer_instruction="sync")
+            T.copy(B, b, prefer_instruction="sync")
+            T.sync_threads()
+            tx = T.get_thread_binding()
+            if tx >= 128 and tx < end:
+                c = T.alloc_fragment((64, 64), T.float32)
+                if kind == "sqmma":
+                    T.sqmma_gemm(a, b, c, clear_accum=True)
+                    T.wait_sqmma()
+                else:
+                    T.gemm(a, b, c, clear_accum=True)
+                T.copy(c, C, prefer_instruction="sync")
+
+    config = {
+        "tl.disable_warp_specialized": True,
+        "tl.disable_thread_storage_sync": True,
+        "tirx.use_async_copy": False,
+        "tl.disable_sqmma": kind != "sqmma",
+        "tl.disable_wmma": kind == "fma",
+    }
+    kernel = tilelang.compile(program, target={"kind": "musa", "arch": "mp_31"}, out_idx=[2], pass_configs=config)
+    source = kernel.get_kernel_source()
+    if kind == "sqmma":
+        assert "tl::sqmma_ss<" in source and "tl::wait_sqmma<0>();" in source
+    elif kind == "wmma":
+        assert "tl::wmma_rr<" in source and "tl::sqmma_ss<" not in source
+    else:
+        assert "tl::sqmma_ss<" not in source and "tl::wmma_rr<" not in source
+    identity = torch.eye(64, dtype=torch.float16, device="musa")
+    torch.testing.assert_close(kernel(identity, identity).cpu(), torch.eye(64), rtol=0, atol=0)
+
+
+def _manual_two_stage_gemm(dtype="float16", reduction=256, use_tme=False):
+    @T.prim_func
+    def program(A: T.Tensor((256, reduction), dtype), B: T.Tensor((reduction, 256), dtype), C: T.Tensor((256, 256), dtype)):
+        with T.Kernel(2, 2, threads=256) as (bx, by):
+            a = T.alloc_shared((2, 128, 64), dtype)
+            b = T.alloc_shared((2, 64, 128), dtype)
+            c = T.alloc_fragment((128, 128), T.float32)
+            barriers = T.alloc_barrier([128, 128, 128, 128])
+            tx = T.get_thread_binding()
+            if tx < 128:
+                T.clear(c)
+            for k in T.serial(reduction // 64):
+                if tx >= 128:
+                    T.barrier_wait(barriers[k % 2 + 2], ((k // 2) % 2) ^ 1)
+                    if use_tme:
+                        T.tma_copy(A[by * 128 : (by + 1) * 128, k * 64 : (k + 1) * 64], a[k % 2, :, :], barrier=barriers[k % 2])
+                        T.tma_copy(B[k * 64 : (k + 1) * 64, bx * 128 : (bx + 1) * 128], b[k % 2, :, :], barrier=barriers[k % 2])
+                    else:
+                        T.async_copy(A[by * 128 : (by + 1) * 128, k * 64 : (k + 1) * 64], a[k % 2, :, :])
+                        T.async_copy(B[k * 64 : (k + 1) * 64, bx * 128 : (bx + 1) * 128], b[k % 2, :, :])
+                        T.ptx_wait_group(0)
+                    T.barrier_arrive(barriers[k % 2])
+                else:
+                    T.barrier_wait(barriers[k % 2], (k // 2) % 2)
+                    T.gemm(a[k % 2, :, :], b[k % 2, :, :], c)
+                    T.barrier_arrive(barriers[k % 2 + 2])
+            if tx < 128:
+                T.copy(c, C[by * 128, bx * 128], prefer_instruction="sync")
+
+    config = {"tl.disable_warp_specialized": True, "tl.disable_thread_storage_sync": True}
+    return tilelang.compile(program, target={"kind": "musa", "arch": "mp_31"}, out_idx=[2], pass_configs=config)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_manual_two_stage_producer_consumer_barriers():
+    kernel = _manual_two_stage_gemm()
+    source = kernel.get_kernel_source()
+    assert "tl::cp_async_gs" in source and "tl::tme_barrier_wait(" in source
+    assert "tl::sqmma_ss<" in source and "__launch_bounds__(256, 1)" in source
+    a, b = [torch.randn((256, 256), dtype=torch.float16, device="musa") for _ in range(2)]
+    expected = a @ b
+    for _ in range(3):
+        torch.testing.assert_close(kernel(a, b).cpu(), expected.cpu(), atol=1e-2, rtol=1e-2)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("use_tme", [False, True])
+def test_manual_two_stage_fp32_fma_barriers(use_tme):
+    # Reuse each buffer across eight barrier phases without a block-wide sync.
+    kernel = _manual_two_stage_gemm(dtype="float32", reduction=1024, use_tme=use_tme)
+    source = kernel.get_kernel_source()
+    assert "tl::tme_barrier_wait(" in source and "tl::tme_barrier_arrive(" in source
+    assert "tl::sqmma_ss<" not in source and "tl::wmma_rr<" not in source
+    assert ("tl::tme_load(" if use_tme else "tl::cp_async_gs") in source
+    for _ in range(10):
+        a = torch.randn((256, 1024), dtype=torch.float32)
+        b = torch.randn((1024, 256), dtype=torch.float32)
+        expected = (a.double() @ b.double()).float()
+        result = kernel(a.to("musa"), b.to("musa")).cpu()
+        torch.testing.assert_close(result, expected, atol=1e-4, rtol=1e-4)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("explicit_tme", [False, True])
+def test_pipeline_planning_explicit_barrier_contract(explicit_tme):
+    from testing.musa.common.basic.test_common_async_copy_schedule import _collect_pipeline_loop_annotations, _run_pipeline_planning
+
+    @T.prim_func
+    def program(A: T.Tensor((64,), T.float16), C: T.Tensor((64,), T.float16)):
+        with T.Kernel(1, threads=1):
+            shared = T.alloc_shared((16,), T.float16)
+            barrier = T.alloc_barrier(1)
+            for i in T.Pipelined(4, num_stages=2):
+                if explicit_tme:
+                    T.tma_copy(A[i * 16], shared, barrier=barrier)
+                else:
+                    T.copy(A[i * 16], shared)
+                T.barrier_arrive(barrier)
+                T.barrier_wait(barrier, i % 2)
+                T.copy(shared, C[i * 16])
+
+    mod = _run_pipeline_planning(program)
+    annotations = _collect_pipeline_loop_annotations(mod["main"])
+    assert len(annotations) == 1
+    assert list(map(int, annotations[0]["software_pipeline_order"])) == [0, 1, 2, 3]
+    assert list(map(int, annotations[0]["software_pipeline_stage"])) == [0, 1, 1, 1]
+    # TME has its own transaction barrier, not a cp.async commit group.
+    if explicit_tme:
+        assert "software_pipeline_async_producers" not in annotations[0]
+    else:
+        assert list(map(int, annotations[0]["software_pipeline_async_producers"])) == [1, 0, 0, 0]
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_pipeline_planning_sqmma_issue_wait_contract():
+    from testing.musa.common.basic.test_common_async_copy_schedule import _collect_pipeline_loop_annotations, _run_pipeline_planning
+
+    @T.prim_func
+    def program(A: T.Tensor((64, 16), T.float16), B: T.Tensor((16, 64), T.float16), D: T.Tensor((64, 64), T.float32)):
+        with T.Kernel(1, threads=128):
+            a = T.alloc_shared((64, 16), T.float16)
+            b = T.alloc_shared((16, 64), T.float16)
+            c = T.alloc_fragment((64, 64), T.float32)
+            for _i in T.Pipelined(4, num_stages=3):
+                T.copy(A, a)
+                T.copy(B, b)
+                T.sqmma_gemm(a, b, c, clear_accum=True)
+                T.wait_sqmma()
+                T.copy(c, D)
+
+    mod = _run_pipeline_planning(program)
+    annotations = _collect_pipeline_loop_annotations(mod["main"])
+    assert len(annotations) == 1
+    assert list(map(int, annotations[0]["software_pipeline_order"])) == [1, 2, 0, 3, 4]
+    assert list(map(int, annotations[0]["software_pipeline_stage"])) == [0, 0, 3, 3, 3]
+    assert list(map(int, annotations[0]["software_pipeline_async_producers"])) == [1, 1, 0, 0, 0]
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_ws_preloop_scalar_bind_remains_shared():
+    kernel = tilelang.compile(
+        _ws_prelude_bound_index(),
+        target={"kind": "musa", "arch": "mp_31"},
+        execution_backend="tvm_ffi",
+        out_idx=[3],
+        pass_configs={"tl.disable_warp_specialized": False},
+    )
+    source = kernel.get_kernel_source()
+    bind = source.index("int start =")
+    first_load = source.index("tl::tme_load(")
+    operand = source.index("K_in_desc", first_load)
+    branch = source.index("if (((int)threadIdx.x) < 128)")
+    assert bind < operand < branch
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_ws_nested_postloop_liveness_keeps_outer_scalar_shared():
+    func = _ws_guarded_prelude_postloop().with_attr("global_symbol", "main")
+    mod = tvm.IRModule.from_expr(func)
+    mod = tirx.transform.BindTarget(tvm.target.Target({"kind": "musa", "arch": "mp_31"}))(mod)
+    mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+    mod = tilelang.musa.transform.ProducerConsumerWarpSpecialized()(mod)
+    script = mod["main"].script()
+    assert "tl_tiled_ws_applied" in script
+    bind = script.index("base: T.int32 = idx[0]")
+    guard = script.index("if base < 64:")
+    branch = script.index('T.attr([128, 128], "kWarpSpecializationScope", 0)')
+    assert bind < guard < branch
+    assert script.find("base = idx[0]", branch) < 0
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_ws_grouped_gemm_shared_prelude_local_variables():
+    batch_sizes = (63, 77)
+    kernel = tilelang.compile(
+        _ws_grouped_gemm_padded(batch_sizes, 128, 128),
+        target={"kind": "musa", "arch": "mp_31"},
+        execution_backend="tvm_ffi",
+        out_idx=[2],
+        pass_configs={"tl.disable_warp_specialized": False},
+    )
+    source = kernel.get_kernel_source()
+    # Current MUSA WS emits the 256-thread consumer branch first, followed
+    # by its 128-thread producer branch (develop printed the opposite order).
+    assert "__launch_bounds__(384, 1)" in source
+    branch = source.index("(int)threadIdx.x) < 256")
+    loop = source.index("for (int i = 0; i < 2; ++i)")
+    start = source.index("int m_start =")
+    rows = source.index("int actual_rows =")
+    assert loop < start < rows < branch
+    a, b, sizes, offsets, padded_offsets = _ws_grouped_inputs(batch_sizes, 128, 128, 64)
+    result = kernel(a, b, sizes, offsets, padded_offsets)
+    reference = _ws_grouped_reference(a.float(), b.float(), batch_sizes)
+    torch.testing.assert_close(result.cpu().float(), reference.cpu(), rtol=1e-2, atol=1e-2)

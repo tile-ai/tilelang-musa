@@ -120,7 +120,7 @@ std::vector<CopyImpl> &CopyImplRegistry() {
   return registry;
 }
 
-const CopyImpl &ResolveCopyImpl(Target target) {
+const CopyImpl *FindCopyImpl(Target target) {
   const auto &registry = CopyImplRegistry();
   const CopyImpl *best_impl = nullptr;
   int best_priority = std::numeric_limits<int>::min();
@@ -130,11 +130,16 @@ const CopyImpl &ResolveCopyImpl(Target target) {
       best_priority = impl.priority;
     }
   }
-  ICHECK(best_impl != nullptr)
+  return best_impl;
+}
+
+const CopyImpl &ResolveCopyImpl(Target target) {
+  const CopyImpl *impl = FindCopyImpl(target);
+  ICHECK(impl != nullptr)
       << "tl.copy requires a target-specific implementation, but no copy "
          "implementation is registered for "
       << target->str();
-  return *best_impl;
+  return *impl;
 }
 
 LayoutMap InferCopyLayout(const CopyNode &op,
@@ -284,6 +289,16 @@ void RegisterCopyImpl(CopyImpl impl) {
   ICHECK(impl.infer_layout != nullptr);
   ICHECK(impl.lower != nullptr);
   CopyImplRegistry().push_back(impl);
+}
+
+bool CanPipelineCopyAsAsync(const CopyNode &op, Target target) {
+  // Raw async transfers cannot perform an element-type conversion. This is
+  // independent of the backend, layout or vector width selected later.
+  if (op.src->dtype != op.dst->dtype)
+    return false;
+  const CopyImpl *impl = FindCopyImpl(target);
+  return !impl || !impl->can_pipeline_async ||
+         impl->can_pipeline_async(op, target);
 }
 
 void RegisterIm2ColImpl(Im2ColImpl impl) {

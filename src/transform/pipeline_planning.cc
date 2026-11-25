@@ -1,8 +1,10 @@
 #include "support/check.h"
 #include <algorithm>
 #include <deque>
+#include <limits>
 #include <map>
 #include <numeric>
+#include <queue>
 #include <tvm/arith/analyzer.h>
 #include <tvm/ir/cast.h>
 #include <tvm/runtime/logging.h>
@@ -425,18 +427,32 @@ struct PipelineStageInfo {
   int original_stmt_index{};
   int order = -1, stage = -1;
   bool copy_stage = false;
+  bool async_copy = false;
   bool tma_copy = false; // true if this copy stage uses TMA (not cp.async)
   bool conditional_execution = false;
   bool producer_for_copy = false;
+  bool cp_async_commit_stage = false;
+  int cp_async_call_count = 0;
+  int cp_async_commit_count = 0;
+  int cp_async_wait_count = 0;
+  int cp_async_wait_min_inflight = std::numeric_limits<int>::max();
+  bool cp_async_wait_has_dynamic = false;
+  int cp_async_group = -1;
   int last_use_stmt_index =
       -1; // Initialized to -1, indicating no consumers found yet
   int direct_copy_last_use_stmt_index = -1;
 
 public:
-  bool IsFirstStage() const { return copy_stage || producer_for_copy; }
+  bool IsFirstStage() const {
+    return copy_stage || producer_for_copy || cp_async_commit_stage;
+  }
   bool IsCopyStage() const { return copy_stage; }
   bool IsTmaCopy() const { return tma_copy; }
   bool IsProducerForCopy() const { return producer_for_copy; }
+  bool IsCpAsyncCommitStage() const { return cp_async_commit_stage; }
+  bool HasCpAsyncCall() const { return cp_async_call_count > 0; }
+  bool HasCpAsyncCommit() const { return cp_async_commit_count > 0; }
+  bool HasCpAsyncWait() const { return cp_async_wait_count > 0; }
   bool IsLastUseStmtIndexValid() const { return last_use_stmt_index != -1; }
 };
 
@@ -472,6 +488,43 @@ public:
     ScalarVarSet scalar_uses_;
   };
 
+  struct AsyncIntrinInfo {
+    int cp_async_call_count = 0;
+    int cp_async_commit_count = 0;
+    int cp_async_wait_count = 0;
+    int cp_async_wait_min_inflight = std::numeric_limits<int>::max();
+    bool cp_async_wait_has_dynamic = false;
+  };
+
+  AsyncIntrinInfo AnalyzeAsyncIntrinsics(const Stmt &stmt) {
+    AsyncIntrinInfo info;
+    PostOrderVisit(stmt, [&](const ObjectRef &node) {
+      const auto *call = node.as<CallNode>();
+      if (!call) {
+        return;
+      }
+      if (call->op.same_as(builtin::ptx_cp_async()) ||
+          call->op.same_as(tl::ptx_cp_async())) {
+        ++info.cp_async_call_count;
+      } else if (call->op.same_as(builtin::ptx_commit_group())) {
+        ++info.cp_async_commit_count;
+      } else if (call->op.same_as(builtin::ptx_wait_group())) {
+        ++info.cp_async_wait_count;
+        if (!call->args.empty()) {
+          if (const int64_t *imm = as_const_int(call->args[0])) {
+            info.cp_async_wait_min_inflight = std::min(
+                info.cp_async_wait_min_inflight, static_cast<int>(*imm));
+          } else {
+            info.cp_async_wait_has_dynamic = true;
+          }
+        } else {
+          info.cp_async_wait_has_dynamic = true;
+        }
+      }
+    });
+    return info;
+  }
+
   bool MayBeConditionallyExecuted(const Stmt &stmt) const {
     bool conditional = false;
     PostOrderVisit(stmt, [&](const ObjectRef &node) {
@@ -495,10 +548,13 @@ public:
     if (pinfo.conditional_execution) {
       return false;
     }
-    if (pinfo.IsTmaCopy()) {
+    if (pinfo.IsTmaCopy() || pinfo.HasCpAsyncWait()) {
       return false;
     }
-    return pinfo.IsCopyStage();
+    if (pinfo.HasCpAsyncCommit() && !pinfo.HasCpAsyncCall()) {
+      return false;
+    }
+    return pinfo.async_copy || pinfo.HasCpAsyncCall();
   }
 
   bool IsPureCopyStmt(const Stmt &stmt) const {
@@ -603,7 +659,9 @@ public:
       return;
     }
 
-    if (pinfo->copy_stage) {
+    if (pinfo->HasCpAsyncCall()) {
+      pinfo->copy_stage = true;
+      pinfo->async_copy = true;
       return;
     }
 
@@ -617,6 +675,7 @@ public:
         return;
       }
       pinfo->copy_stage = true;
+      pinfo->async_copy = CanPipelineCopyAsAsync(*copy, target_);
       return;
     }
 
@@ -625,6 +684,7 @@ public:
         return;
       }
       pinfo->copy_stage = true;
+      pinfo->async_copy = false;
       pinfo->tma_copy = TargetIsHopper(target_);
     }
   }
@@ -646,6 +706,11 @@ public:
                            }) != pinfo.writes.end()) {
             pinfo.last_use_stmt_index = std::max(pinfo.last_use_stmt_index, i);
           }
+        }
+
+        if (pinfo.cp_async_group >= 0 &&
+            pinfo.cp_async_group == (*pipeline_stage_infos)[i].cp_async_group) {
+          continue;
         }
 
         for (const BufferRegion &write : (*pipeline_stage_infos)[i].writes) {
@@ -840,8 +905,9 @@ public:
     }
   }
 
-  bool EmitImplicitAsyncAnnotations(
+  bool EmitAsyncAnnotations(
       const std::vector<PipelineStageInfo> &pipeline_stage_infos,
+      const std::vector<std::vector<int>> &explicit_async_groups,
       Map<String, Any> *annotations) const {
     if (!TargetHasAsyncCopy(target_) || !use_async_copy_) {
       return false;
@@ -861,10 +927,25 @@ public:
                      });
 
     int next_async_group_id = 0;
+    for (const auto &group_stmt_indices : explicit_async_groups) {
+      bool emitted_group = false;
+      for (int stmt_idx : group_stmt_indices) {
+        if (stmt_idx < 0 ||
+            stmt_idx >= static_cast<int>(pipeline_stage_infos.size()) ||
+            !IsAsyncProducerCandidate(pipeline_stage_infos[stmt_idx])) {
+          continue;
+        }
+        async_group_ids[stmt_idx] = next_async_group_id;
+        emitted_group = true;
+      }
+      if (emitted_group) {
+        ++next_async_group_id;
+      }
+    }
     std::map<std::pair<int, int>, int> implicit_group_ids;
     for (int stmt_idx : stmt_indices_by_order) {
       const auto &pinfo = pipeline_stage_infos[stmt_idx];
-      if (!IsAsyncProducerCandidate(pinfo)) {
+      if (!IsAsyncProducerCandidate(pinfo) || async_group_ids[stmt_idx] != -1) {
         continue;
       }
       // Wait insertion currently handles synchronous consumers only. A copy
@@ -921,6 +1002,12 @@ public:
     annotations->Set(s_tir::attr::software_pipeline_async_stages,
                      Array<Integer>(async_stages));
     return true;
+  }
+
+  bool EmitImplicitAsyncAnnotations(
+      const std::vector<PipelineStageInfo> &pipeline_stage_infos,
+      Map<String, Any> *annotations) const {
+    return EmitAsyncAnnotations(pipeline_stage_infos, {}, annotations);
   }
 
   void MaybeAnnotateLegacyAsyncPipelineLoop(const Array<Stmt> &pipeline_stmts,
@@ -980,11 +1067,18 @@ public:
         ScalarUseDefCollector::Collect(block->body);
     pinfo.scalar_defs = std::move(scalar_defs);
     pinfo.scalar_uses = std::move(scalar_uses);
+    auto async_info = AnalyzeAsyncIntrinsics(block->body);
+    pinfo.cp_async_call_count = async_info.cp_async_call_count;
+    pinfo.cp_async_commit_count = async_info.cp_async_commit_count;
+    pinfo.cp_async_wait_count = async_info.cp_async_wait_count;
+    pinfo.cp_async_wait_min_inflight = async_info.cp_async_wait_min_inflight;
+    pinfo.cp_async_wait_has_dynamic = async_info.cp_async_wait_has_dynamic;
     pinfo.original_stmt_index = idx;
     pinfo.conditional_execution = MayBeConditionallyExecuted(block->body);
     bool pure_copy_stage =
         collector.GetGlobalCopyPattern() && IsPureCopyStmt(block->body);
     pinfo.copy_stage = pure_copy_stage;
+    pinfo.async_copy = pure_copy_stage;
     pinfo.tma_copy = pure_copy_stage && !pinfo.conditional_execution &&
                      collector.GetTmaCopyPattern();
     ClassifyCopyLikeStage(block->body, &pinfo);
@@ -996,6 +1090,569 @@ private:
   Target target_;
   bool use_async_copy_{};
   Map<Var, arith::IntSet> thread_domains_;
+};
+
+// Track explicit async-copy groups separately from generic copy scheduling.
+class ExplicitAsyncPipelinePlanner {
+  struct CPAsyncGroupInfo {
+    int anchor_cp_async_stmt = -1;
+    std::vector<int> cp_async_stmt_indices;
+    std::vector<int> commit_stmt_indices;
+    BufferSet written_buffers;
+    int last_use_stmt_index = -1;
+  };
+  struct WaitDependencyInfo {
+    int wait_stmt_index = -1;
+    std::vector<int> required_group_ids;
+  };
+
+public:
+  explicit ExplicitAsyncPipelinePlanner(std::vector<PipelineStageInfo> &infos)
+      : infos_(infos) {}
+
+  void Analyze() {
+    std::vector<int> committed_groups_in_order;
+
+    auto create_new_cp_async_group = [&]() -> int {
+      int group_id = static_cast<int>(groups_.size());
+      CPAsyncGroupInfo group;
+      groups_.push_back(std::move(group));
+      return group_id;
+    };
+
+    int open_cp_async_group = -1;
+    for (size_t i = 0; i < infos_.size(); ++i) {
+      auto &pinfo = infos_[i];
+      if (pinfo.HasCpAsyncCall()) {
+        if (open_cp_async_group == -1) {
+          open_cp_async_group = create_new_cp_async_group();
+        }
+        pinfo.cp_async_group = open_cp_async_group;
+        auto &group = groups_[open_cp_async_group];
+        group.cp_async_stmt_indices.push_back(static_cast<int>(i));
+        if (group.anchor_cp_async_stmt == -1) {
+          group.anchor_cp_async_stmt = static_cast<int>(i);
+        }
+        for (const auto &write : pinfo.writes) {
+          group.written_buffers.insert(write->buffer);
+        }
+      }
+      if (pinfo.HasCpAsyncCommit()) {
+        if (open_cp_async_group == -1) {
+          open_cp_async_group = create_new_cp_async_group();
+        }
+        pinfo.cp_async_group = open_cp_async_group;
+        groups_[open_cp_async_group].commit_stmt_indices.push_back(
+            static_cast<int>(i));
+        committed_groups_in_order.push_back(open_cp_async_group);
+        open_cp_async_group = -1;
+      }
+      if (pinfo.HasCpAsyncWait()) {
+        int committed_count =
+            static_cast<int>(committed_groups_in_order.size());
+        int retain_inflight = pinfo.cp_async_wait_has_dynamic
+                                  ? 0
+                                  : pinfo.cp_async_wait_min_inflight;
+        int required_count =
+            pinfo.cp_async_wait_has_dynamic
+                ? committed_count
+                : std::max(0, committed_count - retain_inflight);
+
+        WaitDependencyInfo wait_dep;
+        wait_dep.wait_stmt_index = static_cast<int>(i);
+        wait_dep.required_group_ids.assign(committed_groups_in_order.begin(),
+                                           committed_groups_in_order.begin() +
+                                               required_count);
+        waits_.push_back(std::move(wait_dep));
+      }
+    }
+
+    const int pipeline_stmt_count = static_cast<int>(infos_.size());
+    auto stmt_reads_buffer_set = [&](int stmt_idx,
+                                     const BufferSet &buffers) -> bool {
+      if (buffers.empty() || stmt_idx < 0 || stmt_idx >= pipeline_stmt_count) {
+        return false;
+      }
+      for (const BufferRegion &read : infos_[stmt_idx].reads) {
+        if (buffers.count(read->buffer)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    BufferSet async_written_buffers;
+    first_consumer_.assign(groups_.size(), std::numeric_limits<int>::max());
+    for (size_t group_id = 0; group_id < groups_.size(); ++group_id) {
+      const auto &group = groups_[group_id];
+      async_written_buffers.insert(group.written_buffers.begin(),
+                                   group.written_buffers.end());
+      for (int stmt_idx = 0; stmt_idx < pipeline_stmt_count; ++stmt_idx) {
+        if (infos_[stmt_idx].IsFirstStage()) {
+          continue;
+        }
+        if (stmt_reads_buffer_set(stmt_idx, group.written_buffers)) {
+          first_consumer_[group_id] = stmt_idx;
+          break;
+        }
+      }
+    }
+
+    int last_bound_consumer_stmt = -1;
+    for (auto &wait_dep : waits_) {
+      int wait_stmt_idx = wait_dep.wait_stmt_index;
+      if (wait_stmt_idx < 0 || wait_stmt_idx >= pipeline_stmt_count) {
+        continue;
+      }
+      const auto &wait_stmt_info = infos_[wait_stmt_idx];
+      if (!wait_stmt_info.HasCpAsyncWait() ||
+          wait_stmt_info.cp_async_wait_has_dynamic ||
+          wait_stmt_info.cp_async_wait_min_inflight != 0) {
+        continue;
+      }
+      if (wait_stmt_info.HasCpAsyncCall() ||
+          wait_stmt_info.HasCpAsyncCommit()) {
+        continue;
+      }
+
+      int search_start =
+          std::max(wait_stmt_idx + 1, last_bound_consumer_stmt + 1);
+      int consumer_stmt_idx = -1;
+      for (int stmt_idx = search_start; stmt_idx < pipeline_stmt_count;
+           ++stmt_idx) {
+        if (infos_[stmt_idx].IsFirstStage()) {
+          continue;
+        }
+        if (stmt_reads_buffer_set(stmt_idx, async_written_buffers)) {
+          consumer_stmt_idx = stmt_idx;
+          break;
+        }
+      }
+      if (consumer_stmt_idx < 0) {
+        continue;
+      }
+
+      std::vector<int> required_groups_for_consumer;
+      for (size_t group_id = 0; group_id < groups_.size(); ++group_id) {
+        if (stmt_reads_buffer_set(consumer_stmt_idx,
+                                  groups_[group_id].written_buffers)) {
+          required_groups_for_consumer.push_back(static_cast<int>(group_id));
+        }
+      }
+      if (required_groups_for_consumer.empty()) {
+        continue;
+      }
+
+      wait_dep.required_group_ids = std::move(required_groups_for_consumer);
+      last_bound_consumer_stmt = consumer_stmt_idx;
+    }
+
+    group_order_.reserve(groups_.size());
+    for (size_t group_id = 0; group_id < groups_.size(); ++group_id) {
+      group_order_.push_back(static_cast<int>(group_id));
+    }
+  }
+
+  void PropagateLastUse() {
+    for (auto &group : groups_) {
+      if (group.anchor_cp_async_stmt < 0) {
+        continue;
+      }
+      int group_last_use = -1;
+      int group_last_cp_async_stmt = group.anchor_cp_async_stmt;
+      for (int cp_async_stmt_idx : group.cp_async_stmt_indices) {
+        group_last_cp_async_stmt =
+            std::max(group_last_cp_async_stmt, cp_async_stmt_idx);
+        group_last_use = std::max(
+            group_last_use, infos_[cp_async_stmt_idx].last_use_stmt_index);
+      }
+      if (group_last_use < 0) {
+        group_last_use = group_last_cp_async_stmt;
+      }
+      group.last_use_stmt_index = group_last_use;
+      for (int cp_async_stmt_idx : group.cp_async_stmt_indices) {
+        infos_[cp_async_stmt_idx].last_use_stmt_index = group_last_use;
+      }
+      for (int commit_stmt_idx : group.commit_stmt_indices) {
+        auto &commit_info = infos_[commit_stmt_idx];
+        commit_info.last_use_stmt_index = group_last_use;
+        if (commit_info.HasCpAsyncCommit() && !commit_info.HasCpAsyncCall()) {
+          commit_info.cp_async_commit_stage = true;
+        }
+      }
+    }
+  }
+
+  void OrderGroups() {
+    std::stable_sort(group_order_.begin(), group_order_.end(),
+                     [&](int lhs_group, int rhs_group) {
+                       int lhs_last_use =
+                           groups_[lhs_group].last_use_stmt_index;
+                       int rhs_last_use =
+                           groups_[rhs_group].last_use_stmt_index;
+                       if (lhs_last_use != rhs_last_use) {
+                         return lhs_last_use < rhs_last_use;
+                       }
+                       int lhs_first_consumer = first_consumer_[lhs_group];
+                       int rhs_first_consumer = first_consumer_[rhs_group];
+                       if (lhs_first_consumer != rhs_first_consumer) {
+                         return lhs_first_consumer < rhs_first_consumer;
+                       }
+                       return groups_[lhs_group].anchor_cp_async_stmt <
+                              groups_[rhs_group].anchor_cp_async_stmt;
+                     });
+  }
+
+  void
+  FinalizeOrder(const std::unordered_map<const VarNode *, int> &scalar_defs) {
+    AlignCommits();
+    PlaceWaits();
+    OrderStatements(scalar_defs);
+  }
+
+  std::vector<std::vector<int>> Groups() const {
+    std::vector<std::vector<int>> result;
+    for (int id : group_order_)
+      result.push_back(groups_[id].cp_async_stmt_indices);
+    return result;
+  }
+
+private:
+  void AlignCommits() {
+    for (const auto &group : groups_) {
+      if (group.anchor_cp_async_stmt < 0) {
+        continue;
+      }
+      int anchor_stage = infos_[group.anchor_cp_async_stmt].stage;
+      for (int commit_stmt_idx : group.commit_stmt_indices) {
+        infos_[commit_stmt_idx].stage = anchor_stage;
+      }
+    }
+
+    for (const auto &group : groups_) {
+      if (group.anchor_cp_async_stmt < 0) {
+        continue;
+      }
+      int max_cp_async_order = -1;
+      int anchor_stage = infos_[group.anchor_cp_async_stmt].stage;
+      for (int cp_async_stmt_idx : group.cp_async_stmt_indices) {
+        if (infos_[cp_async_stmt_idx].stage == anchor_stage) {
+          max_cp_async_order =
+              std::max(max_cp_async_order, infos_[cp_async_stmt_idx].order);
+        }
+      }
+      for (int commit_stmt_idx : group.commit_stmt_indices) {
+        if (infos_[commit_stmt_idx].stage == anchor_stage) {
+          if (infos_[commit_stmt_idx].HasCpAsyncCall()) {
+            continue;
+          }
+          ICHECK_GT(infos_[commit_stmt_idx].order, max_cp_async_order)
+              << "Pipeline planning error: cp.async commit is scheduled before "
+                 "its cp.async calls. commit_stmt="
+              << commit_stmt_idx
+              << ", commit_order=" << infos_[commit_stmt_idx].order
+              << ", max_cp_async_order=" << max_cp_async_order
+              << ", stage=" << anchor_stage;
+        }
+      }
+    }
+  }
+
+  void PlaceWaits() {
+    auto get_cp_async_group_stage = [&](int group_id) -> int {
+      if (group_id < 0 || group_id >= static_cast<int>(groups_.size())) {
+        return 0;
+      }
+      const auto &group = groups_[group_id];
+      if (!group.commit_stmt_indices.empty()) {
+        return infos_[group.commit_stmt_indices.back()].stage;
+      }
+      if (group.anchor_cp_async_stmt >= 0) {
+        return infos_[group.anchor_cp_async_stmt].stage;
+      }
+      return 0;
+    };
+
+    for (const auto &wait_dep : waits_) {
+      if (wait_dep.wait_stmt_index < 0 ||
+          wait_dep.wait_stmt_index >= static_cast<int>(infos_.size())) {
+        continue;
+      }
+      const auto &wait_stmt_info = infos_[wait_dep.wait_stmt_index];
+      if (wait_stmt_info.HasCpAsyncCall() ||
+          wait_stmt_info.HasCpAsyncCommit()) {
+        continue;
+      }
+      if (wait_dep.required_group_ids.empty()) {
+        continue;
+      }
+
+      int required_stage = infos_[wait_dep.wait_stmt_index].stage;
+      BufferSet waited_buffers;
+      for (int group_id : wait_dep.required_group_ids) {
+        required_stage =
+            std::max(required_stage, get_cp_async_group_stage(group_id));
+        if (group_id >= 0 && group_id < static_cast<int>(groups_.size())) {
+          const auto &group = groups_[group_id];
+          waited_buffers.insert(group.written_buffers.begin(),
+                                group.written_buffers.end());
+        }
+      }
+
+      int dependent_consumer_stage = -1;
+      if (!waited_buffers.empty()) {
+        for (int stmt_idx = wait_dep.wait_stmt_index + 1;
+             stmt_idx < static_cast<int>(infos_.size()); ++stmt_idx) {
+          if (infos_[stmt_idx].IsFirstStage()) {
+            continue;
+          }
+          bool dependent_read = false;
+          for (const BufferRegion &read : infos_[stmt_idx].reads) {
+            if (waited_buffers.count(read->buffer)) {
+              dependent_read = true;
+              break;
+            }
+          }
+          if (dependent_read) {
+            dependent_consumer_stage = infos_[stmt_idx].stage;
+            break;
+          }
+        }
+      }
+
+      if (dependent_consumer_stage >= 0) {
+        ICHECK_GE(dependent_consumer_stage, required_stage)
+            << "Pipeline planning error: wait_group stage cannot be after its "
+               "dependent consumer stage. wait_stmt="
+            << wait_dep.wait_stmt_index << ", required_stage=" << required_stage
+            << ", consumer_stage=" << dependent_consumer_stage;
+        infos_[wait_dep.wait_stmt_index].stage = dependent_consumer_stage;
+      } else {
+        infos_[wait_dep.wait_stmt_index].stage = required_stage;
+      }
+    }
+  }
+
+  void
+  OrderStatements(const std::unordered_map<const VarNode *, int> &scalar_defs) {
+    int n = static_cast<int>(infos_.size());
+    std::vector<int> order_rank(n, 0);
+    for (int i = 0; i < n; ++i) {
+      order_rank[i] = infos_[i].order;
+    }
+
+    std::vector<std::unordered_set<int>> edges(n);
+    std::vector<int> indeg(n, 0);
+
+    auto add_edge = [&](int u, int v) {
+      if (u < 0 || v < 0 || u >= n || v >= n || u == v) {
+        return;
+      }
+      if (edges[u].insert(v).second) {
+        indeg[v] += 1;
+      }
+    };
+
+    {
+      const auto &scalar_def_to_stmt = scalar_defs;
+      for (int consumer_idx = 0; consumer_idx < n; ++consumer_idx) {
+        const auto &consumer = infos_[consumer_idx];
+        for (const VarNode *var : consumer.scalar_uses) {
+          auto it = scalar_def_to_stmt.find(var);
+          if (it == scalar_def_to_stmt.end() || it->second == consumer_idx) {
+            continue;
+          }
+          int producer_idx = it->second;
+          if (infos_[producer_idx].stage == consumer.stage) {
+            add_edge(producer_idx, consumer_idx);
+          }
+        }
+      }
+    }
+
+    auto group_schedule_key = [&](const CPAsyncGroupInfo &group) {
+      int key = std::numeric_limits<int>::max();
+      for (int cp_stmt_idx : group.cp_async_stmt_indices) {
+        key = std::min(key, infos_[cp_stmt_idx].order);
+      }
+      for (int commit_stmt_idx : group.commit_stmt_indices) {
+        key = std::min(key, infos_[commit_stmt_idx].order);
+      }
+      if (key == std::numeric_limits<int>::max()) {
+        key = group.anchor_cp_async_stmt;
+      }
+      return key;
+    };
+
+    std::vector<int> ordered_cp_async_groups;
+    ordered_cp_async_groups.reserve(groups_.size());
+    for (size_t group_id = 0; group_id < groups_.size(); ++group_id) {
+      ordered_cp_async_groups.push_back(static_cast<int>(group_id));
+    }
+    std::stable_sort(ordered_cp_async_groups.begin(),
+                     ordered_cp_async_groups.end(),
+                     [&](int lhs_group, int rhs_group) {
+                       int lhs_key = group_schedule_key(groups_[lhs_group]);
+                       int rhs_key = group_schedule_key(groups_[rhs_group]);
+                       if (lhs_key != rhs_key) {
+                         return lhs_key < rhs_key;
+                       }
+                       return groups_[lhs_group].anchor_cp_async_stmt <
+                              groups_[rhs_group].anchor_cp_async_stmt;
+                     });
+
+    for (size_t g = 0; g < groups_.size(); ++g) {
+      const auto &group = groups_[g];
+      for (int cp_stmt_idx : group.cp_async_stmt_indices) {
+        for (int commit_stmt_idx : group.commit_stmt_indices) {
+          if (infos_[cp_stmt_idx].stage == infos_[commit_stmt_idx].stage) {
+            add_edge(cp_stmt_idx, commit_stmt_idx);
+          }
+        }
+      }
+    }
+    for (size_t i = 0; i + 1 < ordered_cp_async_groups.size(); ++i) {
+      const auto &group = groups_[ordered_cp_async_groups[i]];
+      if (group.commit_stmt_indices.empty()) {
+        continue;
+      }
+      const auto &next_group = groups_[ordered_cp_async_groups[i + 1]];
+      for (int commit_stmt_idx : group.commit_stmt_indices) {
+        for (int next_cp_stmt_idx : next_group.cp_async_stmt_indices) {
+          if (infos_[commit_stmt_idx].stage ==
+              infos_[next_cp_stmt_idx].stage) {
+            add_edge(commit_stmt_idx, next_cp_stmt_idx);
+          }
+        }
+      }
+    }
+
+    for (const auto &wait_dep : waits_) {
+      int wait_stmt_idx = wait_dep.wait_stmt_index;
+      if (wait_stmt_idx < 0 || wait_stmt_idx >= n) {
+        continue;
+      }
+
+      const auto &wait_stmt_info = infos_[wait_stmt_idx];
+      if (wait_stmt_info.HasCpAsyncCall() ||
+          wait_stmt_info.HasCpAsyncCommit()) {
+        continue;
+      }
+
+      BufferSet waited_buffers;
+      for (int group_id : wait_dep.required_group_ids) {
+        if (group_id < 0 || group_id >= static_cast<int>(groups_.size())) {
+          continue;
+        }
+        const auto &group = groups_[group_id];
+        waited_buffers.insert(group.written_buffers.begin(),
+                              group.written_buffers.end());
+
+        for (int commit_stmt_idx : group.commit_stmt_indices) {
+          if (infos_[commit_stmt_idx].stage == wait_stmt_info.stage) {
+            add_edge(commit_stmt_idx, wait_stmt_idx);
+          }
+        }
+      }
+
+      if (waited_buffers.empty()) {
+        continue;
+      }
+
+      int first_dependent_consumer_idx = -1;
+      for (int consumer_stmt_idx = wait_stmt_idx + 1; consumer_stmt_idx < n;
+           ++consumer_stmt_idx) {
+        if (infos_[consumer_stmt_idx].stage != wait_stmt_info.stage) {
+          continue;
+        }
+        bool dependent_read = false;
+        for (const BufferRegion &read : infos_[consumer_stmt_idx].reads) {
+          if (waited_buffers.count(read->buffer)) {
+            dependent_read = true;
+            break;
+          }
+        }
+        if (dependent_read) {
+          if (first_dependent_consumer_idx == -1) {
+            first_dependent_consumer_idx = consumer_stmt_idx;
+          }
+          add_edge(wait_stmt_idx, consumer_stmt_idx);
+        }
+      }
+
+      if (first_dependent_consumer_idx != -1) {
+        for (int stmt_idx = wait_stmt_idx + 1;
+             stmt_idx < first_dependent_consumer_idx; ++stmt_idx) {
+          const auto &mid_stmt_info = infos_[stmt_idx];
+          if (mid_stmt_info.stage != wait_stmt_info.stage) {
+            continue;
+          }
+          if (mid_stmt_info.reads.empty() && mid_stmt_info.writes.empty()) {
+            break;
+          }
+          if (mid_stmt_info.HasCpAsyncCall() ||
+              mid_stmt_info.HasCpAsyncCommit() ||
+              mid_stmt_info.HasCpAsyncWait()) {
+            break;
+          }
+          bool touches_waited_buffers = false;
+          for (const BufferRegion &read : mid_stmt_info.reads) {
+            if (waited_buffers.count(read->buffer)) {
+              touches_waited_buffers = true;
+              break;
+            }
+          }
+          if (!touches_waited_buffers) {
+            for (const BufferRegion &write : mid_stmt_info.writes) {
+              if (waited_buffers.count(write->buffer)) {
+                touches_waited_buffers = true;
+                break;
+              }
+            }
+          }
+          if (!touches_waited_buffers) {
+            add_edge(stmt_idx, wait_stmt_idx);
+          }
+        }
+      }
+    }
+
+    using Item = std::pair<int, int>;
+    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> ready;
+    for (int i = 0; i < n; ++i) {
+      if (indeg[i] == 0) {
+        ready.push({order_rank[i], i});
+      }
+    }
+
+    std::vector<int> topo_order;
+    topo_order.reserve(n);
+    while (!ready.empty()) {
+      auto [rank, u] = ready.top();
+      ready.pop();
+      topo_order.push_back(u);
+      for (int v : edges[u]) {
+        indeg[v] -= 1;
+        if (indeg[v] == 0) {
+          ready.push({order_rank[v], v});
+        }
+      }
+    }
+
+    ICHECK_EQ(static_cast<int>(topo_order.size()), n)
+        << "Pipeline planning error: cycle detected while enforcing cp.async "
+           "ordering constraints.";
+
+    for (int new_order = 0; new_order < n; ++new_order) {
+      infos_[topo_order[new_order]].order = new_order;
+    }
+  }
+
+  std::vector<PipelineStageInfo> &infos_;
+  std::vector<CPAsyncGroupInfo> groups_;
+  std::vector<WaitDependencyInfo> waits_;
+  std::vector<int> group_order_;
+  std::vector<int> first_consumer_;
 };
 
 class PipelinePlanner : public StmtExprMutator {
@@ -1054,6 +1711,14 @@ private:
 
   PipelineStageInfo MakePipelineStageInfo(Stmt stmt, int idx) {
     return MakeStageAnalyzer().MakePipelineStageInfo(std::move(stmt), idx);
+  }
+
+  void EmitAsyncAnnotations(
+      const std::vector<PipelineStageInfo> &pipeline_stage_infos,
+      const std::vector<std::vector<int>> &explicit_async_groups,
+      Map<String, Any> *annotations) const {
+    MakeStageAnalyzer().EmitAsyncAnnotations(
+        pipeline_stage_infos, explicit_async_groups, annotations);
   }
 
   using ScheduledStmtAnalysis =
@@ -1183,10 +1848,14 @@ private:
       pipeline_stage_infos.push_back(std::move(pinfo));
     }
 
+    ExplicitAsyncPipelinePlanner explicit_async(pipeline_stage_infos);
+    explicit_async.Analyze();
+
     // Determine each real copy's scheduling anchor before extending the
     // producer group. Non-copy producers inherit this anchor rather than
     // replacing it with their direct consumer.
     AnalyzeCopyLastUse(&pipeline_stage_infos);
+    explicit_async.PropagateLastUse();
 
     // Follow scalar use-def and buffer RAW edges in one backward worklist.
     // This reaches mixed chains such as buffer store -> Bind -> copy and keeps
@@ -1196,6 +1865,8 @@ private:
       sequential.CopyOnWrite()->annotations.erase("num_stages");
       return StmtExprMutator::VisitStmt_(sequential.get());
     }
+
+    explicit_async.OrderGroups();
 
     // Making stages and orders
     int order_idx = 0;
@@ -1256,10 +1927,14 @@ private:
       for (auto &pinfo : pipeline_stage_infos) { // move copy to the beginning
         pinfo.order =
             (pinfo.order + copy_stage_at_end) % pipeline_stage_infos.size();
-        if (!pinfo.IsCopyStage() && !pinfo.IsProducerForCopy())
+        if (!pinfo.IsCopyStage() && !pinfo.IsProducerForCopy() &&
+            !pinfo.IsCpAsyncCommitStage())
           pinfo.stage--;
       }
     }
+
+    explicit_async.FinalizeOrder(
+        MakeStageAnalyzer().BuildScalarDefMap(pipeline_stage_infos));
 
     ValidateScalarDependencies(pipeline_stage_infos);
 
@@ -1312,7 +1987,8 @@ private:
       }
     }
 
-    EmitImplicitAsyncAnnotations(pipeline_stage_infos, &annotations);
+    EmitAsyncAnnotations(pipeline_stage_infos, explicit_async.Groups(),
+                         &annotations);
 
     // Reconstruct the loop body with the flattened SeqStmt so that
     // InjectSoftwarePipeline sees the correct number of pipeline stages.

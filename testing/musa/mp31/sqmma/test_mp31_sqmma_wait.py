@@ -16,6 +16,88 @@ _TARGET = {"kind": "musa", "arch": "mp_31"}
 _WAIT = "tl::wait_sqmma<0>();"
 
 
+@tilelang.jit(target=_TARGET, execution_backend="tvm_ffi")
+def _stage_three_sqmma(A, B, block_M, block_N, block_K, num_warp=4, dtype="float16", accum_dtype="float32"):
+    M, N, K = T.const("M N K")
+    A: T.Tensor[[M, K], dtype]
+    B: T.Tensor[[K, N], dtype]
+    C = T.empty((M, N), dtype)
+    threads = num_warp * 32
+
+    with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads) as (
+        bx,
+        by,
+    ):
+        a_shared = T.alloc_shared((block_M, block_K), dtype)
+        b_shared = T.alloc_shared((block_K, block_N), dtype)
+        c_local = T.alloc_fragment((block_M, block_N), accum_dtype)
+
+        T.clear(c_local)
+        for k in T.Pipelined(T.ceildiv(K, block_K), num_stages=3):
+            T.copy(A[by * block_M, k * block_K], a_shared)
+            T.copy(B[k * block_K, bx * block_N], b_shared)
+            T.sqmma_gemm(a_shared, b_shared, c_local)
+            T.wait_sqmma()
+        T.copy(c_local, C[by * block_M, bx * block_N])
+
+    return C
+
+
+@tilelang.jit(target=_TARGET, execution_backend="tvm_ffi")
+def _stage_three_sqmma_independent(A, B, block_M, block_N, block_K, num_warp=4, dtype="float16", accum_dtype="float32"):
+    M, N, K = T.const("M N K")
+    A: T.Tensor[[M, K], dtype]
+    B: T.Tensor[[K, N], dtype]
+    C = T.empty((M, N), dtype)
+    D = T.empty((M,), accum_dtype)
+    threads = num_warp * 32
+
+    with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads) as (
+        bx,
+        by,
+    ):
+        a_shared = T.alloc_shared((block_M, block_K), dtype)
+        b_shared = T.alloc_shared((block_K, block_N), dtype)
+        c_local = T.alloc_fragment((block_M, block_N), accum_dtype)
+        d_local = T.alloc_fragment((block_M,), accum_dtype)
+
+        T.clear(c_local)
+        T.clear(d_local)
+        for k in T.Pipelined(T.ceildiv(K, block_K), num_stages=3):
+            T.copy(A[by * block_M, k * block_K], a_shared)
+            T.copy(B[k * block_K, bx * block_N], b_shared)
+            T.sqmma_gemm(a_shared, b_shared, c_local)
+            for i in T.Parallel(block_M):
+                d_local[i] += T.cast(A[by * block_M + i, k * block_K], accum_dtype)
+            T.wait_sqmma()
+
+        T.copy(c_local, C[by * block_M, bx * block_N])
+        if bx == 0:
+            T.copy(d_local, D[by * block_M])
+
+    return C, D
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("independent", [False, True])
+def test_sqmma_deferred_wait_stage_three_contract(independent):
+    factory = _stage_three_sqmma_independent if independent else _stage_three_sqmma
+    kernel = factory.compile(M=256, N=256, K=256, block_M=128, block_N=128, block_K=64)
+    source = kernel.get_kernel_source()
+    assert "tl::sqmma::f32, -1>" in source
+    assert source.count(_WAIT) == source.count("tl::sqmma_ss<")
+    a, b = [torch.randn((256, 256), dtype=torch.float16, device="musa") for _ in range(2)]
+    result = kernel(a, b)
+    expected = (a.float() @ b.float()).half().cpu()
+    if independent:
+        c, d = result
+        expected_d = sum(a[:, k].float().cpu() for k in range(0, 256, 64))
+        torch.testing.assert_close(d.cpu(), expected_d, rtol=1e-2, atol=1e-2)
+    else:
+        c = result
+    torch.testing.assert_close(c.cpu(), expected, rtol=1e-2, atol=1e-2)
+
+
 def _compile(func):
     return tilelang.compile(func, target=_TARGET, execution_backend="tvm_ffi", out_idx=[2])
 

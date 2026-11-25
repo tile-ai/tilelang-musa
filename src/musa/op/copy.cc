@@ -967,6 +967,13 @@ Stmt LowerTmaLoad(const CopyNode &op, const LowerArgs &args,
   Stmt arrive = Evaluate(
       Call(DataType::Handle(), builtin::ptx_arrive_barrier(), {barrier}));
   if (IsExplicitTmaCopy(op)) {
+    // Internal WS/prelude annotation: publish the stage from the same leader
+    // that issued its expect_tx and TME loads. Public tma_copy does not arrive.
+    if (auto emit_arrive = op.annotations.Get("emit_arrive")) {
+      if (is_one(Downcast<PrimExpr>(emit_arrive.value()))) {
+        load = SeqStmt({load, arrive});
+      }
+    }
     return IfThenElse(leader, load);
   }
   Stmt issue = IfThenElse(leader, SeqStmt({load, arrive}));
@@ -1619,6 +1626,13 @@ namespace {
 
 bool MatchMUSACopyTarget(Target target) { return TargetIsMUSA(target); }
 
+bool CanPipelineMUSACopyAsAsync(const CopyNode &op, Target target) {
+  musa::CopyAnalysisContext ctx{target, nullptr, nullptr, false};
+  const auto selection = musa::SelectCopyInstForLowering(op, ctx);
+  return (selection.supported && musa::CopyInstIsAsync(selection.inst)) ||
+         musa::IsPipelineManagedAsyncCopy(op, target);
+}
+
 bool RegisterMUSACopy() {
   RegisterCopyImpl(CopyImpl{
       "musa.Copy",
@@ -1626,6 +1640,7 @@ bool RegisterMUSACopy() {
       100,
       musa::Copy::InferLayout,
       musa::Copy::Lower,
+      CanPipelineMUSACopyAsAsync,
   });
   return true;
 }
