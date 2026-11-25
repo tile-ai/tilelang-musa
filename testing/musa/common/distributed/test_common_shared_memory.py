@@ -9,9 +9,36 @@ import weakref
 
 import pytest
 import torch
+import tvm_ffi
 
 import tilelang.testing
 from tilelang.musa.distributed import shared_memory as memory
+
+
+@tilelang.testing.requires_musa
+def test_optional_transport_entry_points_are_registered():
+    for name in ("supports_vmm_fabric", "supports_multicast", "vmm_malloc", "vmm_free", "close_vmm_handle", "close_ipc_handle"):
+        assert tvm_ffi.get_global_func("tl.musa.shared_memory." + name, allow_missing=True) is not None
+
+
+@tilelang.testing.requires_musa
+def test_unverified_fabric_abi_is_rejected_before_driver_calls():
+    verified = tvm_ffi.get_global_func("tl.musa.shared_memory.fabric_handle_abi_verified")()
+    assert isinstance(verified, bool)
+    if verified:
+        # Supported SDKs must retain argument validation rather than disabling
+        # fabric unconditionally. The full round trip is tested separately.
+        with pytest.raises((RuntimeError, ValueError), match="not an open MUSA VMM mapping"):
+            memory._create_vmm_handle(1)
+        return
+    assert memory._supports_vmm_fabric() is False
+    for operation in (
+        lambda: memory._create_vmm_handle(1),
+        lambda: memory._open_vmm_handle(b""),
+        lambda: memory._open_vmm_handles_contiguous(1, b""),
+    ):
+        with pytest.raises(RuntimeError, match="MUSA fabric handle ABI is unverified"):
+            operation()
 
 
 @tilelang.testing.requires_musa
@@ -49,7 +76,9 @@ def test_transport_capabilities_and_optional_vmm():
 
 
 @tilelang.testing.requires_musa
-@pytest.mark.parametrize("operation", [memory._vmm_free, memory._close_ipc_handle, memory._close_vmm_handles_contiguous])
+@pytest.mark.parametrize(
+    "operation", [memory._vmm_free, memory._close_ipc_handle, memory._close_vmm_handle, memory._close_vmm_handles_contiguous]
+)
 def test_unknown_mapping_cannot_be_closed(operation):
     with pytest.raises((RuntimeError, ValueError)):
         operation(1)
@@ -155,6 +184,10 @@ def _ipc_worker(rank, rendezvous, dtype, table_mode, vmm=False):
     from datetime import timedelta
     import torch.distributed as dist
 
+    repo = Path(__file__).resolve().parents[4]
+    assert Path(tilelang.__file__).resolve().is_relative_to(repo)
+    assert Path(tilelang.tvm.__file__).resolve().is_relative_to(repo / "3rdparty/tvm")
+    assert Path(tilelang._LIB._name).resolve().is_relative_to(repo)
     torch.musa.set_device(rank)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
     pointer = owner_pointer = None
@@ -268,7 +301,15 @@ def test_transport_without_visible_gpu_is_call_time_safe():
     script = """
 import sys
 sys.meta_path = [f for f in sys.meta_path if type(f).__name__ != 'ScikitBuildRedirectingFinder']
+from pathlib import Path
+import tilelang
+import tvm_ffi
 from tilelang.musa.distributed import shared_memory as memory
+repo = Path.cwd()
+assert Path(tilelang.__file__).resolve().is_relative_to(repo)
+assert Path(tilelang._LIB._name).resolve().is_relative_to(repo)
+for name in ('supports_vmm_fabric', 'supports_multicast', 'vmm_malloc', 'vmm_free', 'close_ipc_handle', 'close_vmm_handle'):
+    assert tvm_ffi.get_global_func('tl.musa.shared_memory.' + name, allow_missing=True) is not None
 assert isinstance(memory._supports_vmm_fabric(), bool)
 assert memory._supports_multicast() is False
 try:

@@ -21,17 +21,21 @@ class Tensor:
 
 
 @tilelang.testing.requires_musa
-def test_native_dlpack_device_result_is_preserved():
-    assert get_musa_dlpack_device(Tensor(result=(12, 3))) == (12, 3)
+@pytest.mark.parametrize("index", [3, 5])
+def test_native_dlpack_device_result_is_preserved(index):
+    assert get_musa_dlpack_device(Tensor(index=index, result=(12, index))) == (12, index)
     assert get_musa_dlpack_device(Tensor(device_type="cpu", result=(1, 0))) == (1, 0)
 
 
 @tilelang.testing.requires_musa
 @pytest.mark.parametrize("error", [AttributeError("missing dlpack"), ValueError("unknown device")])
-def test_missing_musa_query_has_narrow_fallback(error):
-    assert get_musa_dlpack_device(Tensor(error=error)) == (MUSA_DLPACK_DEVICE_TYPE, 3)
+@pytest.mark.parametrize("index", [3, 5])
+def test_missing_musa_query_has_narrow_fallback(error, index):
+    assert get_musa_dlpack_device(Tensor(index=index, error=error)) == (MUSA_DLPACK_DEVICE_TYPE, index)
     with pytest.raises(type(error)):
         get_musa_dlpack_device(Tensor(device_type="cpu", error=error))
+    with pytest.raises(ValueError, match="Unknown device type cpu"):
+        get_musa_dlpack_device(Tensor(device_type="cpu", index=0, error=ValueError("Unknown device type cpu")))
 
 
 @tilelang.testing.requires_musa

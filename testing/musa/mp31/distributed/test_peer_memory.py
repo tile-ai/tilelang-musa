@@ -14,6 +14,85 @@ import tilelang.testing
 from tvm import tirx
 
 
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_peer_ldg128_streaming_stg128_codegen():
+    """Peer-qualified LSU128 intrinsics preserve values and cache hints."""
+
+    @tilelang.jit
+    def peer_lsu128_kernel(X, Y):
+        N = T.const("N")
+        X: T.Tensor[[N], T.float32]
+        Y: T.Tensor[[N], T.float32]
+
+        with T.Kernel(N // 4, threads=32) as pid:
+            value = T.ldg128_peer(X[pid * 4 : pid * 4 + 4])
+            T.stg128_peer(Y[pid * 4 : pid * 4 + 4], value)
+
+    X = torch.randn(128, dtype=torch.float32, device="musa")
+    Y = torch.empty_like(X)
+    peer_lsu128_kernel(X, Y)
+    source = peer_lsu128_kernel.get_kernel_source(N=128)
+    assert "tl::load_global_128_peer(" in source
+    assert "tl::store_global_128_peer(" in source
+    torch.testing.assert_close(Y, X, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_peer_warp_reduce128_codegen_and_values():
+    """Eight lane-group loads reduce to one exact BF16 vector per stripe."""
+
+    @tilelang.jit
+    def peer_warp_reduce_kernel(A0, A1, A2, A3, A4, A5, A6, A7, Y):
+        N = T.const("N")
+        A0: T.Tensor[[N], T.bfloat16]
+        A1: T.Tensor[[N], T.bfloat16]
+        A2: T.Tensor[[N], T.bfloat16]
+        A3: T.Tensor[[N], T.bfloat16]
+        A4: T.Tensor[[N], T.bfloat16]
+        A5: T.Tensor[[N], T.bfloat16]
+        A6: T.Tensor[[N], T.bfloat16]
+        A7: T.Tensor[[N], T.bfloat16]
+        Y: T.Tensor[[N], T.bfloat16]
+
+        with T.Kernel(1, threads=1024):
+            scratch = T.alloc_shared((32 * 8 * 8,), "float32")
+            thread = T.get_thread_binding()
+            warp = thread // 32
+            lane = thread % 32
+            peer = (warp % 2) * 4 + lane // 8
+            vector = (warp // 2) * 8 + lane % 8
+            index = vector * 8
+            packed = T.alloc_var("uint32x4")
+            packed = T.Broadcast(T.uint32(0), 4)
+            if peer == 0:
+                packed = T.ldg128_peer(A0[index : index + 8])
+            if peer == 1:
+                packed = T.ldg128_peer(A1[index : index + 8])
+            if peer == 2:
+                packed = T.ldg128_peer(A2[index : index + 8])
+            if peer == 3:
+                packed = T.ldg128_peer(A3[index : index + 8])
+            if peer == 4:
+                packed = T.ldg128_peer(A4[index : index + 8])
+            if peer == 5:
+                packed = T.ldg128_peer(A5[index : index + 8])
+            if peer == 6:
+                packed = T.ldg128_peer(A6[index : index + 8])
+            if peer == 7:
+                packed = T.ldg128_peer(A7[index : index + 8])
+            reduced = T.peer_warp_reduce128(packed, scratch, "bfloat16")
+            if warp % 2 == 0 and lane < 8:
+                T.stg128(Y[index : index + 8], reduced)
+
+    inputs = [torch.full((1024,), rank + 1, dtype=torch.bfloat16, device="musa") for rank in range(8)]
+    output = torch.full((1024,), -1, dtype=torch.bfloat16, device="musa")
+    peer_warp_reduce_kernel(*inputs, output)
+    source = peer_warp_reduce_kernel.get_kernel_source(N=1024)
+    assert "tl::peer_warp_reduce128<mt_bfloat16, 8>" in source
+    assert "tl::load_global_128_peer(" in source
+    torch.testing.assert_close(output, torch.full_like(output, 36), atol=0, rtol=0)
+
+
 def _copy_kernel(dtype, size=512, release=False):
     lanes = 16 // torch.empty((), dtype=getattr(torch, dtype)).element_size()
 

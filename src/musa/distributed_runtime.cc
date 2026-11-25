@@ -120,6 +120,29 @@ void SetCurrentDeviceAccess(MUdeviceptr ptr, size_t size) {
 constexpr size_t kVmmHandleSize = sizeof(uint64_t) + sizeof(MUmemFabricHandle);
 constexpr size_t kIpcHandleSize = sizeof(uint64_t) * 2 + MUSA_IPC_HANDLE_SIZE;
 
+bool FabricHandleAbiVerified() {
+  // Some SDK headers incorrectly size this structure with MU_IPC_HANDLE_SIZE
+  // (64 bytes), while the driver exports a 128-byte fabric handle. Exceptions
+  // cannot recover from that overwrite. Require the dedicated SDK declaration
+  // before passing a fabric handle to the driver; do not guess its wire size.
+#ifdef MU_FABRIC_HANDLE_SIZE
+  return MU_FABRIC_HANDLE_SIZE > 0 &&
+         sizeof(MUmemFabricHandle) == MU_FABRIC_HANDLE_SIZE;
+#else
+  return false;
+#endif
+}
+
+void CheckFabricHandleAbi() {
+  if (!FabricHandleAbiVerified()) {
+    throw std::runtime_error(
+        "MUSA fabric handle ABI is unverified: SDK must define "
+        "MU_FABRIC_HANDLE_SIZE matching sizeof(MUmemFabricHandle); "
+        "install matching MUSA SDK headers and driver, then rebuild TileLang. "
+        "Ordinary IPC and local VMM allocation do not require fabric export.");
+  }
+}
+
 struct VmmMapping {
   size_t size;
   MUmemGenericAllocationHandle handle;
@@ -237,6 +260,7 @@ void VmmFree(int64_t ptr_value) {
 }
 
 ffi::Bytes CreateVmmHandle(int64_t ptr_value) {
+  CheckFabricHandleAbi();
   const uintptr_t address = CheckedAddress(ptr_value, "ptr");
   VmmMapping mapping{};
   {
@@ -260,6 +284,7 @@ ffi::Bytes CreateVmmHandle(int64_t ptr_value) {
 }
 
 int64_t OpenVmmHandle(ffi::Bytes packed) {
+  CheckFabricHandleAbi();
   CheckExactBytes(packed, kVmmHandleSize, "handle_bytes");
   uint64_t size64 = 0;
   MUmemFabricHandle fabric{};
@@ -309,6 +334,7 @@ int64_t OpenVmmHandle(ffi::Bytes packed) {
 }
 
 int64_t OpenVmmHandlesContiguous(int64_t count_value, ffi::Bytes packed) {
+  CheckFabricHandleAbi();
   if (count_value <= 0) {
     throw std::invalid_argument("count must be positive");
   }
@@ -557,6 +583,9 @@ void SyncHandles(int64_t rank, int64_t count, int64_t table_address,
 }
 
 bool SupportsVmmFabric() {
+  if (!FabricHandleAbiVerified()) {
+    return false;
+  }
   try {
     // Some MUSA driver releases report the fabric attribute as false while
     // export/import is functional.  Use the real round trip as the capability
@@ -616,6 +645,8 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 
   refl::GlobalDef().def("tl.musa.shared_memory.supports_vmm_fabric",
                         SupportsVmmFabric);
+  refl::GlobalDef().def("tl.musa.shared_memory.fabric_handle_abi_verified",
+                        FabricHandleAbiVerified);
   refl::GlobalDef().def("tl.musa.shared_memory.supports_multicast",
                         []() { return false; });
 }
