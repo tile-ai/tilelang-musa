@@ -25,12 +25,25 @@ def _tvm_device(device_id: int):
     return tvm.musa(device_id)
 
 
+def _benchmark(*args, **kwargs):
+    from .profiler import do_bench
+
+    return do_bench(*args, **kwargs)
+
+
+def _synchronize():
+    torch.musa.synchronize()
+
+
 register_runtime_device(
     RuntimeDevice(
         target_kind="musa",
         current_device=_current_device,
         device_guard=_device_guard,
         tvm_device=_tvm_device,
+        is_available=torch.musa.is_available,
+        synchronize=_synchronize,
+        benchmark=_benchmark,
     ),
     override=True,
 )

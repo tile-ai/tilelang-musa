@@ -96,6 +96,73 @@ __device__ __forceinline__ int musa_test_device_flag_value() {
 
 @tilelang.testing.requires_musa
 @pytest.mark.parametrize("backend", ["tvm_ffi", "cython"])
+def test_profiler_uses_backend_supply_sync_and_timing(backend):
+    @T.prim_func
+    def program(A: T.Tensor((256,), T.float32), B: T.Tensor((256,), T.float32)):
+        with T.Kernel(1, threads=128):
+            for i in T.Parallel(256):
+                B[i] = A[i] + 1
+
+    kernel = tilelang.compile(program, target="musa", out_idx=[1], execution_backend=backend)
+    profiler = kernel.get_profiler()
+    inputs = profiler._get_inputs()
+    assert inputs[0].device == torch.device("musa", torch.musa.current_device())
+    profiler.assert_allclose(lambda a: a + 1, input_tensors=inputs, rtol=0, atol=0)
+    profiler.manual_assert_close(
+        lambda a: a + 1,
+        input_tensors=inputs,
+        manual_check_prog=lambda result, reference: torch.testing.assert_close(result[0], reference[0], rtol=0, atol=0),
+    )
+    before = torch.musa.current_device()
+    assert profiler.do_bench(input_tensors=inputs, device=0, n_warmup=1, n_repeat=3) > 0
+    assert torch.musa.current_device() == before
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("backend", ["event", "wall"])
+@pytest.mark.parametrize("quantiles", [None, [], [0.5], [0.25, 0.75]])
+def test_public_do_bench_dispatches_registered_musa(backend, quantiles):
+    from tilelang.profiler import do_bench
+
+    a = torch.ones(128, device="musa")
+    before = torch.musa.current_device()
+    result = do_bench(lambda: a.add_(1), device=a.device, backend=backend, _n_warmup=1, _n_repeat=3, cache_size=1, quantiles=quantiles)
+    values = result if isinstance(result, list) else [result]
+    assert len(values) == (len(quantiles) if quantiles is not None else 1)
+    assert all(value > 0 for value in values)
+    assert values == sorted(values)
+    assert torch.musa.current_device() == before
+
+
+@tilelang.testing.requires_musa
+def test_public_do_bench_uses_current_musa_device():
+    from tilelang.profiler import do_bench
+
+    a = torch.ones(128, device="musa")
+    assert do_bench(lambda: a.add_(1), _n_warmup=1, _n_repeat=2, cache_size=1) > 0
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"backend": "cudagraph"}, "not supported on MUSA"),
+        ({"warmup": float("nan")}, "finite"),
+        ({"rep": -1}, "non-negative"),
+        ({"_n_repeat": -1}, "non-negative"),
+        ({"quantiles": [1.1]}, "quantiles"),
+        ({"cache_size": -1}, "cache_size"),
+    ],
+)
+def test_musa_timing_rejects_invalid_options(options, message):
+    from tilelang.musa.profiler import do_bench
+
+    with pytest.raises(ValueError, match=message):
+        do_bench(lambda: None, **options)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("backend", ["tvm_ffi", "cython"])
 def test_dynamic_shared_bytes_vary_across_calls(backend):
     length = T.dynamic("length")
 

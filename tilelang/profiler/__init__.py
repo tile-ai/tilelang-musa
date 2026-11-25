@@ -1,9 +1,10 @@
 """The profiler and convert to torch utils"""
 
 from __future__ import annotations
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 from collections.abc import Callable
 from functools import partial
+from contextlib import nullcontext
 import torch
 from dataclasses import dataclass
 from tilelang.utils.tensor import (
@@ -14,6 +15,7 @@ from tilelang.utils.tensor import (
 )
 from tilelang.engine.param import KernelParam
 from tilelang.jit.adapter import BaseKernelAdapter
+from tilelang.backend.runtime_device import RuntimeDevice
 from tilelang.profiler.bench import do_bench
 from tilelang.utils.device import device_synchronize
 from tvm import tirx
@@ -56,11 +58,24 @@ class Profiler:
     result_idx: int | list[int] | None
     supply_type: TensorSupplyType
     adapter: BaseKernelAdapter | None = None
+    _runtime_device: ClassVar[RuntimeDevice | None] = None
 
     def __post_init__(self):
         """Initialize tensor supply after dataclass initialization"""
         self.result_idx = self._legalize_result_idx(self.result_idx)
         self.supply = get_tensor_supply(self.supply_type)
+
+    def with_runtime_device(self, runtime_device: RuntimeDevice | None) -> Profiler:
+        self._runtime_device = runtime_device
+        if runtime_device is not None:
+            self.supply = get_tensor_supply(self.supply_type, device_provider=runtime_device.current_device)
+        else:
+            self.supply = get_tensor_supply(self.supply_type)
+        return self
+
+    def _synchronize(self):
+        synchronize = self._runtime_device.synchronize if self._runtime_device else None
+        (synchronize or torch.cuda.synchronize)()
 
     def _legalize_result_idx(self, result_idx: int | list[int] | None = None) -> list[int]:
         params = self.params
@@ -147,9 +162,14 @@ class Profiler:
         """
         ins = self._get_inputs() if input_tensors is None else input_tensors
         ref_outs = reference_program(*ins)
-        _synchronize_tensor_devices(ins, ref_outs)
-        lib_outs = self.func(*ins)
-        _synchronize_tensor_devices(ins, lib_outs)
+        if self._runtime_device is not None:
+            self._synchronize()
+            lib_outs = self.func(*ins)
+            self._synchronize()
+        else:
+            _synchronize_tensor_devices(ins, ref_outs)
+            lib_outs = self.func(*ins)
+            _synchronize_tensor_devices(ins, lib_outs)
 
         if isinstance(lib_outs, torch.Tensor):
             lib_outs = [lib_outs]
@@ -205,9 +225,14 @@ class Profiler:
         """
         ins = self._get_inputs() if input_tensors is None else input_tensors
         ref_outs = reference_program(*ins)
-        _synchronize_tensor_devices(ins, ref_outs)
-        lib_outs = self.func(*ins)
-        _synchronize_tensor_devices(ins, lib_outs)
+        if self._runtime_device is not None:
+            self._synchronize()
+            lib_outs = self.func(*ins)
+            self._synchronize()
+        else:
+            _synchronize_tensor_devices(ins, ref_outs)
+            lib_outs = self.func(*ins)
+            _synchronize_tensor_devices(ins, lib_outs)
 
         if isinstance(lib_outs, torch.Tensor):
             lib_outs = [lib_outs]
@@ -293,7 +318,8 @@ class Profiler:
             else:
                 ins = self._get_inputs()
             bench_func = partial(bench_target, *ins)
-            return do_bench(
+            benchmark = self._runtime_device.benchmark if self._runtime_device else None
+            return (benchmark or do_bench)(
                 bench_func,
                 warmup=warmup,
                 rep=rep,
@@ -306,6 +332,12 @@ class Profiler:
                 early_stop_baseline=early_stop_baseline,
             )
 
+        if self._runtime_device is not None:
+            if isinstance(device, int):
+                device = torch.device(self._runtime_device.current_device().type, device)
+            guard = self._runtime_device.device_guard(device) if device is not None else nullcontext()
+            with guard:
+                return run_bench()
         if device is not None and not isinstance(device, int) and torch.device(device).type == "npu":
             with torch.npu.device(device):
                 return run_bench()

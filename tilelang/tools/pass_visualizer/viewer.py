@@ -1,4 +1,4 @@
-"""Interactive pass browser: render the SBlock structure tree after every CUDA
+"""Interactive pass browser: render the SBlock structure tree after every backend
 lowering pass as a single self-contained HTML file.
 
 Left pane is the ordered pass list (click to select). Right pane shows the
@@ -6,7 +6,7 @@ structure tree for the selected pass, with lines added by that pass highlighted
 green and lines it removed shown ghosted red — so switching between passes makes
 "what this pass changed" obvious.
 
-The canonical CUDA prologue runs under a ``PassInstrument`` from ``core.py``;
+The registered backend pipeline runs under a ``PassInstrument`` from ``core.py``;
 this file converts its before/after snapshots into line diffs and emits HTML.
 
 Run with::
@@ -28,6 +28,7 @@ import os
 import re
 
 from tilelang import tvm
+from tilelang.backend import create_backend_context
 from tilelang.cuda.pipeline import CUDAPassPipelineBodyPrologue
 from tilelang.engine.semantic_check import PreLowerSemanticCheck
 from tilelang.jit import JITImpl
@@ -149,7 +150,7 @@ def _diff_rows(prev: list[str], cur: list[str]) -> list[dict]:
 
 
 def build_pass_data(path: str, factory: str | None, target: str, kwargs: dict[str, object], source: str) -> tuple[str, list[dict]]:
-    """Observe the real CUDA prologue, capturing a tree + diff for each pass.
+    """Observe the real backend pipeline, capturing a tree + diff for each pass.
 
     Returns (kernel_name, stages) where each stage is:
         {name, flag, rows}
@@ -171,8 +172,16 @@ def build_pass_data(path: str, factory: str | None, target: str, kwargs: dict[st
     name, kernel = next(iter(kernels.items()))
     func = M.kernel_to_tir(kernel, **kwargs)
     mod, resolved_target = M.build_module(func, target=target)
-    if resolved_target.kind.name != "cuda":
-        raise ValueError(f"Pass Visualizer currently supports only CUDA targets, got {resolved_target.kind.name!r}.")
+    context = create_backend_context(resolved_target)
+    lower = context.module.visualization_lower
+    if lower is None:
+        # Preserve the existing focused CUDA viewer. Other backends opt in
+        # through their manifest rather than importing a CUDA pipeline.
+        if resolved_target.kind.name != "cuda":
+            raise ValueError(
+                f"Pass Visualizer currently supports only CUDA targets or registered inspection hooks, got {resolved_target.kind.name!r}."
+            )
+        lower = CUDAPassPipelineBodyPrologue
 
     # Match JIT compilation's pass-config precedence: PrimFunc-level configs
     # first, then explicit @tilelang.jit configs. Normalize enum keys before
@@ -204,7 +213,7 @@ def build_pass_data(path: str, factory: str | None, target: str, kwargs: dict[st
             ),
             resolved_target,
         ):
-            mod = CUDAPassPipelineBodyPrologue(mod, resolved_target)
+            mod = lower(mod, resolved_target)
 
     instrument = visualizer_tool.instrument
     assert instrument is not None

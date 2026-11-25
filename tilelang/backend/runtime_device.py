@@ -22,6 +22,10 @@ class RuntimeDevice:
     current_device: CurrentDeviceFunc
     device_guard: DeviceGuardFunc
     tvm_device: TVMDeviceFunc
+    # Optional profiling hooks; backend implementations own device APIs.
+    is_available: Callable[[], bool] | None = None
+    synchronize: Callable[[], None] | None = None
+    benchmark: Callable[..., Any] | None = None
 
     def normalize_device(self, device: Any | None) -> Any:
         if device is None or getattr(device, "index", None) is None:
@@ -46,3 +50,11 @@ def resolve_runtime_device(target: str | Target, *, allow_missing: bool = False)
     if runtime_device is None and not allow_missing:
         raise ValueError(f"No runtime device registered for target kind {target_kind!r}")
     return runtime_device
+
+
+def available_benchmark_device() -> RuntimeDevice | None:
+    """Find an explicitly registered, available timing backend."""
+    for runtime in _RUNTIME_DEVICES.values():
+        if runtime.benchmark is not None and runtime.is_available is not None and runtime.is_available():
+            return runtime
+    return None

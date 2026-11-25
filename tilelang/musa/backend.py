@@ -22,6 +22,7 @@ BACKEND = register_backend(
         device_codegens={"musa": codegen.DEVICE_CODEGEN},
         execution_backends=execution_backend.EXECUTION_BACKENDS,
         host_codegens=STANDARD_HOST_CODEGENS,
+        visualization_lower=pipeline.MUSAPassPipelineBody,
         parallel_local_index_predicate=is_thread_local_projection,
     )
 )

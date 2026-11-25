@@ -1,7 +1,7 @@
 """Core helpers for the pass visualizer: load a user TileLang kernel, capture
 real compiler-pass executions, and render a PrimFunc's SBlock structure tree.
 
-``StructureTreePassInstrument`` observes the canonical CUDA lowering prologue
+``StructureTreePassInstrument`` observes the selected backend's lowering pipeline
 through TVM's ``PassInstrument`` API.  The visualizer therefore follows the
 passes that actually execute instead of maintaining a duplicate pass list.
 
