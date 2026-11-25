@@ -1609,7 +1609,7 @@ bool IndicesCanVectorize(const PrimExpr &expr, const Var &var,
   if (!ramp_node) {
     return (allow_broadcast && expr_vectorized.dtype().lanes() == 1) ||
            HasContiguousOffsetsInVectorBoundary(
-               analysis_expr, var, iter_var_size, target_vectorized_size,
+               analysis_expr, ordinal, extent, target_vectorized_size,
                analyzer);
   }
   if (!is_one(ramp_node->stride)) {

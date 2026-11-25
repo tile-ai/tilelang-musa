@@ -484,6 +484,16 @@ public:
       scalar_uses_.insert(GetRef<Var>(op));
     }
 
+    void VisitExpr_(const BufferLoadNode *op) final {
+      scalar_uses_.insert(op->buffer->data);
+      StmtExprVisitor::VisitExpr_(op);
+    }
+
+    void VisitStmt_(const BufferStoreNode *op) final {
+      scalar_uses_.insert(op->buffer->data);
+      StmtExprVisitor::VisitStmt_(op);
+    }
+
     ScalarVarSet scalar_defs_;
     ScalarVarSet scalar_uses_;
   };
@@ -752,11 +762,16 @@ public:
       const std::vector<PipelineStageInfo> &pipeline_stage_infos) const {
     std::vector<int> producer_indices;
     const auto &consumer = pipeline_stage_infos[consumer_idx];
+    Array<BufferRegion> dependencies = consumer.reads;
+    if (consumer.IsCopyStage()) {
+      for (const auto &write : consumer.writes)
+        dependencies.push_back(write);
+    }
     for (int producer_idx = 0; producer_idx < consumer_idx; ++producer_idx) {
       const auto &producer = pipeline_stage_infos[producer_idx];
       bool conflicts = false;
       for (const BufferRegion &write : producer.writes) {
-        for (const BufferRegion &read : consumer.reads) {
+        for (const BufferRegion &read : dependencies) {
           if (PipelineRegionsMayConflict(write, read, thread_domains_)) {
             conflicts = true;
             break;
@@ -1304,7 +1319,7 @@ public:
   }
 
   void
-  FinalizeOrder(const std::unordered_map<const VarNode *, int> &scalar_defs) {
+  FinalizeOrder(const PipelineStageAnalyzer::ScalarDefMap &scalar_defs) {
     AlignCommits();
     PlaceWaits();
     OrderStatements(scalar_defs);
@@ -1434,7 +1449,7 @@ private:
   }
 
   void
-  OrderStatements(const std::unordered_map<const VarNode *, int> &scalar_defs) {
+  OrderStatements(const PipelineStageAnalyzer::ScalarDefMap &scalar_defs) {
     int n = static_cast<int>(infos_.size());
     std::vector<int> order_rank(n, 0);
     for (int i = 0; i < n; ++i) {
@@ -1457,7 +1472,7 @@ private:
       const auto &scalar_def_to_stmt = scalar_defs;
       for (int consumer_idx = 0; consumer_idx < n; ++consumer_idx) {
         const auto &consumer = infos_[consumer_idx];
-        for (const VarNode *var : consumer.scalar_uses) {
+        for (const Var &var : consumer.scalar_uses) {
           auto it = scalar_def_to_stmt.find(var);
           if (it == scalar_def_to_stmt.end() || it->second == consumer_idx) {
             continue;

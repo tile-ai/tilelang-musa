@@ -1229,6 +1229,7 @@ public:
         buffer_remap_.Set(buffer, RewriteAllocBuffer(buffer, num_versions));
       }
     }
+    VersionAliasViews();
     std::vector<std::pair<int, SBlock>> ordered_blocks;
     for (const auto &[block, anno] : pipeline_info_) {
       ordered_blocks.emplace_back(anno.order, block);
@@ -1426,6 +1427,62 @@ private:
    * software pipeline, which can be used to compute the number of versions
    * needed to maintain after rewriting.
    */
+  Buffer CanonicalPipelineBuffer(const Buffer &view) const {
+    for (const Buffer &buffer : pipeline_allocs_) {
+      if (buffer->data.same_as(view->data))
+        return buffer;
+    }
+    return view;
+  }
+
+  void VersionAliasViews() {
+    auto visit = [&](const Buffer &view) {
+      if (buffer_remap_.count(view))
+        return;
+      Buffer root = CanonicalPipelineBuffer(view);
+      auto replacement = buffer_remap_.Get(root);
+      if (!replacement || root.same_as(view))
+        return;
+      const Buffer &storage = replacement.value();
+      auto node = make_object<BufferNode>(*view.get());
+      Array<PrimExpr> strides = view->strides;
+      if (strides.empty()) {
+        PrimExpr stride = Integer(1);
+        for (size_t i = view->shape.size(); i > 0; --i) {
+          strides.insert(strides.begin(), stride);
+          stride *= view->shape[i - 1];
+        }
+      }
+      PrimExpr stride = storage->strides.empty()
+                            ? foldl([](PrimExpr a, PrimExpr b, Span) {
+                                return a * b;
+                              }, Integer(1), root->shape)
+                            : storage->strides[0];
+      PrimExpr bits = stride * Integer(root->dtype.bits() * root->dtype.lanes());
+      int view_bits = view->dtype.bits() * view->dtype.lanes();
+      ICHECK(analyzer_.CanProveEqual(floormod(bits, Integer(view_bits)), 0))
+          << "Pipeline alias stage stride must align to its element size";
+      strides.insert(strides.begin(), floordiv(bits, Integer(view_bits)));
+      node->strides = strides;
+      node->shape.insert(node->shape.begin(), storage->shape[0]);
+      buffer_remap_.Set(view, Buffer(node));
+    };
+    for (const auto &[block, info] : pipeline_info_) {
+      for (const auto &read : block->reads)
+        visit(read->buffer);
+      for (const auto &write : block->writes)
+        visit(write->buffer);
+      PostOrderVisit(block->body, [&](const ObjectRef &obj) {
+        if (auto load = obj.as<BufferLoadNode>())
+          visit(load->buffer);
+        else if (auto store = obj.as<BufferStoreNode>())
+          visit(store->buffer);
+        else if (auto decl = obj.as<DeclBufferNode>())
+          visit(decl->buffer);
+      });
+    }
+  }
+
   std::unordered_map<Buffer, BufferAccessInfo, ObjectPtrHash, ObjectPtrEqual>
   GetBufferAccessInfo() {
     std::unordered_map<Buffer, BufferAccessInfo, ObjectPtrHash, ObjectPtrEqual>
@@ -1436,10 +1493,11 @@ private:
       max_stage_ = std::max(max_stage_, stage);
 
       for (const BufferRegion &write : block->writes) {
-        if (!infos.count(write->buffer)) {
-          infos.emplace(write->buffer, BufferAccessInfo{});
+        const Buffer buffer = CanonicalPipelineBuffer(write->buffer);
+        if (!infos.count(buffer)) {
+          infos.emplace(buffer, BufferAccessInfo{});
         }
-        auto &info = infos.at(write->buffer);
+        auto &info = infos.at(buffer);
         if (info.def == -1) {
           info.def = stage;
         } else {
@@ -1448,10 +1506,11 @@ private:
       }
 
       for (const BufferRegion &read : block->reads) {
-        if (!infos.count(read->buffer)) {
-          infos.emplace(read->buffer, BufferAccessInfo{});
+        const Buffer buffer = CanonicalPipelineBuffer(read->buffer);
+        if (!infos.count(buffer)) {
+          infos.emplace(buffer, BufferAccessInfo{});
         }
-        auto &info = infos.at(read->buffer);
+        auto &info = infos.at(buffer);
         info.use = std::max(info.use, stage);
       }
     }
@@ -1498,7 +1557,7 @@ private:
         auto it1 = std::find_if(writer_block->writes.begin(),
                                 writer_block->writes.end(),
                                 [&](const BufferRegion &buffer_region) {
-                                  return buffer_region->buffer.same_as(buffer);
+                                  return buffer_region->buffer->data.same_as(buffer->data);
                                 });
         if (it1 == writer_block->writes.end()) {
           continue;
@@ -1510,7 +1569,7 @@ private:
           auto it2 = std::find_if(
               reader_block->reads.begin(), reader_block->reads.end(),
               [&](const BufferRegion &buffer_region) {
-                return buffer_region->buffer.same_as(buffer);
+                return buffer_region->buffer->data.same_as(buffer->data);
               });
           if (it2 == reader_block->reads.end()) {
             continue;
