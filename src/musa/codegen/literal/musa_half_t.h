@@ -611,6 +611,9 @@ __device__ __mt_fp4x4_e2m1 make___mt_fp4x4_e2m1(__mt_fp4_e2m1 a, __mt_fp4_e2m1 b
   result.__x = (static_cast<__mt_fp4x4_storage_t>(a.__x)) | (static_cast<__mt_fp4x4_storage_t>(b.__x) << 4) | (static_cast<__mt_fp4x4_storage_t>(c.__x) << 8) | (static_cast<__mt_fp4x4_storage_t>(d.__x) << 12);
   return result;
 }
+)";
+    if (enable_bf16) {
+      stream << R"(
 __host__ __device__ mt_bfloat162 cast_to_mt_bfloat162(const __mt_fp4x2_e2m1& fp4x2) {
     __mt_fp4_e2m1 elem0, elem1;
     elem0.__x = static_cast<__mt_fp4_storage_t>(fp4x2.__x & 0xF);
@@ -620,6 +623,7 @@ __host__ __device__ mt_bfloat162 cast_to_mt_bfloat162(const __mt_fp4x2_e2m1& fp4
     return mt_bfloat162(x, y);
 }
 )";
+    }
   }
 }
 

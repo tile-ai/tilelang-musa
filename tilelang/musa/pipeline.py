@@ -14,14 +14,15 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
     should_force_let_inline,
 )
 from tilelang.musa.target import target_get_arch
-from tilelang.musa.transform.legalize_tf32 import LegalizeTF32Constants
-from tilelang.musa.transform.shared_alignment import RecordSQMMAAlignment
-from tilelang.musa.transform.random_scope import PreserveRandomScopes
 from tilelang.musa.transform.fragment_vectorize import (
     LowerScalarFragmentLoops,
     MarkScalarFragmentLoops,
     disable_fragment_vectorize,
 )
+from tilelang.musa.transform.legalize_fp4 import LegalizeFP4MemoryAccess
+from tilelang.musa.transform.legalize_tf32 import LegalizeTF32Constants
+from tilelang.musa.transform.random_scope import PreserveRandomScopes
+from tilelang.musa.transform.shared_alignment import RecordSQMMAAlignment
 
 
 def _allow_warp_specialized(target: Target) -> bool:
@@ -77,6 +78,7 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.musa.transform.LowerL2Persistent()(mod)
 
     mod = tilelang.transform.DecoupleTypeCast()(mod)
+    mod = LegalizeFP4MemoryAccess()(mod)
     mod = tilelang.transform.LegalizeVectorizedLoop()(mod)
     mod = tilelang.transform.LegalizeSafeMemoryAccess()(mod)
     mod = tilelang.transform.LowerAccessPtr()(mod)

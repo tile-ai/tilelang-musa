@@ -145,7 +145,9 @@ bool UsePackedVectorStorage(DataType t) {
           (lanes == 6 || lanes == 8)) ||
          (t.is_float8() && (lanes == 2 || lanes == 4 || lanes == 8 ||
                            lanes == 16 || lanes == 32)) ||
-         ((t.is_int() || t.is_uint()) && t.bits() == 8 && lanes == 32) ||
+         ((t.is_int() || t.is_uint()) && t.bits() == 8 &&
+          (lanes == 4 || lanes == 8 || lanes == 16 || lanes == 32)) ||
+         ((t.is_int() || t.is_uint()) && t.bits() == 32 && lanes == 8) ||
          (t.is_int() && t.bits() == 32 && (lanes == 16 || lanes == 32)) ||
          (t.is_vector_bool() && (lanes == 6 || lanes == 8 || lanes == 12 ||
                                 lanes == 16 || lanes == 32));
@@ -201,7 +203,8 @@ std::string MUSAGetFP8Type(DataType type) {
   }
   stream << "__mt_fp8";
   std::string suffix;
-  if (type.code() == DataType::kFloat8_e4m3fn) {
+  if (type.code() == DataType::kFloat8_e4m3 ||
+      type.code() == DataType::kFloat8_e4m3fn) {
     suffix = "_e4m3";
   } else if (type.code() == DataType::kFloat8_e5m2) {
     suffix = "_e5m2";
@@ -500,8 +503,9 @@ std::string CodeGenMUSA::Finish() {
   }
 
   if (enable_fp4_) {
-    decl_stream << "#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 800)\n";
-    decl_stream << "#include <musa_fp4.h>\n";
+    decl_stream
+        << "#if defined(__MUSA_ARCH_LIST__) && (__MUSA_ARCH_LIST__ >= 220)\n";
+    decl_stream << "#include <tl_templates/musa/common/fp4.h>\n";
     decl_stream << "using fp4_e2_t = __mt_fp4_e2m1;\n";
     decl_stream << "using fp4_e2x2_t = __mt_fp4x2_e2m1;\n";
     decl_stream << "using fp4_e2x4_t = __mt_fp4x4_e2m1;\n";
@@ -1120,17 +1124,26 @@ void CodeGenMUSA::PrintVecBinaryOp(const std::string &op, DataType t,
 
     for (int i = 0, lanes = t.lanes(); i < lanes; ++i) {
       std::ostringstream value_temp;
+      auto print_lane = [&](const std::string &value, DataType dtype) {
+        // SDK FP8 storage has explicit float conversion, not arithmetic
+        // operators. Match the former wrapper's scalar FP32 computation.
+        if (dtype.is_float8())
+          value_temp << "static_cast<float>(";
+        PrintVecElemLoad(value, dtype, i, value_temp);
+        if (dtype.is_float8())
+          value_temp << ")";
+      };
       if (isalpha(op[0])) {
         value_temp << op << "(";
-        PrintVecElemLoad(vlhs, lhs.dtype(), i, value_temp);
+        print_lane(vlhs, lhs.dtype());
         value_temp << ", ";
-        PrintVecElemLoad(vrhs, rhs.dtype(), i, value_temp);
+        print_lane(vrhs, rhs.dtype());
         value_temp << ")";
       } else {
         value_temp << "(";
-        PrintVecElemLoad(vlhs, lhs.dtype(), i, value_temp);
+        print_lane(vlhs, lhs.dtype());
         value_temp << op;
-        PrintVecElemLoad(vrhs, rhs.dtype(), i, value_temp);
+        print_lane(vrhs, rhs.dtype());
         value_temp << ")";
       }
       PrintVecElemStore(sret, t, i, value_temp.str());
@@ -1344,6 +1357,47 @@ std::string CodeGenMUSA::CastFromTo(std::string value, DataType from,
   return os.str();
 }
 
+void CodeGenMUSA::VisitExpr_(const BufferLoadNode *op, std::ostream &os) {
+  if (op->buffer.scope() == "global" && op->buffer->dtype.is_float4_e2m1fn() &&
+      op->buffer->dtype.is_scalar() && op->dtype.is_scalar()) {
+    ICHECK_EQ(op->indices.size(), 1)
+        << "Load from non-flat memory not supported.";
+    ICHECK(!op->predicate.defined())
+        << "Predicated buffer load is not supported.";
+    enable_fp4_ = true;
+    const std::string index = PrintExpr(op->indices[0]);
+    os << "tl::fp4_packed_load(";
+    if (IsVolatile(op->buffer->data.get())) {
+      os << "(const volatile unsigned char*)";
+    }
+    os << GetVarID(op->buffer->data.get()) << ", " << index << ")";
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
+void CodeGenMUSA::VisitStmt_(const BufferStoreNode *op) {
+  if (op->buffer.scope() == "global" && op->buffer->dtype.is_float4_e2m1fn() &&
+      op->buffer->dtype.is_scalar() && op->value.dtype().is_scalar()) {
+    ICHECK_EQ(op->indices.size(), 1)
+        << "Store to non-flat memory not supported.";
+    ICHECK(!op->predicate.defined())
+        << "Predicated buffer store is not supported.";
+    enable_fp4_ = true;
+    const std::string value = PrintExpr(op->value);
+    const std::string index = PrintExpr(op->indices[0]);
+    PrintIndent();
+    stream << "tl::fp4_packed_store(";
+    if (IsVolatile(op->buffer->data.get())) {
+      stream << "(volatile unsigned char*)";
+    }
+    stream << GetVarID(op->buffer->data.get()) << ", " << index << ", " << value
+           << ");\n";
+    return;
+  }
+  CodeGenC::VisitStmt_(op);
+}
+
 void CodeGenMUSA::VisitExpr_(const CastNode *op, std::ostream &os) {
   DataType from_ty = op->value.dtype();
   DataType target_ty = op->dtype;
@@ -1382,7 +1436,8 @@ void CodeGenMUSA::VisitExpr_(const CastNode *op, std::ostream &os) {
       return "half";
     if (type.code() == DataType::kBFloat && type.bits() == 16)
       return "bfloat16";
-    if (type.code() == DataType::kFloat8_e4m3fn)
+    if (type.code() == DataType::kFloat8_e4m3 ||
+        type.code() == DataType::kFloat8_e4m3fn)
       return "fp8e4m3";
     if (type.code() == DataType::kFloat8_e5m2)
       return "fp8e5m2";
@@ -1440,8 +1495,11 @@ void CodeGenMUSA::VisitExpr_(const CastNode *op, std::ostream &os) {
     return;
   }
 
-  const bool scalar_fp8_cast = (from_ty.is_float8() || target_ty.is_float8()) &&
-                               !from_name.empty() && !target_name.empty();
+  // Native FP8 vectors do not have integer-vector constructors. Unsupported
+  // packed pairs use the same scalar SDK conversion as a one-lane cast.
+  const bool scalar_fp8_cast =
+      (from_ty.is_float8() || target_ty.is_float8()) &&
+      !from_ty.is_float4_e2m1fn() && !target_ty.is_float4_e2m1fn();
   if (!scalar_fp8_cast &&
       (target_ty.is_float8() || from_ty.is_float8() ||
        target_ty.is_float4_e2m1fn() || from_ty.is_float4_e2m1fn())) {
@@ -3157,7 +3215,12 @@ void CodeGenMUSA::VisitExpr_(const BroadcastNode *op,
       lanes == 4) {
     // make_int8x4
     const int64_t *p = as_const_int(op->value);
-    ICHECK(p);
+    if (!p) {
+      std::string value = SSAGetID(PrintExpr(op->value), op->value.dtype());
+      os << (op->dtype.is_uint() ? "(uint)" : "(int)")
+         << "((uint)((uchar)(" << value << ")) * 0x01010101u)";
+      return;
+    }
     int64_t v = *p & 0xFF;
     v = (v << 24) | (v << 16) | (v << 8) | v;
     if (op->dtype.is_uint()) {

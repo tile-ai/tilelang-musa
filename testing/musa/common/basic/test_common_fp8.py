@@ -1,11 +1,12 @@
-import torch
-import pytest
 
 import tilelang
+
+import pytest
+import torch
+
 import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
-
 
 _N = 32
 
@@ -80,7 +81,12 @@ def test_musa_common_fp8_codegen():
     target = tvm.target.Target({"kind": "musa"})
     with target:
         sources = []
-        for dtype in (T.float8_e4m3fn, T.float8_e5m2, T.float8_e8m0fnu):
+        for dtype in (
+            T.float8_e4m3,
+            T.float8_e4m3fn,
+            T.float8_e5m2,
+            T.float8_e8m0fnu,
+        ):
             artifact = tilelang.lower(
                 _make_fp8_cast_kernel(dtype),
                 target=target,

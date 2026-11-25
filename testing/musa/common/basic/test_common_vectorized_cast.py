@@ -7,6 +7,238 @@ import tilelang.testing
 from tilelang import tvm
 
 
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("kind", ["local-to-memory", "memory-to-local", "fp8-store", "same-dtype"])
+def test_decoupled_cast_codegen(kind):
+    dtype = T.float32 if kind == "same-dtype" else T.float8_e4m3fn if kind == "fp8-store" else T.float4_e2m1fn
+
+    @T.prim_func
+    def kernel(b: T.Tensor((16,), dtype)):
+        with T.Kernel(1, threads=32):
+            local = T.alloc_local((16,), T.float32)
+            for i in T.vectorized(16):
+                if kind == "memory-to-local":
+                    local[i] = b[i]
+                else:
+                    b[i] = local[i]
+
+    # Preserve the original uninitialized, compile-only graphs.
+    source = tilelang.compile(kernel, target="musa").get_kernel_source()
+    if kind in ("local-to-memory", "memory-to-local"):
+        assert "b_local_cast" in source
+    elif kind == "fp8-store":
+        assert "fp8" in source and "cvt" in source
+    else:
+        assert "local_cast" not in source
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("kind", ["bf16-direct", "bf16-shared", "fp8-direct", "fp8-manual"])
+def test_decoupled_cast_keeps_wide_memory_and_exact_values(kind):
+    dtype = T.bfloat16 if kind.startswith("bf16") else T.float8_e4m3fn
+
+    @T.prim_func
+    def kernel(A: T.Tensor((1024,), dtype), B: T.Tensor((1024,), dtype)):
+        with T.Kernel(1, threads=64):
+            fragment = T.alloc_fragment((1024,), T.float32)
+            if kind == "bf16-shared":
+                shared = T.alloc_shared((1024,), dtype)
+                T.copy(A, shared)
+                T.copy(shared, fragment)
+                T.copy(fragment, B)
+            elif kind == "fp8-manual":
+                first = T.alloc_fragment((1024,), dtype)
+                last = T.alloc_fragment((1024,), dtype)
+                T.copy(A, first)
+                T.copy(first, fragment)
+                T.copy(fragment, last)
+                T.copy(last, B)
+            else:
+                T.copy(A, fragment)
+                T.copy(fragment, B)
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1])
+    source = compiled.get_kernel_source()
+    # Current ABI stores both eight BF16 and sixteen FP8 lanes in uint4.
+    assert source.count("*(uint4*)") >= 2
+    values = (torch.randn(1024, device="musa", dtype=torch.float32) * (0.5 if kind.startswith("fp8") else 1)).to(getattr(torch, str(dtype)))
+    actual = compiled(values)
+    torch.testing.assert_close(actual.float(), values.float(), atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+def test_decoupled_cast_does_not_stage_scalar_broadcast_load():
+    @T.prim_func
+    def kernel(a: T.Tensor((32,), T.float8_e4m3fn), b: T.Tensor((1,), T.float32), c: T.Tensor((32,), T.float8_e4m3fn)):
+        with T.Kernel(1, threads=32):
+            a_local = T.alloc_local((32,), T.float8_e4m3fn)
+            T.copy(a, a_local)
+            for i in T.vectorized(32):
+                c[i] = a_local[i] * b[0]
+
+    source = tilelang.compile(kernel, target="musa").get_kernel_source()
+    assert "c_local_cast" in source
+    assert "b_local_cast" not in source
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("lanes", [16, 32])
+def test_fp4_decoupled_memory_cast_matches_scalar_sdk(lanes):
+    reference = """
+#include <musa_fp4.h>
+__device__ unsigned char fp4_sdk_pack(float a, float b) {
+  return (__mt_fp4_e2m1(a).__x & 15) | ((__mt_fp4_e2m1(b).__x & 15) << 4);
+}
+__device__ float fp4_sdk_roundtrip(float a) {
+  return static_cast<float>(__mt_fp4_e2m1(a));
+}
+"""
+
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((lanes,), T.float32),
+        B: T.Tensor((lanes,), T.float4_e2m1fn),
+        C: T.Tensor((lanes,), T.float32),
+        Q: T.Tensor((lanes // 2,), T.uint8),
+        R: T.Tensor((lanes,), T.float32),
+    ):
+        with T.Kernel(1, threads=1):
+            T.import_source(reference)
+            local = T.alloc_local((lanes,), T.float32)
+            T.copy(A, local)
+            for i in T.vectorized(lanes):
+                B[i] = local[i]
+            for i in T.vectorized(lanes):
+                local[i] = B[i]
+            T.copy(local, C)
+            for i in T.serial(lanes // 2):
+                Q[i] = T.call_extern("uint8", "fp4_sdk_pack", A[i * 2], A[i * 2 + 1])
+            for i in T.serial(lanes):
+                R[i] = T.call_extern("float32", "fp4_sdk_roundtrip", A[i])
+
+    compiled = tilelang.compile(kernel, target="musa", execution_backend="tvm_ffi")
+    source = compiled.get_kernel_source()
+    assert "tl::fp4_packed_load(" in source and "tl::fp4_packed_store(" in source
+    values = [0.0, -0.0, 0.25, -0.25, 0.75, -0.75, 1.25, -1.25, 2.5, -2.5, 5.0, -5.0, 8.0, float("inf"), -float("inf"), float("nan")]
+    a = torch.tensor(values * (lanes // 16), device="musa")
+    storage = torch.full((lanes // 2 + 2,), 0xA5, dtype=torch.uint8, device="musa")
+    c, r = [torch.empty(lanes, device="musa") for _ in range(2)]
+    q = torch.empty(lanes // 2, dtype=torch.uint8, device="musa")
+    compiled(a, storage[1:-1], c, q, r)
+    torch.testing.assert_close(storage[1:-1], q, atol=0, rtol=0)
+    torch.testing.assert_close(c.view(torch.int32), r.view(torch.int32), atol=0, rtol=0)
+    assert storage[[0, -1]].cpu().tolist() == [0xA5, 0xA5]
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("scope", ["global", "local", "shared"])
+def test_fp4_memory_legalization_keeps_unsupported_shared_layout(scope):
+    from tilelang.musa.transform.legalize_fp4 import LegalizeFP4MemoryAccess
+
+    tir = tvm.tirx
+    source = tir.decl_buffer((16,), "float32")
+    destination = tir.decl_buffer((16,), "float4_e2m1fn", scope=scope)
+    i = tir.Var("i", "int32")
+    store = tir.BufferStore(destination, tir.Cast("float4_e2m1fn", source[i]), [i])
+    loop = tir.For(i, 0, 16, tir.ForKind.VECTORIZED, store, annotations={"test.annotation": 1})
+    program = tir.PrimFunc([source.data, destination.data], loop)
+    result = LegalizeFP4MemoryAccess()(tvm.IRModule.from_expr(program))["main"]
+    if scope == "shared":
+        tvm.ir.assert_structural_equal(program, result)
+    else:
+        assert result.body.kind == tir.ForKind.SERIAL
+        tvm.ir.assert_structural_equal(result.body.body, store)
+        assert int(result.body.extent) == 16 and int(result.body.annotations["test.annotation"]) == 1
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("stride_a,stride_b", [(128, 128), (130, 132), (132, 136), (136, 144)])
+def test_vectorized_strided_column_copy(stride_a, stride_b):
+    @T.prim_func
+    def kernel(A: T.StridedTensor((128, 128), (1, stride_a), T.float32), B: T.StridedTensor((128, 128), (1, stride_b), T.float32)):
+        with T.Kernel(1, threads=128):
+            col = T.get_thread_binding()
+            for row in T.vectorized(128):
+                B[row, col] = A[row, col]
+
+    compiled = tilelang.compile(kernel, target="musa", pass_configs={"tl.disable_vectorize_256": True})
+    width = 4 if stride_a % 4 == 0 and stride_b % 4 == 0 else 2
+    assert f"float{width}" in compiled.get_kernel_source()
+    base = torch.randn((stride_a, 128), generator=torch.Generator().manual_seed(2333)).to("musa")
+    destination = torch.zeros((stride_b, 128), device="musa")
+    a = torch.as_strided(base, (128, 128), (1, stride_a))
+    b = torch.as_strided(destination, (128, 128), (1, stride_b))
+    compiled(a, b)
+    torch.testing.assert_close(b.cpu(), a.cpu(), atol=1e-8, rtol=1e-8)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("columns,grain", [(128, 2), (128, 4), (384, 6), (896, 14)])
+def test_vectorized_invariant_index_broadcast(columns, grain):
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((128, columns), T.float32), B: T.Tensor((128, columns), T.float32), C: T.Tensor((128, columns // grain), T.float32)
+    ):
+        with T.Kernel(1, threads=128):
+            row = T.get_thread_binding()
+            for col in T.vectorized(columns):
+                B[row, col] = A[row, col] * C[row, col // grain]
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1], pass_configs={"tl.disable_vectorize_256": True})
+    assert f"float{4 if grain % 4 == 0 else 2}" in compiled.get_kernel_source()
+    generator = torch.Generator().manual_seed(2333)
+    a = torch.randn((128, columns), generator=generator)
+    c = torch.randn((128, columns // grain), generator=generator)
+    expected = a * c.repeat_interleave(grain, dim=1)
+    torch.testing.assert_close(compiled(a.to("musa"), c.to("musa")).cpu(), expected, atol=1e-8, rtol=1e-8)
+
+
+@tilelang.testing.requires_musa
+def test_vectorized_copy_through_bitwise_shared_layout():
+    @T.prim_func
+    def kernel(A: T.Tensor((128, 32), T.float32)):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared((128, 32), T.float32)
+            T.annotate_layout({shared: tilelang.layout.make_full_bank_swizzled_layout(shared)})
+            for i, j in T.Parallel(128, 32):
+                shared[i, j] = A[i, j]
+
+    # The original graph only checked codegen and had no shared readback.
+    source = tilelang.compile(kernel, target="musa", pass_configs={"tl.enable_async_copy": False}).get_kernel_source()
+    assert "float4" in source
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("lanes", [2, 4, 8, 16, 32])
+@pytest.mark.parametrize("to_fp8", [False, True])
+def test_mixed_precision_explicit_vectorized_loop(lanes, to_fp8):
+    src_dtype = "float32" if to_fp8 else "float8_e4m3fn"
+    dst_dtype = "float8_e4m3fn" if to_fp8 else "float32"
+
+    @T.prim_func
+    def kernel(A: T.Tensor((lanes,), src_dtype), B: T.Tensor((lanes,), dst_dtype)):
+        with T.Kernel(1, threads=1):
+            for i in T.vectorized(lanes):
+                if to_fp8:
+                    B[i] = T.Cast(dst_dtype, A[i] * T.float32(1.25))
+                else:
+                    B[i] = T.Cast(dst_dtype, A[i]) + T.float32(0.5)
+
+    compiled = tilelang.compile(
+        kernel,
+        target="musa",
+        out_idx=[1],
+        pass_configs={"tl.disable_tma_lower": True, "tl.disable_warp_specialized": True, "tl.disable_thread_storage_sync": True},
+    )
+    source = compiled.get_kernel_source()
+    assert "float32x16" not in source and "float32x32" not in source
+    helper = "tl::cvt_float_to_fp8e4m3_x" if to_fp8 else "tl::cvt_fp8e4m3_to_float_x"
+    assert helper in source
+    a = torch.randn(lanes, generator=torch.Generator().manual_seed(2333)).to(getattr(torch, src_dtype))
+    expected = (a * 1.25).to(torch.float8_e4m3fn) if to_fp8 else a.float() + 0.5
+    torch.testing.assert_close(compiled(a.to("musa")).cpu().float(), expected.float(), atol=0, rtol=0)
+
+
 def _make_vector_cast_kernel(src_dtype, dst_dtype, lanes):
     @T.prim_func
     def kernel(
@@ -166,6 +398,107 @@ def test_musa_common_wide_fp8_cast(src_dtype, dst_dtype):
     values = torch.linspace(-2, 2, 8).to(_torch_dtype(src_dtype))
     out = kernel(values.to("musa"))
     torch.testing.assert_close(out.cpu().float(), values.to(_torch_dtype(dst_dtype)).float(), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "src_dtype,dst_dtype",
+    [
+        (T.float8_e4m3fn, T.float16),
+        (T.float8_e5m2, T.float16),
+        (T.float8_e4m3fn, T.float32),
+        (T.float8_e5m2, T.float32),
+        (T.float16, T.float8_e4m3fn),
+        (T.float16, T.float8_e5m2),
+        (T.float16, T.float32),
+        (T.bfloat16, T.float32),
+        (T.float32, T.float8_e4m3fn),
+        (T.float32, T.float8_e5m2),
+        (T.float32, T.float16),
+        (T.float32, T.bfloat16),
+    ],
+)
+@pytest.mark.parametrize("lanes", [2, 4, 8])
+@tilelang.testing.requires_musa
+def test_copy_and_fragment_vectorized_cast(src_dtype, dst_dtype, lanes):
+    elements = 128 * lanes
+
+    @T.prim_func
+    def copy_kernel(src: T.Tensor((elements,), src_dtype), dst: T.Tensor((elements,), dst_dtype)):
+        with T.Kernel(1, threads=128):
+            T.copy(src, dst)
+
+    @T.prim_func
+    def fragment_kernel(src: T.Tensor((elements,), src_dtype), dst: T.Tensor((elements,), dst_dtype)):
+        with T.Kernel(1, threads=128):
+            src_local = T.alloc_fragment((elements,), src_dtype)
+            dst_local = T.alloc_fragment((elements,), dst_dtype)
+            T.copy(src, src_local)
+            for i in T.Parallel(elements):
+                dst_local[i] = src_local[i]
+            T.copy(dst_local, dst)
+
+    generator = torch.Generator().manual_seed(2333)
+    values = torch.randn(elements, generator=generator).to(_torch_dtype(src_dtype))
+    expected = values.to(_torch_dtype(dst_dtype)).float()
+    source = values.to("musa")
+    helper_lanes = min(lanes, 4)
+    helper = f"tl::cvt_{_cvt_type_name(src_dtype)}_to_{_cvt_type_name(dst_dtype)}_x{helper_lanes}"
+    for func in (copy_kernel, fragment_kernel):
+        kernel = tilelang.compile(
+            func,
+            out_idx=[1],
+            target="musa",
+            execution_backend="tvm_ffi",
+            pass_configs={"tl.enable_musa_burst": True},
+        )
+        assert helper in kernel.get_kernel_source()
+        actual = kernel(source)
+        torch.musa.synchronize()
+        torch.testing.assert_close(actual.float().cpu(), expected, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("mode", ["thread", "lane", "nested"])
+def test_decoupled_cast_preserves_conditional_stores(dtype, mode):
+    @T.prim_func
+    def program(A: T.Tensor((128, 4), T.float32), B: T.Tensor((2, 128, 4), dtype)):
+        with T.Kernel(1, threads=128):
+            left = T.alloc_shared((128, 4), dtype)
+            right = T.alloc_shared((128, 4), dtype)
+            T.fill(left, 17)
+            T.fill(right, -19)
+            T.sync_threads()
+            tx = T.get_thread_binding()
+            for i in T.vectorized(4):
+                if mode == "thread":
+                    if tx < 64:
+                        left[tx, i] = A[tx, i]
+                    else:
+                        right[tx, i] = A[tx, i]
+                elif mode == "lane":
+                    if i % 2 == 0:
+                        left[tx, i] = A[tx, i]
+                    else:
+                        right[tx, i] = A[tx, i]
+                else:
+                    if tx < 64:
+                        if i < 2:
+                            left[tx, i] = A[tx, i]
+            T.sync_threads()
+            T.copy(left, B[0, :, :], prefer_instruction="sync")
+            T.copy(right, B[1, :, :], prefer_instruction="sync")
+
+    values = (torch.arange(512).reshape(128, 4) % 31 - 15).float()
+    thread_mask = (torch.arange(128)[:, None] < 64).expand(128, 4)
+    lane_mask = (torch.arange(4)[None, :] % 2 == 0).expand(128, 4)
+    mask = thread_mask if mode == "thread" else lane_mask if mode == "lane" else thread_mask & (torch.arange(4)[None, :] < 2)
+    expected = torch.stack((torch.full_like(values, 17), torch.full_like(values, -19)))
+    expected[0][mask] = values[mask]
+    if mode != "nested":
+        expected[1][~mask] = values[~mask]
+    compiled = tilelang.compile(program, out_idx=[1], target="musa")
+    torch.testing.assert_close(compiled(values.to("musa")).float().cpu(), expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
