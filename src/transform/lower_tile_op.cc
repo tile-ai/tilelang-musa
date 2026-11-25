@@ -40,6 +40,96 @@ namespace tl {
 using namespace tirx;
 using namespace ffi;
 
+// Lift a per-tile layout through leading pipeline dimensions only when the
+// actual trailing domain and the physical output both fit. Equal products are
+// insufficient: [64,16] is not a subdomain of [32,64].
+static Layout ExpandLayoutToBufferShape(const Buffer &buffer,
+                                        const Layout &layout) {
+  if (!IsSharedBuffer(buffer) || buffer->shape.size() < layout->InputDim())
+    return layout;
+  arith::Analyzer analyzer;
+  const size_t leading = buffer->shape.size() - layout->InputDim();
+  for (size_t i = 0; i < layout->InputDim(); ++i) {
+    auto extent = buffer->shape[i + leading];
+    if (!analyzer.CanProve(extent <= layout->InputShape()[i]))
+      return layout;
+  }
+
+  auto fits_storage = [&](const Layout &candidate) {
+    PrimExpr storage = Integer(1), output = Integer(1);
+    for (const auto &extent : buffer->shape)
+      storage *= extent;
+    for (const auto &extent : candidate->OutputShape())
+      output *= extent;
+    return analyzer.CanProve(output > 0) &&
+           analyzer.CanProve(output <= storage) &&
+           analyzer.CanProve(floormod(storage, output) == 0);
+  };
+
+  if (leading > 0) {
+    Array<PrimExpr> forward;
+    Map<Var, PrimExpr> shifted;
+    for (size_t i = 0; i < leading; ++i)
+      forward.push_back(InputPlaceholder(i));
+    for (size_t i = 0; i < layout->InputDim(); ++i)
+      shifted.Set(InputPlaceholder(i), InputPlaceholder(i + leading));
+    for (const auto &index : layout->GetForwardIndex())
+      forward.push_back(tirx::Substitute(index, shifted));
+    Layout expanded(buffer->shape, forward);
+    return fits_storage(expanded) ? expanded : layout;
+  }
+
+  if (buffer->shape.size() > 2 && layout->OutputDim() > 0 &&
+      !analyzer.CanProveEqual(layout->OutputShape()[0], buffer->shape[0])) {
+    PrimExpr input_size = Integer(1), output_size = Integer(1);
+    for (const auto &extent : layout->InputShape())
+      input_size *= extent;
+    for (const auto &extent : layout->OutputShape())
+      output_size *= extent;
+    if (analyzer.CanProve(output_size < input_size)) {
+      Array<PrimExpr> forward{InputPlaceholder(0)};
+      for (const auto &index : layout->GetForwardIndex())
+        forward.push_back(index);
+      Layout expanded(layout->InputShape(), forward);
+      if (fits_storage(expanded))
+        return expanded;
+    }
+  }
+  return layout;
+}
+
+static Array<PrimExpr>
+PreserveSharedStageStrides(const Buffer &buffer, const Layout &layout,
+                           const Array<PrimExpr> &output_shape) {
+  if (!IsSharedBuffer(buffer) || buffer->strides.empty())
+    return {};
+  arith::Analyzer analyzer;
+  if (buffer->shape.size() == output_shape.size()) {
+    bool equal = true;
+    for (size_t i = 0; i < output_shape.size(); ++i)
+      equal &= analyzer.CanProveEqual(buffer->shape[i], output_shape[i]);
+    if (equal)
+      return buffer->strides;
+  }
+  // A rank-changing per-stage layout may compact its inner dimensions, but
+  // cannot compact the gap between two physical pipeline stages.
+  if (output_shape.size() < 2 || layout->GetForwardIndex().empty() ||
+      !analyzer.CanProveEqual(layout->GetForwardIndex()[0],
+                              InputPlaceholder(0)) ||
+      !analyzer.CanProveEqual(output_shape[0], buffer->shape[0]))
+    return {};
+  Array<PrimExpr> strides;
+  PrimExpr stride = make_const(buffer->strides[0].dtype(), 1);
+  for (size_t i = output_shape.size(); i > 1; --i) {
+    strides.insert(strides.begin(), stride);
+    stride *= output_shape[i - 1];
+  }
+  if (!analyzer.CanProve(buffer->strides[0] >= stride))
+    return {};
+  strides.insert(strides.begin(), buffer->strides[0]);
+  return strides;
+}
+
 static Buffer makeBufferWithLayout(const Buffer &buffer, const Layout &layout,
                                    Map<Var, Var> &var_remap) {
   const auto *ptr_type =
@@ -98,9 +188,10 @@ static Buffer makeBufferWithLayout(const Buffer &buffer, const Layout &layout,
       output_shape.insert(output_shape.begin(), replicate_extent);
     }
   }
-  return Buffer(new_var, buffer->dtype, output_shape, {}, buffer->elem_offset,
-                buffer->name, buffer->data_alignment, buffer->offset_factor,
-                buffer->buffer_type, {}, buffer->span);
+  auto strides = PreserveSharedStageStrides(buffer, layout, output_shape);
+  return Buffer(new_var, buffer->dtype, output_shape, strides,
+                buffer->elem_offset, buffer->name, buffer->data_alignment,
+                buffer->offset_factor, buffer->buffer_type, {}, buffer->span);
 }
 
 // The function `makeBufferWithLayout` creates a new Buffer object based on the
@@ -372,6 +463,7 @@ private:
       for (auto [buffer, layout] : layout_map) {
         if (active_manual_layouts_.count(buffer))
           layout = active_manual_layouts_[buffer];
+        layout = ExpandLayoutToBufferShape(buffer, layout);
         Buffer remapped = makeBufferWithLayout(buffer, layout, var_remap_);
         if (buffer->is_explicit_alias) {
           auto backing = buffer_map_.find(buffer->data);
@@ -1148,9 +1240,10 @@ private:
       ICHECK(layout_override_steps_.count(key))
           << "ordered layout marker has no resolved declaration";
       for (const auto &[buffer, layout] : layout_override_steps_[key]) {
-        active_manual_layouts_.Set(buffer, layout);
-        layout_map_.Set(buffer, layout);
-        buffer_remap_.Set(buffer, RemapManualLayout(buffer, layout));
+        Layout expanded = ExpandLayoutToBufferShape(buffer, layout);
+        active_manual_layouts_.Set(buffer, expanded);
+        layout_map_.Set(buffer, expanded);
+        buffer_remap_.Set(buffer, RemapManualLayout(buffer, expanded));
       }
       return Evaluate(IntImm(DataType::Int(32), 0));
     }
@@ -1556,7 +1649,24 @@ tvm::transform::Pass LowerTileOp() {
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = reflection;
-  refl::GlobalDef().def("tl.transform.LowerTileOp", LowerTileOp);
+  refl::GlobalDef()
+      .def("tl.transform.LowerTileOp", LowerTileOp)
+      .def("tl.transform._TestingExpandLayoutToBufferInputShape",
+           [](Buffer buffer, Layout layout) {
+             return ExpandLayoutToBufferShape(buffer, layout)->InputShape();
+           })
+      .def("tl.transform._TestingExpandLayoutToBufferOutputShape",
+           [](Buffer buffer, Layout layout) {
+             return ExpandLayoutToBufferShape(buffer, layout)->OutputShape();
+           })
+      .def("tl.transform._TestingMakeBufferWithLayoutStrides",
+           [](Buffer buffer, Layout layout) {
+             Map<Var, Var> var_remap;
+             return makeBufferWithLayout(
+                        buffer, ExpandLayoutToBufferShape(buffer, layout),
+                        var_remap)
+                 ->strides;
+           });
 }
 } // namespace transform
 

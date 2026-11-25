@@ -25,8 +25,9 @@ class _LoopVarUseAnalyzer(PyStmtExprVisitor):
 class _ParallelLocalIndexCheckVisitor(PyStmtExprVisitor):
     """Reject local-buffer indices that depend on an enclosing parallel loop."""
 
-    def __init__(self) -> None:
+    def __init__(self, index_predicate=None) -> None:
         super().__init__()
+        self.index_predicate = index_predicate
         self.parallel_loop_stack: list[For] = []
 
     def visit_for_(self, op: For) -> None:
@@ -46,6 +47,8 @@ class _ParallelLocalIndexCheckVisitor(PyStmtExprVisitor):
         for loop in self.parallel_loop_stack:
             analyzer = _LoopVarUseAnalyzer(loop.loop_var)
             for index in indices:
+                if self.index_predicate is not None and self.index_predicate(buffer, loop, index):
+                    continue
                 analyzer.visit_expr(index)
             if analyzer.used:
                 raise ValueError(
@@ -65,18 +68,20 @@ class _ParallelLocalIndexCheckVisitor(PyStmtExprVisitor):
         super().visit_buffer_store_(op)
 
 
-def ParallelLocalIndexChecker():
+def ParallelLocalIndexChecker(index_predicate=None):
     """Reject indexing a thread-private local buffer with a T.Parallel loop variable.
 
     Local buffers have no cross-thread ownership layout. A local access may
     appear inside a parallel loop when its index is independent of the parallel
     loop variables, for example a replicated scalar ``scale_local[0]``. For an
     indexed per-thread loop, use ``T.serial``, ``T.vectorized``, or ``T.unroll``;
-    for distributed ownership, allocate a fragment instead.
+    for distributed ownership, allocate a fragment instead. A backend may supply
+    ``index_predicate(buffer, loop, index)`` to accept an index supported by its
+    local storage lowering; the default validation remains strict.
     """
 
     def pass_fn(func: PrimFunc, mod, ctx):
-        _ParallelLocalIndexCheckVisitor().visit_stmt(func.body)
+        _ParallelLocalIndexCheckVisitor(index_predicate).visit_stmt(func.body)
         return func
 
     return prim_func_pass(pass_fn, opt_level=0)

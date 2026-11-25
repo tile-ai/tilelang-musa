@@ -58,6 +58,7 @@ public:
                               const PrimFunc &func, std::ostream &os) final;
   void PrintExtraAttrs(const PrimFunc &f, std::ostream &os) final; // NOLINT(*)
   void VisitStmt_(const ForNode *op) final;
+  void VisitStmt_(const BindNode *op) final;
   void VisitStmt_(const EvaluateNode *op) final;
   void PrintStorageSync(const CallNode *op) final;
   void PrintStorageScope(const std::string &scope,

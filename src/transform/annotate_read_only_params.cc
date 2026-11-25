@@ -10,6 +10,7 @@
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace tvm {
@@ -35,25 +36,37 @@ public:
   // Try to resolve the underlying buffer data Var from a pointer-like
   // argument. Supports:
   //  - address_of(BufferLoad(...)) -> returns buffer->data
-  //  - BufferLoad(...)             -> returns buffer->data
+  //  - handle parameters, their pointer aliases and casts
   // Otherwise returns nullptr.
   const VarNode *ResolveDataVarFromPtrArg(const PrimExpr &arg) const {
-    if (const auto *call = arg.as<CallNode>()) {
+    if (const auto *var = arg.as<VarNode>()) {
+      auto alias = aliases_.find(var);
+      return alias == aliases_.end() ? var : alias->second;
+    } else if (const auto *cast = arg.as<CastNode>()) {
+      return ResolveDataVarFromPtrArg(cast->value);
+    } else if (const auto *call = arg.as<CallNode>()) {
       if (call->op.same_as(builtin::address_of())) {
         if (call->args.size() == 1U) {
           if (const auto *load = call->args[0].as<BufferLoadNode>()) {
-            return load->buffer->data.get();
+            return ResolveDataVarFromPtrArg(load->buffer->data);
           }
         }
       }
-    } else if (const auto *load = arg.as<BufferLoadNode>()) {
-      return load->buffer->data.get();
     }
     return nullptr;
   }
 
+  void VisitStmt_(const BindNode *op) final {
+    if (op->var.dtype().is_handle()) {
+      if (const VarNode *data = ResolveDataVarFromPtrArg(op->value)) {
+        aliases_[op->var.get()] = data;
+      }
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
   void VisitStmt_(const BufferStoreNode *op) final {
-    const VarNode *data = op->buffer->data.get();
+    const VarNode *data = ResolveDataVarFromPtrArg(op->buffer->data);
     if (param_or_data_vars_.count(data)) {
       written_.insert(data);
     }
@@ -64,7 +77,7 @@ public:
     // Detect tvm_access_ptr writes. Be conservative if rw_mask is non-constant.
     if (op->op.same_as(builtin::tvm_access_ptr())) {
       if (op->args.size() == 5U) {
-        if (const VarNode *buf = op->args[1].as<VarNode>()) {
+        if (const VarNode *buf = ResolveDataVarFromPtrArg(op->args[1])) {
           const IntImmNode *flag = op->args[4].as<IntImmNode>();
           bool maybe_write = true; // default conservative
           if (flag) {
@@ -90,10 +103,20 @@ public:
       const bool is_call_extern = op->op.same_as(builtin::call_extern());
 
       for (const PrimExpr &a : op->args) {
+        // An opaque external function can write through a bare pointer.
+        // Scalar BufferLoad arguments are values, not escaped addresses;
+        // explicit access_ptr read/write masks are handled by their own call.
+        if (op->op.same_as(builtin::call_extern()) && a.dtype().is_handle()) {
+          if (const VarNode *data = ResolveDataVarFromPtrArg(a)) {
+            if (param_or_data_vars_.count(data)) {
+              written_.insert(data);
+            }
+          }
+        }
         if (const auto *c = a.as<CallNode>()) {
           if (c->op.same_as(builtin::address_of()) && c->args.size() == 1U) {
             if (const auto *bl = c->args[0].as<BufferLoadNode>()) {
-              const VarNode *data = bl->buffer->data.get();
+              const VarNode *data = ResolveDataVarFromPtrArg(bl->buffer->data);
               if (param_or_data_vars_.count(data)) {
                 written_.insert(data);
               }
@@ -116,6 +139,7 @@ public:
 
 private:
   std::unordered_set<const VarNode *> param_or_data_vars_;
+  std::unordered_map<const VarNode *, const VarNode *> aliases_;
   std::unordered_set<const VarNode *> written_;
 };
 

@@ -32,6 +32,15 @@ def _allow_warp_specialized(target: Target) -> bool:
 
 
 def MUSAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
+    # tilelang.lower(target=...) is also a public entry point: unlike JIT
+    # compilation it need not be called inside a Target context. Layout and
+    # vectorization planners query Target.current(), so bind it for the full
+    # MUSA pipeline and restore the caller's context on return.
+    with target:
+        return _lower_musa_module(mod, target)
+
+
+def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     mod = LegalizeTF32Constants(mod)
     mod = tirx.transform.BindTarget(target)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)

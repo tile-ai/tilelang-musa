@@ -18,7 +18,7 @@ def should_enable_ast_print(pass_ctx: PassContext | None = None) -> bool:
     return bool(pass_ctx and pass_ctx.config.get(tilelang.PassConfigKey.TL_AST_PRINT_ENABLE, False))
 
 
-def PreLowerSemanticCheck(mod: IRModule) -> None:
+def PreLowerSemanticCheck(mod: IRModule, *, parallel_local_index_predicate=None) -> None:
     """Run backend-independent validation before lowering."""
 
     if not should_enable_prelower_semantic_check():
@@ -27,5 +27,5 @@ def PreLowerSemanticCheck(mod: IRModule) -> None:
     if should_enable_ast_print():
         tilelang.analysis.ASTPrinter()(mod)
     tilelang.analysis.NestedLoopChecker()(mod)
-    tilelang.analysis.ParallelLocalIndexChecker()(mod)
+    tilelang.analysis.ParallelLocalIndexChecker(parallel_local_index_predicate)(mod)
     tilelang.analysis.FragmentLoopChecker()(mod)

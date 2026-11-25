@@ -137,7 +137,7 @@ def lower_to_host_device_ir(
             _is_device_call = get_device_call(is_device_c=is_cpu_device_backend(target))
 
             # Run backend-independent semantic checks before target-specific lowering.
-            PreLowerSemanticCheck(mod)
+            PreLowerSemanticCheck(mod, parallel_local_index_predicate=context.module.parallel_local_index_predicate)
 
             mod = context.lower(mod)
 

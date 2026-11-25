@@ -264,6 +264,23 @@ CodeGenMUSA::CodeGenMUSA() { restrict_keyword_ = "__restrict__"; }
 
 void CodeGenMUSA::Init(bool output_ssa) { CodeGenC::Init(output_ssa); }
 
+void CodeGenMUSA::VisitStmt_(const BindNode *op) {
+  if (!op->var.dtype().is_handle() || !op->value.as<VarNode>()) {
+    CodeGenC::VisitStmt_(op);
+    return;
+  }
+  // Direct pointer aliases retain const on readonly parameters. Other handle
+  // expressions keep CodeGenC's existing typed/shared-pointer declarations.
+  std::string value = PrintExpr(op->value);
+  if (print_ssa_form_) {
+    ICHECK(!var_idmap_.count(op->var.get()));
+    var_idmap_[op->var.get()] = value;
+  } else {
+    PrintIndent();
+    stream << "auto " << AllocVarID(op->var.get()) << " = " << value << ";\n";
+  }
+}
+
 void CodeGenMUSA::PrintFunctionSignature(const ffi::String &function_name,
                                          const PrimFunc &func,
                                          std::ostream &os) {
@@ -297,6 +314,12 @@ void CodeGenMUSA::PrintFunctionSignature(const ffi::String &function_name,
     for (const tirx::Var &var : opt.value())
       non_restrict.insert(var.get());
   }
+  std::unordered_set<size_t> readonly;
+  if (auto indices =
+          func->GetAttr<ffi::Array<Integer>>("tl.readonly_param_indices")) {
+    for (const auto &index : indices.value())
+      readonly.insert(static_cast<size_t>(index->value));
+  }
   os << " " << function_name << "(";
   for (size_t i = 0; i < func->params.size(); ++i) {
     tirx::Var var = func->params[i];
@@ -325,6 +348,8 @@ void CodeGenMUSA::PrintFunctionSignature(const ffi::String &function_name,
       auto it = alloc_storage_scope_.find(var.get());
       if (it != alloc_storage_scope_.end())
         PrintStorageScope(it->second, os);
+      if (readonly.count(i))
+        os << "const ";
       CodeGenC::PrintType(GetType(var), os);
       if (no_alias && !non_restrict.count(var.get()))
         PrintRestrict(var, os);
@@ -636,7 +661,20 @@ void CodeGenMUSA::VisitStmt_(const tirx::ForNode *op) {
     }
     stream << "\n";
   }
-  CodeGenC::VisitStmt_(op);
+  Stmt body = op->body;
+  while (const auto *attr = body.as<AttrStmtNode>()) {
+    if (attr->attr_key != tl::attr::kLexicalAllocScope)
+      break;
+    body = attr->body;
+  }
+  if (body.same_as(op->body)) {
+    CodeGenC::VisitStmt_(op);
+  } else {
+    // The loop's braces already delimit a scope spanning its entire body.
+    For loop = ffi::GetRef<For>(op);
+    loop.CopyOnWrite()->body = std::move(body);
+    CodeGenC::VisitStmt_(loop.get());
+  }
 }
 
 void CodeGenMUSA::BindThreadIndex(const IterVar &iv) {
@@ -2895,6 +2933,16 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
 }
 
 void CodeGenMUSA::VisitStmt_(const AttrStmtNode *op) {
+  if (op->attr_key == tl::attr::kLexicalAllocScope) {
+    PrintIndent();
+    stream << "{\n";
+    int scope = BeginScope();
+    PrintStmt(op->body);
+    EndScope(scope);
+    PrintIndent();
+    stream << "}\n";
+    return;
+  }
   if (op->attr_key == "musa.rng_scope") {
     const std::string outer_state = random_state_;
     VisitStmt(op->body);

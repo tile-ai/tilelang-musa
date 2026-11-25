@@ -5,6 +5,7 @@ from tilelang.backend.module import BackendModule, register_backend
 from tilelang.backend.pass_pipeline import PassPipeline
 
 from . import codegen, execution_backend, pipeline
+from .analysis import is_thread_local_projection
 from .target import target_get_arch
 
 
@@ -21,5 +22,6 @@ BACKEND = register_backend(
         device_codegens={"musa": codegen.DEVICE_CODEGEN},
         execution_backends=execution_backend.EXECUTION_BACKENDS,
         host_codegens=STANDARD_HOST_CODEGENS,
+        parallel_local_index_predicate=is_thread_local_projection,
     )
 )

@@ -953,7 +953,12 @@ Fragment ParallelOpNode::ComputeLoopLayoutFromBuffer(
   Fragment result;
 
   if (IsCommonAccessIndice(buffer)) {
-    result = src_layout;
+    // Manual fragment maps are relative to the active participants. In a
+    // consumer branch [offset, offset + extent), normalize the physical thread
+    // id with that branch's range, not an implicit zero-based range.
+    result = src_layout->ThreadRange().defined()
+                 ? src_layout
+                 : src_layout->BindThreadRange(layout_args.thread_bounds);
   } else {
     Var rep("_rep");
     auto rep_iter =

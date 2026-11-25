@@ -9,6 +9,7 @@
 
 #include "builtin.h"
 #include "support/check.h"
+#include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/cast.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/tirx/expr.h>
@@ -152,26 +153,19 @@ PrimExpr MakeAccessPtrFromRegion(const BufferRegion &region, int rw_mask,
     ICHECK(ndim >= 2) << "Expect buffers with at least 2 dims";
   }
 
-  PrimExpr offset, extent;
+  ffi::Array<PrimExpr> indices;
+  for (const auto &range : region->region)
+    indices.push_back(range->min);
+  auto offsets = buf.OffsetOf(indices);
+  ICHECK_EQ(offsets.size(), 1U)
+      << "tvm_access_ptr requires a single physical address axis";
+  PrimExpr offset = offsets[0];
+  PrimExpr extent;
   if (ndim == 1) {
     // 1D: straightforward
     auto axis = region->region[0];
-    offset = axis->min;
     extent = axis->extent;
   } else {
-    // Compute row-major strides
-    std::vector<PrimExpr> strides(ndim);
-    PrimExpr one = make_const(buf->shape[0].dtype(), 1);
-    PrimExpr cur = one;
-    for (int i = ndim - 1; i >= 0; --i) {
-      strides[i] = cur;
-      cur = cur * buf->shape[i];
-    }
-    // Offset: sum_{i in [0..ndim-1]} min_i * stride_i
-    offset = make_const(buf->shape[0].dtype(), 0);
-    for (int i = 0; i < ndim; ++i) {
-      offset = offset + region->region[i]->min * strides[i];
-    }
     // Extent: last two extents product (elements)
     extent =
         region->region[ndim - 2]->extent * region->region[ndim - 1]->extent;
@@ -290,6 +284,14 @@ int to_CUtensorMapDataType(DataType dtype) {
     ICHECK(0) << dtype;
   }
   return static_cast<int>(tp);
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  namespace refl = tvm::ffi::reflection;
+  refl::GlobalDef().def(
+      "tl.op._TestingMakeAccessPtrFromRegionOffset", [](BufferRegion region) {
+        return MakeAccessPtrFromRegion(region, 1).as<CallNode>()->args[2];
+      });
 }
 
 } // namespace tl

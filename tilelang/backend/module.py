@@ -54,6 +54,8 @@ class BackendModule:
     # Identity of the toolchain used by this backend (0-arg or (execution_backend, pass_configs)).
     toolchain_stamp: ToolchainStamp | None = None
     _toolchain_stamp_arity: int = field(init=False, repr=False, compare=False, default=0)
+    # Optional ownership predicate for backend-specific local index lowering.
+    parallel_local_index_predicate: Callable[..., bool] | None = None
 
     def __post_init__(self) -> None:
         target_kinds = tuple(self.target_kinds)
