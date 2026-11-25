@@ -34,6 +34,23 @@ _DTYPES = (
 _TARGET = {"kind": "musa", "arch": "mp_31"}
 
 
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_single_warp_broadcast_and_legacy_xor():
+    @T.prim_func
+    def kernel(output: T.Tensor((32, 2), T.int32)):
+        with T.Kernel(1, threads=32):
+            tx = T.get_thread_binding()
+            output[tx, 0] = T.shfl_sync(tx * 10, 31)
+            output[tx, 1] = T.shfl_xor(tx, 1)
+
+    compiled = tilelang.compile(kernel, target=_TARGET, out_idx=[0])
+    source = compiled.get_kernel_source()
+    assert "tl::shfl_sync<" in source
+    assert "tl::shfl_xor_sync<" in source
+    expected = torch.stack([torch.full((32,), 310, dtype=torch.int32), torch.arange(32, dtype=torch.int32) ^ 1], dim=1)
+    torch.testing.assert_close(compiled().cpu(), expected, rtol=0, atol=0)
+
+
 def _lower(func, pass_configs=None):
     target = tvm.target.Target(_TARGET)
     with target, tvm.transform.PassContext(config=pass_configs or {}):

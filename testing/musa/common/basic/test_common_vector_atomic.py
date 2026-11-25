@@ -138,6 +138,49 @@ def test_musa_tiled_atomic_add_vectorization():
     )
     out = kernel()
     torch.musa.synchronize()
-    torch.testing.assert_close(
-        out.cpu(), torch.arange(1, 5, dtype=torch.float32), atol=0, rtol=0
-    )
+    torch.testing.assert_close(out.cpu(), torch.arange(1, 5, dtype=torch.float32), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype,lanes", [(T.float16, 2), (T.float32, 2), (T.float32, 4)])
+@tilelang.testing.requires_musa
+def test_parallel_explicit_vector_atomic(dtype, lanes):
+    rows, cols, tile_m, tile_n = (32, 64, 8, 16) if lanes == 2 else (16, 64, 4, 4)
+
+    @T.prim_func
+    def program(src: T.Tensor((rows, cols), dtype), dst: T.Tensor((rows, cols), dtype)):
+        with T.Kernel(rows // tile_m, cols // tile_n, threads=32) as (bx, by):
+            for i, j in T.Parallel(tile_m, tile_n // lanes):
+                row, col = bx * tile_m + i, by * tile_n + j * lanes
+                if lanes == 2:
+                    T.atomic_addx2(dst[row, col], src[row, col])
+                else:
+                    T.atomic_addx4(dst[row, col], src[row, col])
+
+    kernel = tilelang.compile(program, target="musa", execution_backend="tvm_ffi")
+    assert f"tl::AtomicAddx{lanes}(" in kernel.get_kernel_source()
+    torch_dtype = {T.float16: torch.float16, T.float32: torch.float32}[dtype]
+    values = torch.randn((rows, cols), generator=torch.Generator().manual_seed(2333)).to(torch_dtype)
+    output = torch.zeros((rows, cols), dtype=torch_dtype, device="musa")
+    kernel(values.to("musa"), output)
+    torch.musa.synchronize()
+    torch.testing.assert_close(output.cpu(), values, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("dtype,lanes", [(T.float32, 2), (T.float32, 4), (T.float16, 2), (T.bfloat16, 2)])
+@tilelang.testing.requires_musa
+def test_small_parallel_atomic_vectorization(dtype, lanes):
+    @T.prim_func
+    def program(dst: T.Tensor((lanes,), dtype)):
+        with T.Kernel(1, threads=1):
+            local = T.alloc_fragment((lanes,), dtype)
+            for i in T.Parallel(lanes):
+                local[i] = T.cast(i + 1, dtype)
+                dst[i] = T.cast(0, dtype)
+            for i in T.Parallel(lanes):
+                T.atomic_add(dst[i], local[i])
+
+    kernel = tilelang.compile(program, target="musa", execution_backend="tvm_ffi", out_idx=[0])
+    code = kernel.get_kernel_source()
+    assert "tl::AtomicAdd(" in code or f"tl::AtomicAddx{lanes}(" in code
+    expected = torch.arange(1, lanes + 1, dtype=getattr(torch, str(dtype)))
+    torch.testing.assert_close(kernel().cpu(), expected, atol=0, rtol=0)

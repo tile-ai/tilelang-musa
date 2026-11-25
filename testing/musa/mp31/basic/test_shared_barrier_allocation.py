@@ -5,6 +5,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
+from tvm import tirx
 
 
 _TARGET = {"kind": "musa", "arch": "mp_31"}
@@ -13,6 +14,52 @@ _CONFIG = {
     tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
     tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
 }
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_shared_barrier_lowered_ids(dynamic):
+    @T.prim_func
+    def kernel():
+        with T.Kernel(1, threads=128):
+            barriers = T.alloc_barrier([128, 128, 128, 128] if dynamic else [128, 256])
+            if dynamic:
+                for k in T.serial(2):
+                    T.barrier_arrive(barriers[k % 2])
+                    T.ptx_arrive_barrier_expect_tx(barriers[k % 2 + 2], 64)
+            else:
+                T.barrier_arrive(barriers[0])
+                T.ptx_arrive_barrier_expect_tx(barriers[1], 64)
+
+    target = tvm.target.Target(_TARGET)
+    with target, tvm.transform.PassContext(config=_CONFIG):
+        artifact = tilelang.lower(kernel, target=target, enable_device_compile=False)
+    source = artifact.kernel_source
+    assert f"tl::tme_barrier_record({4 if dynamic else 2});" in source
+    assert "barrier_alloc" not in source
+    calls = []
+
+    def visit(node):
+        if isinstance(node, tirx.Call):
+            calls.append(node)
+        if isinstance(node, tirx.AllocBuffer):
+            assert node.buffer.scope() != "shared.barrier"
+
+    for function in artifact.device_mod.functions.values():
+        tirx.stmt_functor.post_order_visit(function.body, visit)
+    arrivals = [
+        call
+        for call in calls
+        if getattr(call.op, "name", "")
+        in {
+            "tirx.ptx_arrive_barrier",
+            "tirx.ptx_arrive_barrier_expect_tx",
+        }
+    ]
+    assert len(arrivals) == 2
+    assert all(not isinstance(call.args[0], tirx.BufferLoad) for call in arrivals)
+    if dynamic:
+        assert any(isinstance(call.args[0], tirx.Add) for call in arrivals)
 
 
 def _nested_kernel():

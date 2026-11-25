@@ -2,6 +2,13 @@
 
 from tvm import tirx
 
+from tilelang.language.builtin import (
+    _DEFAULT_SHFL_WIDTH,
+    _FULL_WARP_MASK,
+)
+from tilelang.language.builtin import (
+    shfl_sync as _common_shfl_sync,
+)
 
 _LSU_INNER_PERSISTENCE = {
     "cache_none": 0,
@@ -28,6 +35,28 @@ _LSU_SCALAR_DTYPES = {
     "float32",
     "float64",
 }
+
+
+def shfl_sync(
+    value: int | tirx.PrimExpr,
+    srcLane: int | tirx.PrimExpr,
+    width: int | tirx.PrimExpr = _DEFAULT_SHFL_WIDTH,
+    mask: int | tirx.PrimExpr = _FULL_WARP_MASK,
+):
+    """Support MUSA's legacy mask-first form alongside the common signature.
+
+    Only buffer values and floating expressions disambiguate the legacy form;
+    an integer expression in the lane slot keeps the common interpretation.
+    """
+    legacy_value = isinstance(srcLane, tirx.BufferLoad) or (
+        isinstance(srcLane, tirx.PrimExpr) and str(srcLane.dtype).startswith(("float", "bfloat"))
+    )
+    if isinstance(value, int) and value == 0xFFFFFFFF and legacy_value:
+        old_mask = value
+        value, srcLane = srcLane, width
+        width = mask if mask is not _FULL_WARP_MASK else _DEFAULT_SHFL_WIDTH
+        mask = old_mask
+    return _common_shfl_sync(tirx.convert(value), srcLane, width, mask)
 
 
 def _normalize_lsu_hint(value: str | int | tirx.IntImm, name: str, mapping: dict[str, int], maximum: int) -> int:
@@ -226,6 +255,7 @@ def lsu_ld_cache_hint(
 
 
 __all__ = [
+    "shfl_sync",
     "__ffs",
     "mul_half_float_to_bfloat16_x4",
     "fence_sys",

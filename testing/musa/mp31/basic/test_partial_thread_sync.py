@@ -103,3 +103,87 @@ def test_partial_sync_reject_invalid_count(count):
 def test_partial_sync_reject_count_mismatch():
     with pytest.raises(Exception, match="different thread counts"):
         _lower(_invalid_kernel(0, 128, 64), _CONFIG)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("computed", [False, True])
+def test_variable_partial_sync_codegen(computed):
+    @T.prim_func
+    def kernel(output: T.Tensor((1,), T.int32)):
+        with T.Kernel(1, threads=256):
+            tx = T.get_thread_binding()
+            logical_id = tx % 4 if computed else T.int32(1)
+            if not computed:
+                T.sync_threads(logical_id)
+            T.sync_threads(logical_id, 256 if computed else 128)
+            if tx == 0:
+                output[0] = 1
+
+    # These develop cases inspect codegen only: their declared counts do not
+    # describe valid independent participant groups, so do not execute them.
+    compiled = tilelang.compile(kernel, target=_TARGET, out_idx=[0])
+    source = compiled.get_kernel_source()
+    assert f"tl::tme_barrier_record({4 if computed else 1});" in source
+    assert "tl::tme_barrier_arrive(" in source
+    assert "tl::tme_barrier_wait(" in source
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("with_pool", [False, True])
+def test_dynamic_partial_sync_independent_groups(with_pool):
+    @T.prim_func
+    def kernel(A: T.Tensor((256,), T.int32), B: T.Tensor((256,), T.int32)):
+        with T.Kernel(1, threads=256):
+            tx = T.get_thread_binding()
+            shared = T.alloc_shared((256,), T.int32)
+            if with_pool:
+                pool = T.alloc_barrier(32)
+                if tx < 32:
+                    T.barrier_arrive(pool[0])
+                T.barrier_wait(pool[0], 0)
+            for step in T.serial(5):
+                shared[tx] = A[tx] + step
+                T.sync_threads(tx // 64, 64)
+                B[tx] = shared[tx ^ 32]
+                T.sync_threads(tx // 64, 64)
+
+    source = _lower(kernel, _CONFIG)
+    assert f"tl::tme_barrier_record({5 if with_pool else 4});" in source
+    assert "__musa_partial_barrier_phase_3" in source
+    for index in range(4):
+        assert f"__musa_partial_barrier_phase_{index}[0] = 0;" in source
+    compiled = tilelang.compile(kernel, target=_TARGET, out_idx=[1], pass_configs=_CONFIG)
+    values = (torch.arange(256, dtype=torch.int32) * 13 - 41).to("musa")
+    expected = values.cpu()[torch.arange(256, dtype=torch.int64) ^ 32] + 4
+    for _ in range(3):
+        torch.testing.assert_close(compiled(values).cpu(), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("kind", ["unbounded", "too_many", "negative"])
+def test_dynamic_partial_sync_reject_unbounded_ids(kind):
+    @T.prim_func
+    def kernel(output: T.Tensor((256,), T.int32), selector: T.int32):
+        with T.Kernel(1, threads=256):
+            tx = T.get_thread_binding()
+            logical_id = selector if kind == "unbounded" else tx % 33 if kind == "too_many" else tx - 1
+            T.sync_threads(logical_id, 64)
+            output[tx] = 1
+
+    expected = "at most 32 bounded dynamic ids" if kind == "too_many" else "non-negative int32 barrier id"
+    with pytest.raises(Exception, match=expected):
+        _lower(kernel, _CONFIG)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_named_barrier_arrive_musa_guard():
+    # A MUSA-only build need not register the CUDA named-barrier opcode.
+    with pytest.raises((AttributeError, tvm.TVMError), match="named_barrier_arrive"):
+
+        @T.prim_func
+        def kernel(inp: T.Tensor((1,), T.int32), out: T.Tensor((1,), T.int32)):
+            with T.Kernel(1, threads=64):
+                T.named_barrier_arrive(10, 64)
+                T.copy(inp, out)
+
+        tilelang.compile(kernel, target=_TARGET, out_idx=[1])

@@ -22,6 +22,27 @@ _PASS_CONFIGS = {
 }
 
 
+@tilelang.testing.requires_musa
+def test_single_warp_global_exchange():
+    @T.prim_func
+    def kernel(A: T.Tensor((1,), T.int32), B: T.Tensor((1,), T.int32)):
+        with T.Kernel(1, threads=32):
+            tx = T.get_thread_binding()
+            if tx == 0:
+                T.call_extern("void", "__nanosleep", 100)
+                A[0] = -1
+            T.sync_warp()
+            if tx == 1:
+                B[0] = A[0]
+
+    compiled = tilelang.compile(kernel, target="musa", pass_configs=_PASS_CONFIGS)
+    _check_source(compiled.get_kernel_source())
+    a = torch.zeros((1,), dtype=torch.int32, device="musa")
+    b = torch.full_like(a, 777)
+    compiled(a, b)
+    torch.testing.assert_close(b.cpu(), torch.tensor([-1], dtype=torch.int32), rtol=0, atol=0)
+
+
 def _exchange_kernel(mask=None, kind="musa", only_first_warp=False):
     @T.prim_func
     def kernel(

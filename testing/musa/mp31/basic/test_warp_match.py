@@ -17,6 +17,24 @@ _TARGET = {"kind": "musa", "arch": "mp_31"}
 _SENTINEL = 0x12345678
 
 
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_single_warp_match_halves_and_all():
+    @T.prim_func
+    def kernel(output: T.Tensor((32, 3), T.int32)):
+        with T.Kernel(1, threads=32):
+            tx = T.get_thread_binding()
+            output[tx, 0] = T.Cast(T.int32, T.match_any_sync(T.if_then_else(tx < 16, 1, 2)))
+            output[tx, 1] = T.Cast(T.int32, T.match_all_sync(7))
+            output[tx, 2] = T.Cast(T.int32, T.match_all_sync(tx))
+
+    compiled = tilelang.compile(kernel, target=_TARGET, out_idx=[0])
+    source = compiled.get_kernel_source()
+    assert "tl::match_any_sync<" in source
+    assert "tl::match_all_sync<" in source
+    expected = torch.tensor([[0xFFFF if i < 16 else -0x10000, -1, 0] for i in range(32)], dtype=torch.int32)
+    torch.testing.assert_close(compiled().cpu(), expected, rtol=0, atol=0)
+
+
 def _lower(func, pass_configs=None):
     target = tvm.target.Target(_TARGET)
     with target, tvm.transform.PassContext(config=pass_configs or {}):

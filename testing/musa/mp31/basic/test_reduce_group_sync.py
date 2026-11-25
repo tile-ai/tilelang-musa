@@ -14,6 +14,106 @@ _CONFIG = {
 }
 
 
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("scope", [(256, 0, 256), (96, 32, 64), (256, 64, 128)])
+@pytest.mark.parametrize("batch", [1, 4])
+def test_multigroup_default_pipeline(scope, batch):
+    import re
+
+    threads, offset, participants = scope
+    kernel = tilelang.compile(_kernel(threads, offset, participants, batch), target=_TARGET, execution_backend="tvm_ffi")
+    code = kernel.get_kernel_source()
+    assert f"tl::AllReduce<tl::SumOp, 64, 1, {offset}, tl::ReduceBarrier" in code
+    for barrier in (1, 2):
+        assert f"tl::tme_barrier_init_arrival({barrier}, (({participants} + 31) / 32), 0)" in code
+    if batch > 1:
+        assert re.search(rf",\s*{batch},\s*{participants}>::run_batch", code)
+    device_func = next(iter(kernel.artifact.device_mod.functions.values()))
+    assert int(device_func.attrs["dyn_shared_memory_buf"]) >= participants * batch * 4
+    values = torch.randn((32, 256), generator=torch.Generator().manual_seed(1))
+    expected = values.double().sum(1).float()
+    source = values.to("musa")
+    output = torch.empty((32,), dtype=torch.float32, device="musa")
+    for _ in range(100):
+        output.fill_(float("nan"))
+        kernel(source, output)
+        torch.testing.assert_close(output.cpu(), expected, atol=1e-4, rtol=1e-4)
+
+
+def _cross_warp_program(thread_y=1, batch=1, finalize=False):
+    rows, columns = (4, 128) if finalize else (32, 512)
+
+    @T.prim_func
+    def program(src: T.Tensor((rows, columns), T.float32), dst: T.Tensor((rows,), T.float32)):
+        with T.Kernel(1, threads=(128, thread_y)):
+            values = T.alloc_fragment((rows, columns), T.float32)
+            T.copy(src, values)
+            if finalize:
+                result = T.alloc_reducer((rows,), T.float32, replication="all")
+                T.clear(result)
+                for i, j in T.Parallel(rows, columns):
+                    result[i] += values[i, j]
+                T.finalize_reducer(result, batch=batch)
+                T.copy(result, dst)
+            else:
+                result = T.alloc_fragment((rows,), T.float32)
+                T.reduce_sum(values, result, dim=1, batch=batch)
+                T.copy(result, dst)
+
+    return program
+
+
+def _check_cross_warp_barriers(code, participants):
+    import re
+
+    match = re.search(r"AllReduce<tl::SumOp,\s*(\d+),", code)
+    assert match and int(match.group(1)) > 32
+    assert "tl::ReduceBarrier" in code
+    for barrier in (1, 2):
+        assert f"tl::tme_barrier_init_arrival({barrier}, (({participants} + 31) / 32), 0)" in code
+
+
+@pytest.mark.parametrize("batch", [1, 4])
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_cross_warp_workspace_reuse(batch):
+    kernel = tilelang.compile(_cross_warp_program(batch=batch), target=_TARGET, out_idx=[1], execution_backend="tvm_ffi")
+    code = kernel.get_kernel_source()
+    _check_cross_warp_barriers(code, 128)
+    assert ("::run_batch(" in code) is (batch > 1)
+    values = torch.randn((32, 512), generator=torch.Generator().manual_seed(2333))
+    torch.testing.assert_close(kernel(values.to("musa")).cpu(), values.sum(1), atol=1e-2, rtol=1e-2)
+    for _ in range(32):
+        values = torch.randint(-4, 5, (32, 512)).float()
+        torch.testing.assert_close(kernel(values.to("musa")).cpu(), values.sum(1), atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_thread_y_reduction_codegen():
+    # The original thread-y regression is compile-only, not a runtime test.
+    kernel = tilelang.compile(_cross_warp_program(thread_y=4), target=_TARGET, execution_backend="tvm_ffi")
+    code = kernel.get_kernel_source()
+    assert "tl::AllReduce<" in code
+    assert "AllReduceSubgroup<" not in code
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_finalize_cross_warp_named_barriers():
+    # Select the wide collective explicitly: the current default epoch planner
+    # may legally complete this small shape within each warp instead.
+    values = torch.randn((4, 128), generator=torch.Generator().manual_seed(2333))
+    for baseline in (False, True):
+        kernel = tilelang.compile(
+            _cross_warp_program(finalize=True),
+            target=_TARGET,
+            out_idx=[1],
+            execution_backend="tvm_ffi",
+            pass_configs={"tl.reducer_force_baseline": baseline},
+        )
+        if baseline:
+            _check_cross_warp_barriers(kernel.get_kernel_source(), 128)
+        torch.testing.assert_close(kernel(values.to("musa")).cpu(), values.sum(1), atol=1e-2, rtol=1e-2)
+
+
 def _kernel(threads=256, offset=0, participants=256, batch=1, dtype="float32", kind="sum"):
     reduce = {
         "sum": T.reduce_sum,

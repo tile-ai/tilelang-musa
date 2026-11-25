@@ -100,6 +100,8 @@ TL_DEVICE void tme_barrier_add_trans(int barrier_id, int trans_count) {
 }
 
 TL_DEVICE void tme_barrier_arrive(int barrier_id) {
+  // Complete shared-memory accesses before publishing the arrival.
+  __threadfence_block();
   __musa::async_barrier barrier(barrier_id);
   barrier.arrive();
 }
@@ -107,6 +109,9 @@ TL_DEVICE void tme_barrier_arrive(int barrier_id) {
 TL_DEVICE void tme_barrier_wait(int barrier_id, int phase_id) {
   __musa::async_barrier barrier(barrier_id);
   barrier.wait(phase_id);
+  // Order shared-memory accesses after the completed producer/consumer phase.
+  // This also protects buffer reuse when the consumer uses scalar FMA loads.
+  __threadfence_block();
 }
 
 TL_DEVICE void prefetch_tma_descriptor(const MUtensorDescriptor &descriptor) {

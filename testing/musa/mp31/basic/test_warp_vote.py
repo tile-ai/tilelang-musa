@@ -15,6 +15,30 @@ _TARGET = {"kind": "musa", "arch": "mp_31"}
 _FULL_MASK = 0xFFFFFFFF
 
 
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("operation", ["any", "all", "ballot", "ffs"])
+def test_single_warp_vote_and_first_set_lane(operation):
+    @T.prim_func
+    def kernel(output: T.Tensor((32,), T.int64)):
+        with T.Kernel(1, threads=32):
+            tx = T.get_thread_binding()
+            if operation == "any":
+                output[tx] = T.any_sync(tx == 0)
+            elif operation == "all":
+                output[tx] = T.all_sync(1)
+            elif operation == "ballot":
+                output[tx] = T.ballot_sync(tx == 0)
+            else:
+                output[tx] = T.__ffs(T.ballot_sync(tx >= 7)) - 1
+
+    compiled = tilelang.compile(kernel, target=_TARGET, out_idx=[0])
+    source = compiled.get_kernel_source()
+    name = {"any": "any_sync", "all": "all_sync", "ballot": "ballot_sync", "ffs": "ffsll"}[operation]
+    assert f"tl::{name}(" in source
+    expected = torch.full((32,), 7 if operation == "ffs" else 1, dtype=torch.int64)
+    torch.testing.assert_close(compiled().cpu(), expected, rtol=0, atol=0)
+
+
 def _dtype(name):
     return "uint64" if name == "ballot_sync" else "int32"
 

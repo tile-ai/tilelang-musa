@@ -84,6 +84,40 @@ def test_musa_block_predicate_sync_common_export():
 
 
 @tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "name,pattern,expected",
+    [
+        ("syncthreads_count", "half", 16),
+        ("syncthreads_and", "all", 1),
+        ("syncthreads_and", "all_but_first", 0),
+        ("syncthreads_or", "first", 1),
+        ("syncthreads_or", "none", 0),
+    ],
+)
+def test_single_warp_block_predicates(name, pattern, expected):
+    vote = getattr(T, name)
+
+    @T.prim_func
+    def kernel(output: T.Tensor((32,), T.int32)):
+        with T.Kernel(1, threads=32):
+            tx = T.get_thread_binding()
+            if pattern == "half":
+                output[tx] = vote(tx < 16)
+            elif pattern == "all":
+                output[tx] = vote(1)
+            elif pattern == "all_but_first":
+                output[tx] = vote(tx != 0)
+            elif pattern == "first":
+                output[tx] = vote(tx == 0)
+            else:
+                output[tx] = vote(0)
+
+    compiled = tilelang.compile(kernel, target=_TARGET, out_idx=[0])
+    _check_source(compiled.get_kernel_source(), name)
+    torch.testing.assert_close(compiled().cpu(), torch.full((32,), expected, dtype=torch.int32), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
 @pytest.mark.parametrize("name", _OPS)
 @pytest.mark.parametrize("threads", [32, 128, 256])
 @pytest.mark.parametrize("pattern", ["none", "all", "mixed"])
