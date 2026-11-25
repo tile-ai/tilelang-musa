@@ -74,7 +74,7 @@ inline LowerArgs ScopedReduceArgs(const ReduceOpNode &op, const LowerArgs &args,
   for (const auto &step : plan.thread_steps) {
     if (step.ReducingThreads() > 32) {
       scoped.thread_bounds = backend::reduce::ResolveAllReduceThreadRange(
-          backend::reduce::ComputeReducerLayout(layout, op.dim),
+          ComputeReducerLayout(layout, op.dim),
           args.thread_bounds, args.target);
       break;
     }

@@ -138,7 +138,9 @@ public:
     return {0, 0};
   }
 
-  static bool ReuseExistingSharedLayout(String gemm_inst) {
+  static bool ReuseExistingSharedLayout(String gemm_inst, const tl::Gemm &,
+                                        const Buffer &, const Layout &,
+                                        const Target &) {
     if (gemm_inst == kFMA) {
       return false;
     }
