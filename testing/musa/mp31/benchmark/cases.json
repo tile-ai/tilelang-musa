@@ -1,0 +1,1715 @@
+{
+  "frozen_commit": "98ebe6768b8123def5b04bbbde03bd89e8fd2106",
+  "cases": [
+    {
+      "source": "mate",
+      "name": "gdn_decode_b128_h16_32_d128_bf16",
+      "source_uid": "2ca2510b34524232",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b128_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b128_h16_64_d128_bf16",
+      "source_uid": "b3a806fffda91b79",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b128_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b128_h8_16_d128_bf16",
+      "source_uid": "111df03c8c4587ea",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b128_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b16_h16_32_d128_bf16",
+      "source_uid": "591fb4bb0ca584be",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b16_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b16_h16_64_d128_bf16",
+      "source_uid": "a129824b82f27177",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b16_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b16_h8_16_d128_bf16",
+      "source_uid": "59113e3d6abd448",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b16_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b1_h16_32_d128_bf16",
+      "source_uid": "8bbfb89948ba23cf",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b1_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b1_h16_64_d128_bf16",
+      "source_uid": "58d8c9f75b7b1ff0",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b1_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b1_h8_16_d128_bf16",
+      "source_uid": "3cd22069a205af0f",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b1_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b256_h16_32_d128_bf16",
+      "source_uid": "a6b546ffd552f3ea",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b256_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b256_h16_64_d128_bf16",
+      "source_uid": "d9240d3ad58b65a8",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b256_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b256_h8_16_d128_bf16",
+      "source_uid": "1ab08381038e2230",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b256_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b2_h16_32_d128_bf16",
+      "source_uid": "14a776fc8da70479",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b2_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b2_h16_64_d128_bf16",
+      "source_uid": "57e9e2a937b42f09",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b2_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b2_h8_16_d128_bf16",
+      "source_uid": "e45042ef639ac175",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b2_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b32_h16_32_d128_bf16",
+      "source_uid": "34d0d1bcdeacdcf2",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b32_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b32_h16_64_d128_bf16",
+      "source_uid": "b2a4007180ea6faa",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b32_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b32_h8_16_d128_bf16",
+      "source_uid": "266707fc74c20076",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b32_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b4_h16_32_d128_bf16",
+      "source_uid": "658e6c915eeb83ed",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b4_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b4_h16_64_d128_bf16",
+      "source_uid": "7e89ed0522ab709c",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b4_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b4_h8_16_d128_bf16",
+      "source_uid": "e814df24b143c145",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b4_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b512_h16_32_d128_bf16",
+      "source_uid": "5c54beb9dd1b9de",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b512_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b512_h16_64_d128_bf16",
+      "source_uid": "51ea492a5925b0f5",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b512_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b512_h8_16_d128_bf16",
+      "source_uid": "de5435173f1adb0d",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b512_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b64_h16_32_d128_bf16",
+      "source_uid": "d9f7572dd7565031",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b64_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b64_h16_64_d128_bf16",
+      "source_uid": "a2d1e24efd805c42",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b64_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b64_h8_16_d128_bf16",
+      "source_uid": "1a83fd67cffc1857",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b64_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b8_h16_32_d128_bf16",
+      "source_uid": "9b3a927877785ec0",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b8_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b8_h16_64_d128_bf16",
+      "source_uid": "8a807fb3eba7df02",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b8_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_decode_b8_h8_16_d128_bf16",
+      "source_uid": "b09d7cdeb8fe231b",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_decode_b8_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t2_h16_32_d128_bf16",
+      "source_uid": "1bcae8d45dd7593f",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t2_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t2_h16_48_d128_bf16",
+      "source_uid": "2b9804476eb8d64f",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t2_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t2_h16_64_d128_bf16",
+      "source_uid": "a6f6e6eb0edb107b",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t2_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t2_h8_16_d128_bf16",
+      "source_uid": "849cc9e7a0283a45",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t2_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t3_h16_32_d128_bf16",
+      "source_uid": "a3f0b38037f483c0",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t3_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t3_h16_48_d128_bf16",
+      "source_uid": "a82ebefe61656e4d",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t3_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t3_h16_64_d128_bf16",
+      "source_uid": "87a0b9df0cb42ba8",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t3_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t3_h8_16_d128_bf16",
+      "source_uid": "ed18c0c34b2739eb",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t3_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t4_h16_32_d128_bf16",
+      "source_uid": "cd07b8a9e2e1c1fc",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t4_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t4_h16_48_d128_bf16",
+      "source_uid": "262bd56cfe1b3cbf",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t4_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t4_h16_64_d128_bf16",
+      "source_uid": "7a76c3ee25c6e8b5",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t4_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t4_h8_16_d128_bf16",
+      "source_uid": "1bb4a55fd38baa41",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t4_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t8_h16_32_d128_bf16",
+      "source_uid": "1950e9b54daf1efb",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t8_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t8_h16_48_d128_bf16",
+      "source_uid": "e8e136a5c3d80fe2",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t8_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t8_h16_64_d128_bf16",
+      "source_uid": "a4085f0577e1e47",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t8_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b128_t8_h8_16_d128_bf16",
+      "source_uid": "3fdd772b20ba154",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b128_t8_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t2_h16_32_d128_bf16",
+      "source_uid": "da11caa2e252dd45",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t2_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t2_h16_48_d128_bf16",
+      "source_uid": "f7ed36f8f4d3e9a7",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t2_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t2_h16_64_d128_bf16",
+      "source_uid": "912664aa2573ffe6",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t2_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t2_h8_16_d128_bf16",
+      "source_uid": "ba87ecc61bb6d8cd",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t2_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t3_h16_32_d128_bf16",
+      "source_uid": "e56358b3424dcece",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t3_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t3_h16_48_d128_bf16",
+      "source_uid": "93828d5296b21be7",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t3_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t3_h16_64_d128_bf16",
+      "source_uid": "3cd0a850a7d4ed0f",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t3_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t3_h8_16_d128_bf16",
+      "source_uid": "829f1c8da6d1d3e4",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t3_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t4_h16_32_d128_bf16",
+      "source_uid": "cfaa6c452ac1c6af",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t4_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t4_h16_48_d128_bf16",
+      "source_uid": "51d1c485ba6bb403",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t4_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t4_h16_64_d128_bf16",
+      "source_uid": "f0717dbacdc24060",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t4_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t4_h8_16_d128_bf16",
+      "source_uid": "1477df12439a572d",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t4_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t8_h16_32_d128_bf16",
+      "source_uid": "77c64594e0ba835e",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t8_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t8_h16_48_d128_bf16",
+      "source_uid": "217b24f11184b547",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t8_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t8_h16_64_d128_bf16",
+      "source_uid": "d197e721a7140f23",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t8_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b16_t8_h8_16_d128_bf16",
+      "source_uid": "912d64c54a123b0b",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b16_t8_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t2_h16_32_d128_bf16",
+      "source_uid": "333d350a3a930c42",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t2_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t2_h16_48_d128_bf16",
+      "source_uid": "df69b483f8d4e5cc",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t2_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t2_h16_64_d128_bf16",
+      "source_uid": "96e5c613a0c051ac",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t2_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t2_h8_16_d128_bf16",
+      "source_uid": "5f2d767389314053",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t2_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t3_h16_32_d128_bf16",
+      "source_uid": "900583a856487772",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t3_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t3_h16_48_d128_bf16",
+      "source_uid": "155e3994029dccc9",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t3_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t3_h16_64_d128_bf16",
+      "source_uid": "dc6cef5a1c7419ed",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t3_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t3_h8_16_d128_bf16",
+      "source_uid": "f85e03a141efe828",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t3_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t4_h16_32_d128_bf16",
+      "source_uid": "d29df9b4ae11e712",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t4_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t4_h16_48_d128_bf16",
+      "source_uid": "618eb492840ba25c",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t4_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t4_h16_64_d128_bf16",
+      "source_uid": "68ae24ee6c68cccc",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t4_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t4_h8_16_d128_bf16",
+      "source_uid": "bf2a7b2820b9cf",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t4_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t8_h16_32_d128_bf16",
+      "source_uid": "4b7b6ecbaa1a47ad",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t8_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t8_h16_48_d128_bf16",
+      "source_uid": "3cf568bd8887d8da",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t8_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t8_h16_64_d128_bf16",
+      "source_uid": "149ec25f40c763f7",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t8_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b1_t8_h8_16_d128_bf16",
+      "source_uid": "fe5ba7c6d50ac61",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b1_t8_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t2_h16_32_d128_bf16",
+      "source_uid": "e43e4673053bb6f0",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t2_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t2_h16_48_d128_bf16",
+      "source_uid": "3ee8452dc56377af",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t2_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t2_h16_64_d128_bf16",
+      "source_uid": "84ea975d049f2b04",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t2_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t2_h8_16_d128_bf16",
+      "source_uid": "3eff4db929cc6420",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t2_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t3_h16_32_d128_bf16",
+      "source_uid": "3ceff03850d46589",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t3_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t3_h16_48_d128_bf16",
+      "source_uid": "a9e3fa7cb3b2078b",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t3_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t3_h16_64_d128_bf16",
+      "source_uid": "cdf6777eab45cf51",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t3_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t3_h8_16_d128_bf16",
+      "source_uid": "4bd1a0a308fb93c9",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t3_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t4_h16_32_d128_bf16",
+      "source_uid": "408dc525e4f69b6f",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t4_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t4_h16_48_d128_bf16",
+      "source_uid": "98ce69ab4d471840",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t4_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t4_h16_64_d128_bf16",
+      "source_uid": "d1ad3de00907cfd",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t4_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t4_h8_16_d128_bf16",
+      "source_uid": "f353bd0ba366b18",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t4_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t8_h16_32_d128_bf16",
+      "source_uid": "b922f457c88cefa7",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t8_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t8_h16_48_d128_bf16",
+      "source_uid": "aac543b5ecdc69f0",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t8_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t8_h16_64_d128_bf16",
+      "source_uid": "c1905d62141dda06",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t8_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b256_t8_h8_16_d128_bf16",
+      "source_uid": "f93b6442532ca64",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b256_t8_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t2_h16_32_d128_bf16",
+      "source_uid": "cd6872d2a2e16196",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t2_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t2_h16_48_d128_bf16",
+      "source_uid": "e958e56d301aa90a",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t2_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t2_h16_64_d128_bf16",
+      "source_uid": "fa0555dfc8749779",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t2_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t2_h8_16_d128_bf16",
+      "source_uid": "4d781453dabc1862",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t2_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t3_h16_32_d128_bf16",
+      "source_uid": "1ca490438beb5ef3",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t3_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t3_h16_48_d128_bf16",
+      "source_uid": "76d1473f0bc889ed",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t3_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t3_h16_64_d128_bf16",
+      "source_uid": "7467842e30b096a9",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t3_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t3_h8_16_d128_bf16",
+      "source_uid": "d704433a49f2c27f",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t3_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t4_h16_32_d128_bf16",
+      "source_uid": "ee7a57d3945ac242",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t4_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t4_h16_48_d128_bf16",
+      "source_uid": "4aa9c98d3fac86e3",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t4_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t4_h16_64_d128_bf16",
+      "source_uid": "ab1674381ae64338",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t4_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t4_h8_16_d128_bf16",
+      "source_uid": "3c4bb153c20f9f8b",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t4_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t8_h16_32_d128_bf16",
+      "source_uid": "1a83eb3cabbd39c1",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t8_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t8_h16_48_d128_bf16",
+      "source_uid": "25f0584d5b88eb19",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t8_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t8_h16_64_d128_bf16",
+      "source_uid": "ae31c70c6c6bd841",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t8_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b2_t8_h8_16_d128_bf16",
+      "source_uid": "169003fe69505d29",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b2_t8_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t2_h16_32_d128_bf16",
+      "source_uid": "ca8a74cdb9693836",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t2_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t2_h16_48_d128_bf16",
+      "source_uid": "258e87a14b9e1b55",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t2_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t2_h16_64_d128_bf16",
+      "source_uid": "278ad86831f4bb78",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t2_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t2_h8_16_d128_bf16",
+      "source_uid": "89481c60ad316230",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t2_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t3_h16_32_d128_bf16",
+      "source_uid": "373f23e84584e4c4",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t3_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t3_h16_48_d128_bf16",
+      "source_uid": "a07795a6b083fc13",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t3_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t3_h16_64_d128_bf16",
+      "source_uid": "7253d8d71d3adb52",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t3_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t3_h8_16_d128_bf16",
+      "source_uid": "f5d24cdb22b86ef2",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t3_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t4_h16_32_d128_bf16",
+      "source_uid": "151e39fe49eb1123",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t4_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t4_h16_48_d128_bf16",
+      "source_uid": "7b3ee4f3d8dd8c8c",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t4_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t4_h16_64_d128_bf16",
+      "source_uid": "e6c1469a3650890f",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t4_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t4_h8_16_d128_bf16",
+      "source_uid": "4ff3fe17d0cfabac",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t4_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t8_h16_32_d128_bf16",
+      "source_uid": "c3b554fe31662ae5",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t8_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t8_h16_48_d128_bf16",
+      "source_uid": "94633961aed495f3",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t8_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t8_h16_64_d128_bf16",
+      "source_uid": "7ec19cc722b5d7ec",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t8_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b32_t8_h8_16_d128_bf16",
+      "source_uid": "6cf2f46814db592e",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b32_t8_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t2_h16_32_d128_bf16",
+      "source_uid": "fcce062b23a20270",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t2_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t2_h16_48_d128_bf16",
+      "source_uid": "aa96e5e3b8db5408",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t2_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t2_h16_64_d128_bf16",
+      "source_uid": "34d0f81a52952d8f",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t2_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t2_h8_16_d128_bf16",
+      "source_uid": "ea0bdca213bd0263",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t2_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t3_h16_32_d128_bf16",
+      "source_uid": "ac1e80098ecf8eb9",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t3_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t3_h16_48_d128_bf16",
+      "source_uid": "1f4873230dd750c2",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t3_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t3_h16_64_d128_bf16",
+      "source_uid": "3a06e2e325554c6d",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t3_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t3_h8_16_d128_bf16",
+      "source_uid": "891651f34a8e62b1",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t3_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t4_h16_32_d128_bf16",
+      "source_uid": "f828b07a2c3e8844",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t4_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t4_h16_48_d128_bf16",
+      "source_uid": "500df8fca63309fe",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t4_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t4_h16_64_d128_bf16",
+      "source_uid": "e58c541c137519ff",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t4_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t4_h8_16_d128_bf16",
+      "source_uid": "fd6451735e986ac",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t4_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t8_h16_32_d128_bf16",
+      "source_uid": "ed17cb53cd27f538",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t8_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t8_h16_48_d128_bf16",
+      "source_uid": "ccf9586715f6af66",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t8_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t8_h16_64_d128_bf16",
+      "source_uid": "862cdd612dfd07f0",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t8_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b4_t8_h8_16_d128_bf16",
+      "source_uid": "482770b90bbef3c4",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b4_t8_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t2_h16_32_d128_bf16",
+      "source_uid": "dcba5ce65a0fcb59",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t2_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t2_h16_48_d128_bf16",
+      "source_uid": "440032a9340fece5",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t2_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t2_h16_64_d128_bf16",
+      "source_uid": "dc97c47680fab010",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t2_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t2_h8_16_d128_bf16",
+      "source_uid": "35189c901b55ba57",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t2_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t3_h16_32_d128_bf16",
+      "source_uid": "2aba09eee4da1317",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t3_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t3_h16_48_d128_bf16",
+      "source_uid": "b06aba18e4f61539",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t3_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t3_h16_64_d128_bf16",
+      "source_uid": "71fe2020a58e199a",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t3_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t3_h8_16_d128_bf16",
+      "source_uid": "295c81f69857e68f",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t3_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t4_h16_32_d128_bf16",
+      "source_uid": "ac48547e86f6169a",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t4_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t4_h16_48_d128_bf16",
+      "source_uid": "3c21f37060ecac6b",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t4_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t4_h16_64_d128_bf16",
+      "source_uid": "ac6f5fdd81e336c9",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t4_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t4_h8_16_d128_bf16",
+      "source_uid": "cfb95148d782f07d",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t4_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t8_h16_32_d128_bf16",
+      "source_uid": "7b05b2b2f4fcba82",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t8_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t8_h16_48_d128_bf16",
+      "source_uid": "da9ef4bdb638e0a5",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t8_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t8_h16_64_d128_bf16",
+      "source_uid": "f634b337a8094b70",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t8_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b512_t8_h8_16_d128_bf16",
+      "source_uid": "81e9f87e2290c624",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b512_t8_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t2_h16_32_d128_bf16",
+      "source_uid": "eb312dc92ac3fadc",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t2_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t2_h16_48_d128_bf16",
+      "source_uid": "1b9f627ecf9b8c33",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t2_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t2_h16_64_d128_bf16",
+      "source_uid": "901e9c651ca638ea",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t2_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t2_h8_16_d128_bf16",
+      "source_uid": "d0da41b93f5756f8",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t2_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t3_h16_32_d128_bf16",
+      "source_uid": "9ed6736c486f2bb7",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t3_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t3_h16_48_d128_bf16",
+      "source_uid": "5b5f95f8e2de64c6",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t3_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t3_h16_64_d128_bf16",
+      "source_uid": "f7315ed263a1c649",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t3_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t3_h8_16_d128_bf16",
+      "source_uid": "de95ddce6762ce0f",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t3_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t4_h16_32_d128_bf16",
+      "source_uid": "fc1f017b18557b31",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t4_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t4_h16_48_d128_bf16",
+      "source_uid": "1ff0c71c62b34a63",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t4_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t4_h16_64_d128_bf16",
+      "source_uid": "3b807412290b30ab",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t4_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t4_h8_16_d128_bf16",
+      "source_uid": "6629a474b4ae550d",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t4_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t8_h16_32_d128_bf16",
+      "source_uid": "afffc7e94d31a23a",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t8_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t8_h16_48_d128_bf16",
+      "source_uid": "d62e6a61059a1a57",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t8_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t8_h16_64_d128_bf16",
+      "source_uid": "8112b27b1a4c3192",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t8_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b64_t8_h8_16_d128_bf16",
+      "source_uid": "27e3700a238885ed",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b64_t8_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t2_h16_32_d128_bf16",
+      "source_uid": "54a2caa8eebce7b5",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t2_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t2_h16_48_d128_bf16",
+      "source_uid": "8d652f8370fb9a45",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t2_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t2_h16_64_d128_bf16",
+      "source_uid": "323a57ca89be6276",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t2_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t2_h8_16_d128_bf16",
+      "source_uid": "d2e50fb3a06e2d8",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t2_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t3_h16_32_d128_bf16",
+      "source_uid": "604ea736672a3c6",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t3_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t3_h16_48_d128_bf16",
+      "source_uid": "92a4108fb6a1875a",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t3_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t3_h16_64_d128_bf16",
+      "source_uid": "3426fcce9b555389",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t3_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t3_h8_16_d128_bf16",
+      "source_uid": "fc0257f123c356d2",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t3_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t4_h16_32_d128_bf16",
+      "source_uid": "9078878906d313fb",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t4_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t4_h16_48_d128_bf16",
+      "source_uid": "43ee3e41d825f6e1",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t4_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t4_h16_64_d128_bf16",
+      "source_uid": "a3fbb6dc3aa01b47",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t4_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t4_h8_16_d128_bf16",
+      "source_uid": "218308a78b627836",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t4_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t8_h16_32_d128_bf16",
+      "source_uid": "7185faa502717363",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t8_h16_32_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t8_h16_48_d128_bf16",
+      "source_uid": "c1c0854488be9d33",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t8_h16_48_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t8_h16_64_d128_bf16",
+      "source_uid": "438227fcf6af093e",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t8_h16_64_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_mtp_b8_t8_h8_16_d128_bf16",
+      "source_uid": "cc8af93c87853946",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_mtp_b8_t8_h8_16_d128_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_27b_tp1_1024_7168_bf16",
+      "source_uid": "618c5d57e8af0ccb",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_27b_tp1_1024_7168_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_27b_tp1_1024x8_bf16",
+      "source_uid": "cd6dc9f627dd4beb",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_27b_tp1_1024x8_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_27b_tp1_1x2048_bf16",
+      "source_uid": "3b6a8c5d14243fd1",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_27b_tp1_1x2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_27b_tp1_1x4096_bf16",
+      "source_uid": "724ccc972afbcf67",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_27b_tp1_1x4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_27b_tp1_1x8192_bf16",
+      "source_uid": "11cbd9b27be3690a",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_27b_tp1_1x8192_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_27b_tp1_2048_6144_bf16",
+      "source_uid": "3b85ad9b1a6f4b73",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_27b_tp1_2048_6144_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_27b_tp1_2048x4_bf16",
+      "source_uid": "c257556301a0ed1a",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_27b_tp1_2048x4_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_27b_tp1_4096_4096_bf16",
+      "source_uid": "865d909d312fd2d4",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_27b_tp1_4096_4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_27b_tp1_6144_2048_bf16",
+      "source_uid": "977f770caffc137e",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_27b_tp1_6144_2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_2b_0p8b_tp1_1024_7168_bf16",
+      "source_uid": "fa61b7208aaa92e4",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_2b_0p8b_tp1_1024_7168_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_2b_0p8b_tp1_1024x8_bf16",
+      "source_uid": "4f0fa4519484a0f7",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_2b_0p8b_tp1_1024x8_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_2b_0p8b_tp1_1x2048_bf16",
+      "source_uid": "1dcfe6446fc4ac15",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_2b_0p8b_tp1_1x2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_2b_0p8b_tp1_1x4096_bf16",
+      "source_uid": "1304b8f762bd5791",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_2b_0p8b_tp1_1x4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_2b_0p8b_tp1_1x8192_bf16",
+      "source_uid": "a690d2474e96e851",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_2b_0p8b_tp1_1x8192_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_2b_0p8b_tp1_2048_6144_bf16",
+      "source_uid": "5f3f29d8491d18cd",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_2b_0p8b_tp1_2048_6144_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_2b_0p8b_tp1_2048x4_bf16",
+      "source_uid": "a80509341c28973f",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_2b_0p8b_tp1_2048x4_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_2b_0p8b_tp1_4096_4096_bf16",
+      "source_uid": "475eb70dcf1181a3",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_2b_0p8b_tp1_4096_4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_2b_0p8b_tp1_6144_2048_bf16",
+      "source_uid": "9b9352dfc2e51a75",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_2b_0p8b_tp1_6144_2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_35b_9b_4b_tp1_1024_7168_bf16",
+      "source_uid": "b34072de7da0782b",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_35b_9b_4b_tp1_1024_7168_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_35b_9b_4b_tp1_1024x8_bf16",
+      "source_uid": "a6fd1bd4847c1911",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_35b_9b_4b_tp1_1024x8_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_35b_9b_4b_tp1_1x2048_bf16",
+      "source_uid": "8326a63547125bb6",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_35b_9b_4b_tp1_1x2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_35b_9b_4b_tp1_1x4096_bf16",
+      "source_uid": "e89616eab5495965",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_35b_9b_4b_tp1_1x4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_35b_9b_4b_tp1_1x8192_bf16",
+      "source_uid": "62884616064d001e",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_35b_9b_4b_tp1_1x8192_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_35b_9b_4b_tp1_2048_6144_bf16",
+      "source_uid": "9252f421a5c254bc",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_35b_9b_4b_tp1_2048_6144_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_35b_9b_4b_tp1_2048x4_bf16",
+      "source_uid": "8b4df696a74f363",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_35b_9b_4b_tp1_2048x4_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_35b_9b_4b_tp1_4096_4096_bf16",
+      "source_uid": "8ac803c9e676ae50",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_35b_9b_4b_tp1_4096_4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_35b_9b_4b_tp1_6144_2048_bf16",
+      "source_uid": "e6088e1a1407a716",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_35b_9b_4b_tp1_6144_2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp1_1024_7168_bf16",
+      "source_uid": "bcdcbbc3f02502a",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp1_1024_7168_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp1_1024x8_bf16",
+      "source_uid": "78fc5ade9d52fefa",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp1_1024x8_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp1_1x2048_bf16",
+      "source_uid": "84a935f85a72ee3d",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp1_1x2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp1_1x4096_bf16",
+      "source_uid": "e09a17e728bd973a",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp1_1x4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp1_1x8192_bf16",
+      "source_uid": "c5b23a757b5c2390",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp1_1x8192_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp1_2048_6144_bf16",
+      "source_uid": "10e5c9052f5e33c5",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp1_2048_6144_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp1_2048x4_bf16",
+      "source_uid": "90c1f820b4186fd4",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp1_2048x4_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp1_4096_4096_bf16",
+      "source_uid": "4c7d53a1f68e7bb2",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp1_4096_4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp1_6144_2048_bf16",
+      "source_uid": "74708638ec2b8427",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp1_6144_2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp2_1024_7168_bf16",
+      "source_uid": "b8841a0e41f99d8b",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp2_1024_7168_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp2_1024x8_bf16",
+      "source_uid": "1fb6aeebe2b9f38a",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp2_1024x8_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp2_1x2048_bf16",
+      "source_uid": "2e99169f4abbaeb7",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp2_1x2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp2_1x4096_bf16",
+      "source_uid": "d479dc703521c031",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp2_1x4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp2_1x8192_bf16",
+      "source_uid": "ce61cb82fc6bdfd4",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp2_1x8192_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp2_2048_6144_bf16",
+      "source_uid": "9e1976c58b96f969",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp2_2048_6144_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp2_2048x4_bf16",
+      "source_uid": "8760fdde2868dfa2",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp2_2048x4_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp2_4096_4096_bf16",
+      "source_uid": "7f268cf5cd169f28",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp2_4096_4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp2_6144_2048_bf16",
+      "source_uid": "8a24a66bf96cff99",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp2_6144_2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp4_1024_7168_bf16",
+      "source_uid": "a9f4b0abbefc5084",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp4_1024_7168_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp4_1024x8_bf16",
+      "source_uid": "ae9ce5d68427e54",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp4_1024x8_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp4_1x2048_bf16",
+      "source_uid": "a5d65a3750ed0af6",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp4_1x2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp4_1x4096_bf16",
+      "source_uid": "dbd69dc26123ae9a",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp4_1x4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp4_1x8192_bf16",
+      "source_uid": "ef76c164dbfa9157",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp4_1x8192_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp4_2048_6144_bf16",
+      "source_uid": "5378f642f3b822a7",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp4_2048_6144_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp4_2048x4_bf16",
+      "source_uid": "85f97de2ce8c9461",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp4_2048x4_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp4_4096_4096_bf16",
+      "source_uid": "b13367770bf806df",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp4_4096_4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp4_6144_2048_bf16",
+      "source_uid": "dfe68635845c811e",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp4_6144_2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp8_1024_7168_bf16",
+      "source_uid": "a29098a88f5c7872",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp8_1024_7168_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp8_1024x8_bf16",
+      "source_uid": "40c350a62278e4fb",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp8_1024x8_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp8_1x2048_bf16",
+      "source_uid": "c7cc28f6d65bce71",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp8_1x2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp8_1x4096_bf16",
+      "source_uid": "c2eb2035261c4c7",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp8_1x4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp8_1x8192_bf16",
+      "source_uid": "d8ce7a76f1248155",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp8_1x8192_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp8_2048_6144_bf16",
+      "source_uid": "dce9cf7ec691d6da",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp8_2048_6144_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp8_2048x4_bf16",
+      "source_uid": "792ba327c201f654",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp8_2048x4_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp8_4096_4096_bf16",
+      "source_uid": "97e540c6680efc10",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp8_4096_4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_397b_122b_tp8_6144_2048_bf16",
+      "source_uid": "35ff833637021ad",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_397b_122b_tp8_6144_2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_sym_h32_1024_7168_bf16",
+      "source_uid": "ec95718cd453517",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_sym_h32_1024_7168_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_sym_h32_1024x8_bf16",
+      "source_uid": "dbaf775bf5affd5c",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_sym_h32_1024x8_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_sym_h32_1x2048_bf16",
+      "source_uid": "3b5df9618d811789",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_sym_h32_1x2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_sym_h32_1x4096_bf16",
+      "source_uid": "d689c5611e83e7b",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_sym_h32_1x4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_sym_h32_1x8192_bf16",
+      "source_uid": "28bc97f06cac971b",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_sym_h32_1x8192_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_sym_h32_2048_6144_bf16",
+      "source_uid": "ac8eb3090088eee2",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_sym_h32_2048_6144_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_sym_h32_2048x4_bf16",
+      "source_uid": "fc8587ca539a3028",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_sym_h32_2048x4_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_sym_h32_4096_4096_bf16",
+      "source_uid": "429f3efcab479ed0",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_sym_h32_4096_4096_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "gdn_prefill_sym_h32_6144_2048_bf16",
+      "source_uid": "36cd6bbfaab23586",
+      "nodeid": "testing/musa/mp31/benchmark/test_gdn.py::test_gdn_benchmark_case[gdn_prefill_sym_h32_6144_2048_bf16]"
+    },
+    {
+      "source": "mate",
+      "name": "sparse_mla_decode_v32_temp_aligned_bf16",
+      "nodeid": "testing/musa/mp31/benchmark/test_sparse_attention.py::test_mate_sparse_attention_case[decode-v32]",
+      "source_uid": "e1c534bd7027752c"
+    },
+    {
+      "source": "mate",
+      "name": "sparse_mla_prefill_model1_small_extra_bf16",
+      "nodeid": "testing/musa/mp31/benchmark/test_sparse_attention.py::test_mate_sparse_attention_case[prefill-model1-extra]",
+      "source_uid": "218af3469235b4ea"
+    },
+    {
+      "source": "mate",
+      "name": "sparse_mla_prefill_v32_temp_aligned_bf16",
+      "nodeid": "testing/musa/mp31/benchmark/test_sparse_attention.py::test_mate_sparse_attention_case[prefill-v32]",
+      "source_uid": "fca339b1e0233403"
+    },
+    {
+      "source": "modelops",
+      "name": "example_mha_fwd_bhsd",
+      "nodeid": "testing/musa/mp31/benchmark/test_sparse_attention.py::test_modelops_attention_case[mha]",
+      "source_uid": "85e15dc04950ce6c"
+    },
+    {
+      "source": "modelops",
+      "name": "sparse_mla_decode_fwd_pipelined_v1",
+      "nodeid": "testing/musa/mp31/benchmark/test_sparse_attention.py::test_modelops_attention_case[decode-v1]",
+      "source_uid": "811efecfb1f499ff"
+    },
+    {
+      "source": "modelops",
+      "name": "sparse_mla_decode_fwd_pipelined_v2",
+      "nodeid": "testing/musa/mp31/benchmark/test_sparse_attention.py::test_modelops_attention_case[decode-v2]",
+      "source_uid": "f27b418f48e6085a"
+    },
+    {
+      "source": "modelops",
+      "name": "sparse_mla_fwd_pipelined_v1",
+      "nodeid": "testing/musa/mp31/benchmark/test_sparse_attention.py::test_modelops_attention_case[prefill-v1]",
+      "source_uid": "32e70b80356f41f8"
+    },
+    {
+      "source": "modelops",
+      "name": "sparse_mla_fwd_pipelined_v2",
+      "nodeid": "testing/musa/mp31/benchmark/test_sparse_attention.py::test_modelops_attention_case[prefill-v2]",
+      "source_uid": "e70a5d36c921cc6a"
+    },
+    {
+      "source": "tilekernels",
+      "name": "mhc_pre_big_fuse_16_4096",
+      "nodeid": "testing/musa/mp31/benchmark/test_mhc.py::test_benchmark_pre_big_fuse[16-4096]",
+      "source_uid": "f497ed19c984b711"
+    },
+    {
+      "source": "tilekernels",
+      "name": "mhc_pre_big_fuse_2048_4096",
+      "nodeid": "testing/musa/mp31/benchmark/test_mhc.py::test_benchmark_pre_big_fuse[2048-4096]",
+      "source_uid": "1904be4e3d0a3354"
+    },
+    {
+      "source": "tilekernels",
+      "name": "mhc_pre_big_fuse_512_1280",
+      "nodeid": "testing/musa/mp31/benchmark/test_mhc.py::test_benchmark_pre_big_fuse[512-1280]",
+      "source_uid": "a12b8d1ef3637260"
+    },
+    {
+      "source": "tilekernels",
+      "name": "mhc_pre_big_fuse_8192_4096",
+      "nodeid": "testing/musa/mp31/benchmark/test_mhc.py::test_benchmark_pre_big_fuse[8192-4096]",
+      "source_uid": "c9026af25ec252e1"
+    },
+    {
+      "source": "tilekernels",
+      "name": "representative_expand_to_fused",
+      "nodeid": "testing/musa/mp31/benchmark/test_moe.py::test_representative_expand_to_fused",
+      "source_uid": "d05aacaa8e8f7e04"
+    },
+    {
+      "source": "tilekernels",
+      "name": "representative_mhc_pre_big_fuse_2048_4096",
+      "nodeid": "testing/musa/mp31/benchmark/test_mhc.py::test_benchmark_pre_big_fuse[representative-2048-4096]",
+      "source_uid": "b993260e9eca322f"
+    },
+    {
+      "source": "tilekernels",
+      "name": "representative_mhc_pre_big_fuse_8192_4096",
+      "nodeid": "testing/musa/mp31/benchmark/test_mhc.py::test_benchmark_pre_big_fuse[representative-8192-4096]",
+      "source_uid": "625285c76741cd70"
+    },
+    {
+      "source": "tilekernels",
+      "name": "representative_per_block_cast",
+      "nodeid": "testing/musa/mp31/benchmark/test_quantization.py::test_representative_quantization[per-block]",
+      "source_uid": "7bb4886d8b49ec2a"
+    },
+    {
+      "source": "tilekernels",
+      "name": "representative_per_token_cast",
+      "nodeid": "testing/musa/mp31/benchmark/test_quantization.py::test_representative_quantization[per-token]",
+      "source_uid": "692c6ec4313f4f78"
+    },
+    {
+      "source": "tilekernels",
+      "name": "representative_reduce_fused",
+      "nodeid": "testing/musa/mp31/benchmark/test_moe.py::test_representative_reduce_fused",
+      "source_uid": "e5a189dd31a9b42a"
+    },
+    {
+      "source": "tilekernels",
+      "name": "representative_swiglu_forward_and_per_token_cast",
+      "nodeid": "testing/musa/mp31/benchmark/test_quantization.py::test_representative_quantization[swiglu]",
+      "source_uid": "b4109eeb89c75847"
+    },
+    {
+      "source": "tilekernels",
+      "name": "representative_topk_gate",
+      "nodeid": "testing/musa/mp31/benchmark/test_moe.py::test_representative_topk_gate",
+      "source_uid": "4b716b1bb1871382"
+    },
+    {
+      "source": "tilekernels",
+      "name": "representative_topk_group_256_16",
+      "nodeid": "testing/musa/mp31/benchmark/test_moe.py::test_representative_topk_groups[256-16]",
+      "source_uid": "e2765206f0fb6a1b"
+    },
+    {
+      "source": "tilekernels",
+      "name": "representative_topk_group_256_8",
+      "nodeid": "testing/musa/mp31/benchmark/test_moe.py::test_representative_topk_groups[256-8]",
+      "source_uid": "1401285b87809433"
+    },
+    {
+      "source": "tilekernels",
+      "name": "representative_topk_group_72_12",
+      "nodeid": "testing/musa/mp31/benchmark/test_moe.py::test_representative_topk_groups[72-12]",
+      "source_uid": "326e92335422b71c"
+    }
+  ]
+}

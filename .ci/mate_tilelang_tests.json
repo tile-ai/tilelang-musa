@@ -1,0 +1,32 @@
+{
+  "repository": "git@sh-code.mthreads.com:sw/mate.git",
+  "ref": "e504caf87c0237fa291aa423c56f57d435624cea",
+  "tests": [
+    {
+      "path": "tests/test_fmha_bwd.py",
+      "k": "test_varlen_fast_attn or test_bshd_fast_attn",
+      "selector": {
+        "required_params": [
+          "seq_lens",
+          "num_heads",
+          "head_size",
+          "dtype",
+          "is_causal",
+          "deterministic"
+        ],
+        "ignore_params": ["seq_lens"],
+        "exclude": {"head_size": [[192, 192]]},
+        "expected_selected": 160
+      }
+    },
+    {"path": "tests/test_gdn_decode.py"},
+    {"path": "tests/test_gdn_mtp.py"},
+    {"path": "tests/test_gdn_prefill.py"},
+    {"path": "tests/test_kda_decode.py"},
+    {"path": "tests/test_sparse_mla.py", "timeout_seconds": 300},
+    {
+      "path": "tests/test_hyperconnection.py",
+      "k": "test_mhc_pre_deepgemm_tilelang_matches_torch_reference or test_mhc_pre_convenience_deepgemm_tilelang_matches_torch_reference"
+    }
+  ]
+}
