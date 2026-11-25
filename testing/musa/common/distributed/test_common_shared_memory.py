@@ -180,14 +180,14 @@ def test_vmm_contiguous_imports():
             memory._vmm_free(pointer)
 
 
-def _ipc_worker(rank, rendezvous, dtype, table_mode, vmm=False):
+def _ipc_worker(rank, rendezvous, dtype, table_mode, vmm=False, *, expected_package):
     from datetime import timedelta
     import torch.distributed as dist
 
-    repo = Path(__file__).resolve().parents[4]
-    assert Path(tilelang.__file__).resolve().is_relative_to(repo)
-    assert Path(tilelang.tvm.__file__).resolve().is_relative_to(repo / "3rdparty/tvm")
-    assert Path(tilelang._LIB._name).resolve().is_relative_to(repo)
+    # Workers must use the exact parent package, including its bundled TVM
+    # and native library, whether testing an installed wheel or a checkout.
+    actual_package = (tilelang.__file__, tilelang.tvm.__file__, tilelang._LIB._name)
+    assert tuple(str(Path(path).resolve()) for path in actual_package) == tuple(expected_package)
     torch.musa.set_device(rank)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
     pointer = owner_pointer = None
@@ -253,13 +253,16 @@ def test_transport_two_process_remote_memory(dtype, table_mode, vmm, tmp_path):
 import sys
 sys.meta_path = [f for f in sys.meta_path if type(f).__name__ != 'ScikitBuildRedirectingFinder']
 from testing.musa.common.distributed.test_common_shared_memory import _ipc_worker
-_ipc_worker(int(sys.argv[1]), sys.argv[2], sys.argv[3], bool(int(sys.argv[4])), bool(int(sys.argv[5])))
+_ipc_worker(int(sys.argv[1]), sys.argv[2], sys.argv[3], bool(int(sys.argv[4])), bool(int(sys.argv[5])), expected_package=sys.argv[6:])
 """
     environment = {**os.environ, "PYTHONPATH": str(repo)}
+    expected_package = [
+        str(Path(path).resolve()) for path in (tilelang.__file__, tilelang.tvm.__file__, tilelang._LIB._name)
+    ]
     rendezvous = "file://" + str(tmp_path / "gloo")
     workers = [
         subprocess.Popen(
-            [sys.executable, "-c", script, str(rank), rendezvous, dtype, str(int(table_mode)), str(int(vmm))],
+            [sys.executable, "-c", script, str(rank), rendezvous, dtype, str(int(table_mode)), str(int(vmm)), *expected_package],
             cwd=repo,
             env=environment,
             text=True,
@@ -305,9 +308,8 @@ from pathlib import Path
 import tilelang
 import tvm_ffi
 from tilelang.musa.distributed import shared_memory as memory
-repo = Path.cwd()
-assert Path(tilelang.__file__).resolve().is_relative_to(repo)
-assert Path(tilelang._LIB._name).resolve().is_relative_to(repo)
+actual_package = (tilelang.__file__, tilelang.tvm.__file__, tilelang._LIB._name)
+assert tuple(str(Path(path).resolve()) for path in actual_package) == tuple(sys.argv[1:])
 for name in ('supports_vmm_fabric', 'supports_multicast', 'vmm_malloc', 'vmm_free', 'close_ipc_handle', 'close_vmm_handle'):
     assert tvm_ffi.get_global_func('tl.musa.shared_memory.' + name, allow_missing=True) is not None
 assert isinstance(memory._supports_vmm_fabric(), bool)
@@ -320,5 +322,10 @@ else:
     raise AssertionError('allocation must fail without a visible GPU')
 """
     environment = {**os.environ, "MUSA_VISIBLE_DEVICES": "", "PYTHONPATH": str(repo)}
-    result = subprocess.run([sys.executable, "-c", script], cwd=repo, env=environment, text=True, capture_output=True, timeout=60)
+    expected_package = [
+        str(Path(path).resolve()) for path in (tilelang.__file__, tilelang.tvm.__file__, tilelang._LIB._name)
+    ]
+    result = subprocess.run(
+        [sys.executable, "-c", script, *expected_package], cwd=repo, env=environment, text=True, capture_output=True, timeout=60
+    )
     assert result.returncode == 0, result.stdout + result.stderr
