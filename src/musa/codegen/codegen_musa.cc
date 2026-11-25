@@ -676,7 +676,6 @@ std::string CodeGenMUSA::Finish() {
 }
 
 void CodeGenMUSA::VisitStmt_(const tirx::ForNode *op) {
-  ICHECK(is_const_int(op->min, 0));
   if (op->kind == tirx::ForKind::kUnrolled) {
     PrintIndent();
     stream << "#pragma unroll";

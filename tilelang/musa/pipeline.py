@@ -23,6 +23,7 @@ from tilelang.musa.transform.legalize_fp4 import LegalizeFP4MemoryAccess
 from tilelang.musa.transform.legalize_tf32 import LegalizeTF32Constants
 from tilelang.musa.transform.random_scope import PreserveRandomScopes
 from tilelang.musa.transform.shared_alignment import RecordSQMMAAlignment
+from tilelang.musa.transform.shared_update_vectorize import GroupSharedUpdates
 
 
 def _allow_warp_specialized(target: Target) -> bool:
@@ -77,6 +78,7 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.musa.transform.LowerTMEIntrin()(mod)
     mod = tilelang.musa.transform.LowerL2Persistent()(mod)
 
+    mod = GroupSharedUpdates()(mod)
     mod = tilelang.transform.DecoupleTypeCast()(mod)
     mod = LegalizeFP4MemoryAccess()(mod)
     mod = tilelang.transform.LegalizeVectorizedLoop()(mod)

@@ -64,6 +64,8 @@ def test_single_side_vector_ir_and_ldgstg(dtype, width, direction):
     mod = _apply(program)
     accesses = _wide_accesses(mod)
     assert len(accesses) == 1
+    if direction == "store":
+        assert isinstance(accesses[0].value, tvm.tirx.Shuffle)
     bits = min(128 if dtype == "int16" else 256, width * tvm.DataType(dtype).bits)
     assert accesses[0].indices[0].dtype.lanes * tvm.DataType(dtype).bits == bits
     assert "tl.ldg" not in mod.script() and "tl.stg" not in mod.script()
@@ -72,24 +74,30 @@ def test_single_side_vector_ir_and_ldgstg(dtype, width, direction):
 
 
 @tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["uint8", "float8_e4m3fn"])
 @pytest.mark.parametrize("direction", ["load", "store"])
 @pytest.mark.parametrize("configs", [{ENABLE: False}, {DISABLE: True}, {"tirx.disable_vectorize": True}])
-def test_single_side_controls_keep_scalar_copy(direction, configs):
-    assert not _wide_accesses(_apply(_scalar_loop("uint8", 4, direction), configs))
+def test_single_side_controls_keep_scalar_copy(dtype, direction, configs):
+    assert not _wide_accesses(_apply(_scalar_loop(dtype, 4, direction), configs))
 
 
 @tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["uint8", "float8_e4m3fn"])
 @pytest.mark.parametrize("direction", ["load", "store"])
-def test_single_side_rejects_unaligned_global_access(direction):
-    assert not _wide_accesses(_apply(_scalar_loop("uint8", 4, direction, offset=1)))
+def test_single_side_rejects_unaligned_global_access(dtype, direction):
+    program = _scalar_loop(dtype, 4, direction, offset=1)
+    assert not _wide_accesses(_apply(program))
+    lowered = _apply(program, lower=True).script()
+    assert "ldg32" not in lowered and "stg32" not in lowered
 
 
 @tilelang.testing.requires_musa
-def test_single_side_does_not_handle_other_targets_or_global_to_global():
-    assert not _wide_accesses(_apply(_scalar_loop("uint8", 4, "store"), target="llvm"))
+@pytest.mark.parametrize("dtype", ["uint8", "float8_e4m3fn"])
+def test_single_side_does_not_handle_other_targets_or_global_to_global(dtype):
+    assert not _wide_accesses(_apply(_scalar_loop(dtype, 4, "store"), target="llvm"))
 
     @T.prim_func
-    def program(A: T.Tensor((64,), T.uint8), B: T.Tensor((64,), T.uint8)):
+    def program(A: T.Tensor((64,), dtype), B: T.Tensor((64,), dtype)):
         for tid in T.thread_binding(8, "threadIdx.x"):
             for i in T.unroll(8):
                 B[tid * 8 + i] = A[tid * 8 + i]
@@ -98,18 +106,21 @@ def test_single_side_does_not_handle_other_targets_or_global_to_global():
 
 
 @tilelang.testing.requires_musa
-def test_single_side_uses_existing_alignment_assumptions():
+@pytest.mark.parametrize("dtype", ["uint8", "float8_e4m3fn"])
+def test_single_side_uses_existing_alignment_assumptions(dtype):
     @T.prim_func
-    def program(B: T.Tensor((1024,), T.uint8), stride: T.int32):
+    def program(B: T.Tensor((1024,), dtype), stride: T.int32):
         T.assume(stride % 4 == 0)
-        shared = T.alloc_buffer((128,), T.uint8, scope="shared")
+        shared = T.alloc_buffer((128,), dtype, scope="shared")
         for tid in T.thread_binding(8, "threadIdx.x"):
             for i in T.unroll(8):
                 B[tid * stride + i] = shared[tid * 13 + i // 4 * 8 + i % 4]
 
     mod = tvm.IRModule.from_expr(program.with_attr("global_symbol", "main"))
     program = tilelang.transform.InjectAssumes()(mod)["main"]
-    assert _wide_accesses(_apply(program))
+    accesses = _wide_accesses(_apply(program))
+    assert accesses
+    assert any(isinstance(node, tvm.tirx.BufferStore) and isinstance(node.value, tvm.tirx.Shuffle) for node in accesses)
 
 
 @tilelang.testing.requires_musa

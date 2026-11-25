@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import tilelang
+import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
 from tvm import tirx
@@ -21,6 +22,130 @@ _MATRIX = (
     + [("int32", lanes) for lanes in (16, 32)]
 )
 _TORCH_DTYPES = {"float8_e8m0fnu": torch.uint8}
+
+
+@tilelang.testing.requires_musa
+def test_parallel_uint8x16_bitwise_codegen_and_values():
+    @T.prim_func
+    def kernel(A: T.Tensor((4096,), T.uint8), B: T.Tensor((4096,), T.uint8), C: T.Tensor((4096,), T.uint8)):
+        with T.Kernel(1, threads=256):
+            for index in T.Parallel(4096):
+                C[index] = T.bitwise_and(A[index], B[index])
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[2])
+    source = compiled.get_kernel_source()
+    assert "uint4" in source
+    assert "tl::robust_desc_t" not in source
+    generator = torch.Generator().manual_seed(2333)
+    a, b = [torch.randint(0, 256, (4096,), generator=generator, dtype=torch.uint8) for _ in range(2)]
+    torch.testing.assert_close(compiled(a.to("musa"), b.to("musa")).cpu(), torch.bitwise_and(a, b), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "dtype,lanes",
+    [("float8_e4m3fn", width) for width in (2, 4, 8, 16, 32)]
+    + [(dtype, width) for dtype in ("float16", "float32") for width in (2, 4, 8, 16)],
+)
+def test_explicit_vectorized_add_lanes(dtype, lanes):
+    @T.prim_func
+    def kernel(A: T.Tensor((lanes,), dtype), B: T.Tensor((lanes,), dtype)):
+        with T.Kernel(1, threads=1):
+            for i in T.vectorized(lanes):
+                B[i] = A[i] + A[i]
+
+    compiled = tilelang.compile(
+        kernel,
+        target="musa",
+        out_idx=[1],
+        pass_configs={"tl.disable_tma_lower": True, "tl.disable_warp_specialized": True, "tl.disable_thread_storage_sync": True},
+    )
+    source = compiled.get_kernel_source()
+    assert "float32x16" not in source and "float32x32" not in source
+    a = torch.randn(lanes, generator=torch.Generator().manual_seed(2333)).to(getattr(torch, dtype))
+    expected = (a.float() + a.float()).to(a.dtype)
+    torch.testing.assert_close(compiled(a.to("musa")).cpu().float(), expected.float(), atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("lanes", [4, 32])
+def test_nonconstant_int8_broadcast_in_explicit_loop(lanes):
+    @T.prim_func
+    def kernel():
+        with T.Kernel(1, threads=128):
+            a = T.alloc_local((64,), T.int8)
+            b = T.alloc_var(T.int8)
+            for i in T.vectorized(lanes):
+                a[i] = b
+
+    # Keep the original non-literal local Broadcast compile-only contract.
+    tilelang.compile(kernel, target="musa")
+
+
+@tilelang.testing.requires_musa
+def test_explicit_vectorized_infinity_codegen():
+    @T.prim_func
+    def kernel(A: T.Tensor((4,), T.float32)):
+        with T.Kernel(1, threads=128):
+            for i in T.vectorized(4):
+                A[i] = T.infinity(T.float32)
+
+    source = tilelang.compile(kernel, target="musa").get_kernel_source()
+    assert "float4" in source
+
+
+def _vectorized_prefix_kernel(dtype, lanes, single_writer):
+    @T.prim_func
+    def kernel(A: T.Tensor((64,), dtype)):
+        with T.Kernel(1, threads=256):
+            if not single_writer or T.get_thread_binding() == 0:
+                for i in T.vectorized(lanes):
+                    A[i] = T.cast(i + 1, dtype)
+
+    return kernel
+
+
+_E8_PREFIX_REFERENCE = """
+#include <musa_fp8.h>
+__device__ __forceinline__ void e8_prefix_reference(unsigned char *out, int lanes) {
+  for (int i = 0; i < 64; ++i) {
+    out[i] = 0xa5;
+    if (i < lanes) {
+      __mt_fp8_e8m0 value(static_cast<float>(i + 1));
+      static_assert(sizeof(value) == 1, "FP8 storage must occupy one byte");
+      __builtin_memcpy(out + i, &value, 1);
+    }
+  }
+}
+"""
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["uint8", "uint64", "int8", "int64", "float8_e4m3fn", "float8_e5m2", "float8_e8m0fnu"])
+@pytest.mark.parametrize("lanes", [1, 2, 4, 8])
+def test_vectorized_prefix_store_all_dtypes(dtype, lanes):
+    # Retain the original 256-thread overlapping-store graph, compile only.
+    tilelang.compile(_vectorized_prefix_kernel(dtype, lanes, False), target="musa")
+    compiled = tilelang.compile(_vectorized_prefix_kernel(dtype, lanes, True), target="musa")
+    torch_dtype = getattr(torch, dtype)
+    data = torch.empty((64,), dtype=torch_dtype, device="musa")
+    data.view(torch.uint8).fill_(0xA5)
+    compiled(data)
+    actual = data.view(torch.uint8).cpu()
+    if dtype == "float8_e8m0fnu":
+
+        @T.prim_func
+        def native(O: T.Tensor((64,), T.uint8)):
+            with T.Kernel(1, threads=1):
+                T.import_source(_E8_PREFIX_REFERENCE)
+                T.call_extern("handle", "e8_prefix_reference", O.data, lanes)
+
+        # Do not assume PyTorch's E8M0 rounding matches the SDK constructor.
+        expected = tilelang.compile(native, target="musa", out_idx=[0])().cpu()
+    else:
+        expected = torch.full((64 * data.element_size(),), 0xA5, dtype=torch.uint8)
+        expected.view(torch_dtype)[:lanes] = torch.arange(1, lanes + 1).to(torch_dtype)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 def _extract(value, lane):
@@ -148,13 +273,34 @@ def test_wide_vector_expressions(dtype, lanes, operation):
             torch.testing.assert_close(_bits(actual), _bits(shifted[:1]).repeat(lanes), atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("lanes", [16, 32])
+@pytest.mark.parametrize("lanes", [8, 16, 32])
 @tilelang.testing.requires_musa
 def test_wide_int32_ramp(lanes):
     module = _build(_function("int32", lanes, "ramp"))
     a = torch.arange(lanes, dtype=torch.int32) - 100
     actual = _run(module, a, a, 0)
     torch.testing.assert_close(actual.cpu(), a[0] + 3 * torch.arange(lanes, dtype=torch.int32), atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+def test_eight_lane_unsigned_ramp_preserves_wraparound_bits():
+    # The raw module takes addresses, so int32 tensors carry uint32 bits
+    # without depending on torch's unsigned GPU arithmetic support.
+    module = _build(_function("uint32", 8, "ramp"))
+    values = torch.full((8,), -1, dtype=torch.int32)
+    actual = _run(module, values, values, 0)
+    expected = ((2**32 - 1 + 3 * torch.arange(8, dtype=torch.int64)) & 0xFFFFFFFF).to(torch.int32)
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", ["int32", "uint32"])
+@tilelang.testing.requires_musa
+def test_eight_lane_integer_arithmetic_storage(dtype):
+    a = torch.arange(8, dtype=torch.int32) - 100 if dtype == "int32" else torch.full((8,), -1, dtype=torch.int32)
+    b = torch.full((8,), 3, dtype=torch.int32)
+    actual = _run(_build(_function(dtype, 8, "arithmetic")), a, b, 0)
+    expected = (a.to(torch.int64) + b.to(torch.int64)).to(torch.int32)
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(

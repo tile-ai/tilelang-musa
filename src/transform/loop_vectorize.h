@@ -106,6 +106,13 @@ bool IndicesCanVectorize(const PrimExpr &expr, const Var &var,
                          arith::Analyzer *analyzer, bool allow_broadcast = true,
                          const PrimExpr &min = 0);
 
+// Recover a flat unit-stride store index only after proving every lane under
+// the enclosing loop/thread bounds. Unproven Select/stride expressions remain
+// unchanged rather than being forced into a contiguous memory access.
+ffi::Optional<PrimExpr>
+CanonicalizeContiguousIndexToRamp(const PrimExpr &index, Var lane_var,
+                                  int lanes, arith::Analyzer *analyzer);
+
 } // namespace tl
 } // namespace tvm
 

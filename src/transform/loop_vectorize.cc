@@ -34,6 +34,7 @@
 #include "common/loop_vectorization_utils.h"
 #include "support/check.h"
 #include "tir/transforms/ir_utils.h"
+#include <algorithm>
 #include <iostream>
 #include <optional>
 #include <tvm/arith/iter_affine_map.h>
@@ -1402,6 +1403,112 @@ PrimExpr SimplifyExprForAnalyzer(const PrimExpr &expr, int scale,
   return analyzer->Simplify(PrepareExprForAnalyzer(expr, scale, analyzer));
 }
 
+class LaneOffsetDivModSimplifier : public StmtExprMutator {
+public:
+  LaneOffsetDivModSimplifier(int lane, int width, arith::Analyzer *analyzer)
+      : lane_(lane), width_(width), analyzer_(analyzer) {}
+
+  PrimExpr Rewrite(const PrimExpr &expr) { return VisitExpr(expr); }
+
+private:
+  bool GetAlignedBase(const PrimExpr &value, const PrimExpr &divisor,
+                      PrimExpr *base) const {
+    auto size = as_const_int(analyzer_->Simplify(divisor));
+    if (lane_ == 0 || !size || *size <= 0 || *size % width_ != 0 ||
+        lane_ >= *size)
+      return false;
+    PrimExpr candidate =
+        analyzer_->Simplify(value - make_const(value.dtype(), lane_));
+    if (!analyzer_->CanProveEqual(
+            floormod(candidate, make_const(candidate.dtype(), width_)),
+            make_zero(candidate.dtype())))
+      return false;
+    *base = candidate;
+    return true;
+  }
+
+  PrimExpr VisitExpr_(const FloorDivNode *op) final {
+    PrimExpr a = VisitExpr(op->a), b = VisitExpr(op->b), base;
+    if (GetAlignedBase(a, b, &base))
+      return analyzer_->Simplify(floordiv(base, b));
+    return floordiv(a, b);
+  }
+
+  PrimExpr VisitExpr_(const FloorModNode *op) final {
+    PrimExpr a = VisitExpr(op->a), b = VisitExpr(op->b), base;
+    if (GetAlignedBase(a, b, &base))
+      return analyzer_->Simplify(floormod(base, b) +
+                                 make_const(a.dtype(), lane_));
+    return floormod(a, b);
+  }
+
+  int lane_, width_;
+  arith::Analyzer *analyzer_;
+};
+
+bool CanProveOneWithBoundedVar(const PrimExpr &expr,
+                               arith::Analyzer *analyzer) {
+  if (analyzer->CanProveEqual(expr, make_const(expr.dtype(), 1)))
+    return true;
+  PrimExpr diff = analyzer->Simplify(expr - make_const(expr.dtype(), 1));
+  std::vector<Var> vars;
+  PostOrderVisit(diff, [&](const ObjectRef &node) {
+    if (const auto *var = node.as<VarNode>()) {
+      Var ref = GetRef<Var>(var);
+      if (std::none_of(vars.begin(), vars.end(),
+                       [&](const Var &known) { return known.same_as(ref); }))
+        vars.push_back(ref);
+    }
+  });
+  if (vars.size() != 1)
+    return false;
+  const Var &var = vars[0];
+  auto bound = analyzer->const_int_bound(var);
+  if (bound->min_value < 0 ||
+      bound->max_value == arith::ConstIntBound::kPosInf ||
+      bound->max_value - bound->min_value > 1024)
+    return false;
+  for (int64_t value = bound->min_value; value <= bound->max_value; ++value) {
+    PrimExpr trial = analyzer->Simplify(
+        Substitute(diff, {{var, make_const(var.dtype(), value)}}));
+    if (!analyzer->CanProveEqual(trial, make_zero(trial.dtype())))
+      return false;
+  }
+  return true;
+}
+
+bool HasContiguousOffsetsInVectorBoundary(const PrimExpr &expr, Var var,
+                                          const PrimExpr &iter_var_size,
+                                          int width,
+                                          arith::Analyzer *analyzer) {
+  if (SideEffect(expr) > CallEffectKind::kReadState)
+    return false;
+  auto extent = as_const_int(analyzer->Simplify(iter_var_size));
+  // This is a bounded fallback after the normal symbolic Ramp proof fails.
+  // Larger/unknown loops retain the conservative existing scalar plan.
+  if (!extent || *extent <= 0 || *extent > 1024 || *extent % width != 0)
+    return false;
+  for (int64_t group = 0; group < *extent; group += width) {
+    PrimExpr previous = analyzer->Simplify(
+        Substitute(expr, {{var, make_const(var.dtype(), group)}}));
+    if (!analyzer->CanProveEqual(
+            floormod(previous, make_const(previous.dtype(), width)),
+            make_zero(previous.dtype())))
+      return false;
+    for (int lane = 1; lane < width; ++lane) {
+      PrimExpr current = analyzer->Simplify(
+          Substitute(expr, {{var, make_const(var.dtype(), group + lane)}}));
+      LaneOffsetDivModSimplifier simplifier(lane, width, analyzer);
+      current = analyzer->Simplify(simplifier.Rewrite(current));
+      if (!CanProveOneWithBoundedVar(analyzer->Simplify(current - previous),
+                                     analyzer))
+        return false;
+      previous = current;
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 bool CanProveIndependent(const PrimExpr &expr, Var var,
@@ -1500,7 +1607,10 @@ bool IndicesCanVectorize(const PrimExpr &expr, const Var &var,
   expr_vectorized = analyzer->Simplify(expr_vectorized);
   auto ramp_node = expr_vectorized.as<RampNode>();
   if (!ramp_node) {
-    return allow_broadcast && expr_vectorized.dtype().lanes() == 1;
+    return (allow_broadcast && expr_vectorized.dtype().lanes() == 1) ||
+           HasContiguousOffsetsInVectorBoundary(
+               analysis_expr, var, iter_var_size, target_vectorized_size,
+               analyzer);
   }
   if (!is_one(ramp_node->stride)) {
     return false;
@@ -1523,6 +1633,37 @@ int MaxVectorLoadBits(const Target &target, bool global_only_access) {
     return 256;
   }
   return 128;
+}
+
+ffi::Optional<PrimExpr>
+CanonicalizeContiguousIndexToRamp(const PrimExpr &index, Var lane_var,
+                                  int lanes, arith::Analyzer *analyzer) {
+  if (lanes <= 1 || !index.dtype().is_scalar())
+    return std::nullopt;
+  PrimExpr analysis = PrepareExprForAnalyzer(index, lanes, analyzer);
+  if (!HasContiguousOffsetsInVectorBoundary(analysis, lane_var,
+                                            make_const(lane_var.dtype(), lanes),
+                                            lanes, analyzer))
+    return std::nullopt;
+  PrimExpr base = analyzer->Simplify(
+      Substitute(analysis, {{lane_var, make_zero(lane_var.dtype())}}));
+  // Analysis can conservatively widen a Select even when its branch bounds
+  // fit the original dtype. Narrow only after proving the entire Ramp fits.
+  if (base.dtype() != index.dtype()) {
+    DataType dtype = index.dtype();
+    if ((!dtype.is_int() && !dtype.is_uint()) || dtype.bits() >= 64)
+      return std::nullopt;
+    const int64_t minimum =
+        dtype.is_uint() ? 0 : -(int64_t{1} << (dtype.bits() - 1));
+    const int64_t maximum = dtype.is_uint()
+                                ? (int64_t{1} << dtype.bits()) - 1
+                                : (int64_t{1} << (dtype.bits() - 1)) - 1;
+    auto bound = analyzer->const_int_bound(base);
+    if (bound->min_value < minimum || bound->max_value > maximum - lanes + 1)
+      return std::nullopt;
+    base = analyzer->Simplify(cast(dtype, base));
+  }
+  return Ramp(base, make_const(base.dtype(), 1), Integer(lanes));
 }
 
 namespace {

@@ -38,34 +38,39 @@ def MarkScalarFragmentLoops(disable: bool):
     """Keep logical fragment classification through common layout rewriting.
 
     Do not alter partitioning, mixed-buffer loops, or explicit vectorized loops.
+    Fragment loops involving scalar local.var accesses retain develop's scalar
+    policy independently of the fragment-only version/override setting.
     The common lowerer always plans vectorization in this version; a private
     scope lets the matching post-pass remove only automatic fragment vectors.
     """
 
     @tirx.transform.prim_func_pass(opt_level=0, name="musa.MarkScalarFragmentLoops")
     def mark(func, _mod, _ctx):
-        if not disable or func.body is None:
+        if func.body is None:
             return func
 
         def rewrite(node):
             if not isinstance(node, tirx.For) or node.kind != tirx.ForKind.PARALLEL:
                 return None
             fragment = False
+            local_var = False
             other = False
             explicit_vector = False
 
             def inspect(child):
-                nonlocal fragment, other, explicit_vector
+                nonlocal fragment, local_var, other, explicit_vector
                 if isinstance(child, (tirx.BufferLoad, tirx.BufferStore)):
                     if child.buffer.scope() == "local.fragment":
                         fragment = True
+                    elif child.buffer.scope() == "local.var":
+                        local_var = True
                     else:
                         other = True
                 if isinstance(child, tirx.For) and child.kind == tirx.ForKind.VECTORIZED:
                     explicit_vector = True
 
             tirx.stmt_functor.post_order_visit(node, inspect)
-            if fragment and not other and not explicit_vector:
+            if fragment and not other and not explicit_vector and (disable or local_var):
                 return tirx.AttrStmt(tirx.IntImm("int32", 0), _SCALAR_SCOPE, 1, node)
             return None
 

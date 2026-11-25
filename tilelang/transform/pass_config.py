@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 # TODO: Add more documentation for each pass config
-
 import warnings
 from enum import Enum
 from typing import Any
@@ -183,6 +182,15 @@ class PassConfigKey(str, Enum):
 
     TL_ENABLE_MUSA_TMA_PREFETCH = "tl.enable_musa_tma_prefetch"
     """Enable MP31 TME descriptor prefetch in the kernel prologue."""
+
+    TL_ENABLE_MUSA_BURST = "tl.enable_musa_burst"
+    """Enable MUSA burst SIMD vectorization. Default: False"""
+
+    TL_ENABLE_REDUCE_BURST = "tl.enable_reduce_burst"
+    """Enable MUSA reduction SIMD optimizations. Default: False"""
+
+    TL_DISABLE_INDEX_TYPE_PROMOTION = "tl.disable_index_type_promotion"
+    """Flatten MUSA buffers without promoting index types. Default: False"""
 
     TL_DISABLE_SAFE_MEMORY_ACCESS = "tl.disable_safe_memory_legalize"
     """Disable safe memory access optimization. Default: False"""

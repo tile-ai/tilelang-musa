@@ -23,6 +23,30 @@ def _pragmas(source):
     return re.findall(r"^\s*#pragma unroll(?: (\d+))?\s*$", source, re.MULTILINE)
 
 
+@tilelang.testing.requires_musa
+def test_musa_nonzero_local_loop_bounds_codegen_and_values():
+    @T.prim_func
+    def program(starts: T.Tensor((32,), T.int32), stops: T.Tensor((32,), T.int32), output: T.Tensor((32, 24), T.int32)):
+        with T.Kernel(1, threads=32):
+            tx = T.get_thread_binding()
+            bounds = T.alloc_local((2,), T.int32)
+            bounds[0] = starts[tx]
+            bounds[1] = stops[tx]
+            for j in range(bounds[0], bounds[1]):
+                output[tx, j + 8] = tx * 100 + j
+
+    kernel = tilelang.compile(program, target="musa", execution_backend="tvm_ffi")
+    starts = torch.arange(32, dtype=torch.int32) % 5 - 2
+    stops = starts + torch.arange(32, dtype=torch.int32) % 6
+    result = torch.full((32, 24), -117, dtype=torch.int32, device="musa")
+    kernel(starts.to("musa"), stops.to("musa"), result)
+    expected = torch.full((32, 24), -117, dtype=torch.int32)
+    for tx in range(32):
+        for j in range(int(starts[tx]), int(stops[tx])):
+            expected[tx, j + 8] = tx * 100 + j
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
 def _kernel(factor=None, *, alias=False, start=0, stop=10, step=None, dynamic=False, annotations=None, explicit=False):
     loop = T.Unroll if alias else T.unroll
 
@@ -92,6 +116,51 @@ def test_musa_unroll_common_annotation_path():
                 a[T.get_thread_binding(), j] = 1
 
     assert _pragmas(_lower(kernel)) == ["4"]
+
+
+@tilelang.testing.requires_musa
+def test_unroll_factor_coalesced_tiles():
+    @T.prim_func
+    def kernel(A: T.Tensor((4096,), T.float32), B: T.Tensor((4096,), T.float32)):
+        with T.Kernel(2, threads=256) as bx:
+            for i in T.Parallel(256):
+                base = (bx * 256 + i) * 8
+                for j in T.unroll(0, 8, unroll_factor=4):
+                    B[base + j] = A[base + j] + 1.0
+
+    compiled = tilelang.compile(kernel, out_idx=[1], target="musa")
+    assert "4" in _pragmas(compiled.get_kernel_source())
+    a = torch.linspace(-2, 2, 4096)
+    torch.testing.assert_close(compiled(a.to("musa")).cpu(), a + 1, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("form", ["step", "factor", "extent"])
+def test_unroll_syntax_codegen(form):
+    if form == "extent":
+
+        @T.prim_func
+        def kernel(A: T.Tensor((512,), T.float32)):
+            with T.Kernel(1, threads=512):
+                tid = T.get_thread_binding()
+                for i in T.unroll(tid % 32):
+                    A[i] = i
+    else:
+
+        @T.prim_func
+        def kernel(A: T.Tensor((16, 16), T.float32)):
+            with T.Kernel(1, threads=128):
+                if form == "step":
+                    for i in T.unroll(0, 16, step=4):
+                        A[0, i] = 1.0
+                else:
+                    for i in T.unroll(0, 16, unroll_factor=4):
+                        A[0, i] = 1.0
+
+    # Preserve the original compile-only, overlapping-thread store graphs.
+    # They check syntax/pragma lowering, not a race-free numerical kernel.
+    source = tilelang.compile(kernel, target="musa").get_kernel_source()
+    assert _pragmas(source) == (["4"] if form == "factor" else [""])
 
 
 @pytest.mark.parametrize("factor", [tirx.IntImm("int32", 4), tirx.IntImm("int64", 3)])
