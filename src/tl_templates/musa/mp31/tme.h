@@ -129,12 +129,16 @@ TL_DEVICE void tme_load_im2col(const MUtensorDescriptor &descriptor,
                                int32_t q, int32_t p, int32_t n,
                                int32_t weight_pos, int32_t output_p,
                                int32_t output_q, int32_t conv_padding,
-                               int32_t conv_stride, int32_t conv_dilation) {
+                               int32_t conv_stride, int32_t conv_dilation,
+                               SwizzleLayout swizzle = {0, 256, 256}) {
   __musa::async_barrier barrier(barrier_id);
-  __musa::memcpy_async(barrier, smem_ptr, &descriptor,
-                       __musa::i2{range_c, range_npq}, __musa::i4{c, q, p, n},
-                       0, weight_pos, __musa::i2{output_q, output_p},
-                       __musa::i3{conv_padding, conv_stride, conv_dilation});
+  __musa::memcpy_async(
+      barrier, smem_ptr, &descriptor, __musa::i2{range_c, range_npq},
+      __musa::i4{c, q, p, n}, 0, weight_pos, __musa::i2{output_q, output_p},
+      __musa::i3{conv_padding, conv_stride, conv_dilation}, false,
+      EncodeSwizzleGranularity(swizzle.swizzle_granularity),
+      EncodeSwizzleStride(swizzle.swizzle_stride),
+      EncodeSwizzleLine(swizzle.swizzle_line));
 }
 
 template <CacheHint inner_hint = CacheHint::CACHE_NORMAL,

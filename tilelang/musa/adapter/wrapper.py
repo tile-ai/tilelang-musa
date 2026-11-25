@@ -76,6 +76,7 @@ class _HostLauncher:
                 self.names[var] = name
         self.descriptors = self.host.attrs.get("tma_descriptor_args", {})
         self.robust = self.host.attrs.get("robust_descriptor_args", {})
+        self.im2col_params = self.host.attrs.get("musa_im2col_parameter_args", {})
 
     def name(self, var, declare=False):
         if declare:
@@ -196,6 +197,15 @@ class _HostLauncher:
             self.check(
                 f"tl::cython::descriptor({desc}, {self.expr(args[1])}, {rank}, {self.expr(args[3])}, {desc}_dims, {desc}_strides, {self.expr(args[-1])})"
             )
+        elif name == "__tvm_musa_im2col_parameter_create":
+            if len(args) not in (3, 4):
+                raise ValueError("Invalid MP31 im2col parameter metadata")
+            values = []
+            for value in args[1:]:
+                expression = self.expr(value)
+                self.fail_unless(f"({expression}) >= INT32_MIN && ({expression}) <= INT32_MAX", "MP31 im2col parameters must fit in int32")
+                values.append(f"static_cast<int32_t>({expression})")
+            self.emit(f"{self.expr(args[0])} = {{{', '.join(values)}}};")
         elif name == "__tvm_musa_robust_descriptor_create":
             size = self.expr(args[2])
             self.fail_unless(
@@ -223,6 +233,9 @@ class _HostLauncher:
             if isinstance(value, tirx.Call) and value.op.name == "tirx.tvm_stack_alloca":
                 if node.var in self.descriptors:
                     self.emit(f"MUtensorDescriptor {name}{{}};")
+                elif node.var in self.im2col_params:
+                    lanes = len(self.im2col_params[node.var]) - 2
+                    self.emit(f"__musa::i{lanes} {name}{{}};")
                 elif node.var in self.robust:
                     self.emit(f"tl::robust_desc_t {name}{{}};")
                 elif value.args[0].value == "tvm_ffi_any":

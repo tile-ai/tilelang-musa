@@ -74,6 +74,8 @@ list(APPEND TILE_LANG_SRCS
   src/musa/op/atomic_reduce.cc
   src/musa/op/builtin.cc
   src/musa/op/copy.cc
+  src/musa/op/im2col.cc
+  src/musa/op/im2col_lower.cc
   src/musa/op/fill.cc
   src/musa/op/finalize_reducer.cc
   src/musa/op/gemm.cc

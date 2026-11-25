@@ -40,6 +40,7 @@
 #include "musa/op/builtin.h"
 #include "musa/op/copy.h"
 #include "musa/op/gemm/mp31_wmma.h"
+#include "musa/op/im2col.h"
 #include "op/copy.h"
 #include "op/fill.h"
 #include "op/gemm.h"
@@ -824,7 +825,8 @@ TileStmtKind ClassifyStmt(const Stmt &stmt, Target target,
         }
         // Im2Col lowers to tma_load_im2col on Hopper — treat as TMA
         // producer so it goes to the producer warp group.
-        if (tile_op.as<Im2ColOpNode>()) {
+        if (tile_op.as<Im2ColOpNode>() ||
+            tile_op.as<musa::ExplicitIm2ColNode>()) {
           if (TargetIsMP31(target)) {
             return TileStmtKind::kTmaProducer;
           }
@@ -962,9 +964,11 @@ private:
 
   bool IsMbarPhaseConsumer(const Call &call) const {
     auto tile_op = ParseOperator(call);
-    return tile_op.defined() && (tile_op.as<CopyNode>() != nullptr ||
-                                 tile_op.as<Im2ColOpNode>() != nullptr ||
-                                 tile_op.as<GemmNode>() != nullptr);
+    return tile_op.defined() &&
+           (tile_op.as<CopyNode>() != nullptr ||
+            tile_op.as<Im2ColOpNode>() != nullptr ||
+            tile_op.as<musa::ExplicitIm2ColNode>() != nullptr ||
+            tile_op.as<GemmNode>() != nullptr);
   }
 
   PrimExpr phase_expr_;
@@ -1212,6 +1216,10 @@ static Optional<Var> ExtractProducerWriteBufferData(const Stmt &stmt) {
       return im2col->dst_->data;
     }
   }
+  if (const auto *im2col = tile_op.as<musa::ExplicitIm2ColNode>()) {
+    if (IsSharedBuffer(im2col->dst))
+      return im2col->dst->data;
+  }
   return Optional<Var>();
 }
 
@@ -1300,7 +1308,8 @@ static Stmt RewritePreludeTmaProducerStmt(const Stmt &stmt,
       PrimExpr rewritten_call;
       if (tile_op.as<CopyNode>()) {
         rewritten_call = RewriteCopyToTmaCopy(call, barrier_buf_, barrier_id_);
-      } else if (tile_op.as<Im2ColOpNode>()) {
+      } else if (tile_op.as<Im2ColOpNode>() ||
+                 tile_op.as<musa::ExplicitIm2ColNode>()) {
         rewritten_call = AnnotateTileOpBarrier(call, barrier_buf_, barrier_id_);
       } else {
         return call;
@@ -2840,6 +2849,9 @@ private:
             has_tma_tile_op_ = true;
           }
         }
+      } else if (const auto *im2col = tile_op.as<musa::ExplicitIm2ColNode>()) {
+        if (TargetIsMP31(target_) && HasTmaCompatibleLayout(im2col->dst))
+          has_tma_tile_op_ = true;
       }
     }
     StmtExprVisitor::VisitExpr_(op);

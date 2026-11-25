@@ -355,6 +355,14 @@ void CodeGenMUSA::PrintFunctionSignature(const ffi::String &function_name,
           continue;
         }
         if (ptr->storage_scope == "grid_constant" && prim &&
+            prim->dtype.is_int() && prim->dtype.bits() == 32 &&
+            (prim->dtype.lanes() == 2 || prim->dtype.lanes() == 3)) {
+          need_mp31_im2col_h_ = true;
+          os << "__attribute__((grid_constant)) const __musa::i"
+             << prim->dtype.lanes() << " " << vid;
+          continue;
+        }
+        if (ptr->storage_scope == "grid_constant" && prim &&
             prim->dtype == tl::musa::RobustDescriptorType()) {
           need_robust_copy_h_ = true;
           os << "__attribute__((grid_constant)) const tl::robust_desc_t "
@@ -627,6 +635,9 @@ std::string CodeGenMUSA::Finish() {
   }
   if (need_ldg_stg_h_) {
     decl_stream << "#include <tl_templates/musa/common/ldg_stg.h>\n";
+  }
+  if (need_mp31_im2col_h_) {
+    decl_stream << "#include <tl_templates/musa/mp31/im2col.h>\n";
   }
   if (need_mp31_tme_h_) {
     decl_stream << "#include <tl_templates/musa/mp31/tme.h>\n";
@@ -1973,15 +1984,47 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
       this->PrintExpr(op->args[i], os);
     }
     os << "})";
+  } else if (op->op.same_as(tl::tma_load_im2col()) &&
+             op->annotations.count("musa_spatial_rank")) {
+    int rank = Downcast<IntImm>(op->annotations.at("musa_spatial_rank"))->value;
+    ICHECK(rank == 2 || rank == 3);
+    const bool is_2d = rank == 2;
+    ICHECK_EQ(op->args.size(), is_2d ? 18U : 20U);
+    need_mp31_im2col_h_ = true;
+    os << GetTmeCacheCallee(op, is_2d ? "tl::tme_load_im2col_2d"
+                                      : "tl::tme_load_im2col_3d")
+       << "(";
+    const size_t scalar_count = op->args.size() - 5;
+    for (size_t i = 0; i < scalar_count; ++i) {
+      if (i != 0)
+        os << ", ";
+      this->PrintExpr(op->args[i], os);
+    }
+    os << ", tl::SwizzleLayout{";
+    for (size_t i = scalar_count; i < scalar_count + 3; ++i) {
+      if (i != scalar_count)
+        os << ", ";
+      this->PrintExpr(op->args[i], os);
+    }
+    os << "})";
   } else if (op->op.same_as(tl::tma_load_im2col())) {
-    ICHECK_EQ(op->args.size(), 15U);
+    ICHECK(op->args.size() == 15U || op->args.size() == 18U);
     need_mp31_tme_h_ = true;
     os << "tl::tme_load_im2col(";
-    for (size_t i = 0; i < op->args.size(); ++i) {
+    for (size_t i = 0; i < 15; ++i) {
       if (i != 0) {
         os << ", ";
       }
       this->PrintExpr(op->args[i], os);
+    }
+    if (op->args.size() == 18U) {
+      os << ", tl::SwizzleLayout{";
+      for (size_t i = 15; i < 18; ++i) {
+        if (i != 15)
+          os << ", ";
+        this->PrintExpr(op->args[i], os);
+      }
+      os << "}";
     }
     os << ")";
   } else if (op->op.same_as(tl::tma_store())) {
@@ -3783,6 +3826,14 @@ ExtractMUSAFunctionInfo(const IRModule &mod) {
     for (size_t i = 0; i < func->params.size(); ++i) {
       const auto *ptr = func->params[i]->type_annotation.as<PointerTypeNode>();
       const auto *prim = ptr ? ptr->element_type.as<PrimTypeNode>() : nullptr;
+      if (ptr && ptr->storage_scope == "grid_constant" && prim &&
+          prim->dtype.is_int() && prim->dtype.bits() == 32 &&
+          (prim->dtype.lanes() == 2 || prim->dtype.lanes() == 3)) {
+        types.Set(i, DLDataType{runtime::kDLGridConstant,
+                                static_cast<uint8_t>(
+                                    prim->dtype.lanes() == 2 ? 64 : 128),
+                                1});
+      }
       if (ptr && ptr->storage_scope == "grid_constant" && prim &&
           prim->dtype == tl::musa::RobustDescriptorType()) {
         // The common extractor recognizes tensor maps only. Reuse the

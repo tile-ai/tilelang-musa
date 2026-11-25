@@ -140,6 +140,23 @@ TVM_FFI_STATIC_INIT_BLOCK() {
         *ret = 0;
       });
   refl::GlobalDef().def_packed(
+      "__tvm_musa_im2col_parameter_create", [](PackedArgs args, Any *ret) {
+        ICHECK(args.size() == 3U || args.size() == 4U);
+        auto *words = static_cast<int32_t *>(args[0].cast<void *>());
+        ICHECK(words);
+        // MTCC's int3 has a fourth padding lane. Initialize the full 16-byte
+        // host stack slot; the driver copies 8 bytes for int2, 16 for int3.
+        for (int axis = 0; axis < 4; ++axis)
+          words[axis] = 0;
+        for (size_t axis = 1; axis < args.size(); ++axis) {
+          int64_t value = args[axis].cast<int64_t>();
+          ICHECK(value >= INT32_MIN && value <= INT32_MAX)
+              << "MP31 im2col parameters must fit in int32";
+          words[axis - 1] = static_cast<int32_t>(value);
+        }
+        *ret = 0;
+      });
+  refl::GlobalDef().def_packed(
       tvm_musa_tensordesc_create_tiled, [](PackedArgs args, Any *ret) {
         ICHECK_GE(args.size(), 8);
         auto *desc = static_cast<MUtensorDescriptor *>(args[0].cast<void *>());

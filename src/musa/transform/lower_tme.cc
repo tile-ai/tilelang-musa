@@ -8,6 +8,7 @@
 #include <tvm/tirx/transform.h>
 
 #include <unordered_map>
+#include <unordered_set>
 
 #include "musa/op/builtin.h"
 #include "musa/runtime.h"
@@ -81,6 +82,22 @@ public:
 
   static PrimFunc Substitute(PrimFunc f, bool enable_prefetch) {
     LowerTMEIntrinPass pass(enable_prefetch);
+    for (const auto &param : f->params)
+      pass.host_vars_.insert(param.get());
+    for (const auto &[param, buffer] : f->buffer_map) {
+      pass.host_vars_.insert(buffer->data.get());
+      auto collect = [&pass](const PrimExpr &value) {
+        UsesVar(value, [&pass](const VarNode *var) {
+          pass.host_vars_.insert(var);
+          return false;
+        });
+      };
+      for (const auto &extent : buffer->shape)
+        collect(extent);
+      for (const auto &stride : buffer->strides)
+        collect(stride);
+      collect(buffer->elem_offset);
+    }
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = pass.VisitStmt(f->body);
 
@@ -93,9 +110,17 @@ public:
         if (!entry.emitted)
           prologue.push_back(entry.statement);
       }
+      if (!prologue.empty()) {
+        prologue.push_back(fptr->body);
+        fptr->body = SeqStmt(prologue);
+      }
+    }
+    if (!pass.parameter_init_args_.empty()) {
+      f = WithAttr(std::move(f), "musa_im2col_parameter_args",
+                   pass.parameter_init_args_);
       fptr = f.CopyOnWrite();
-      prologue.push_back(fptr->body);
-      fptr->body = SeqStmt(prologue);
+      pass.parameter_inits_.push_back(fptr->body);
+      fptr->body = SeqStmt(pass.parameter_inits_);
     }
     return f;
   }
@@ -128,7 +153,38 @@ private:
     return result;
   }
 
+  PrimExpr LowerIm2ColParams(const CallNode *op) {
+    ICHECK(op->args.size() == 2U || op->args.size() == 3U);
+    Call call = GetRef<Call>(op);
+    if (auto found = parameter_map_.find(call); found != parameter_map_.end())
+      return found->second;
+    for (const auto &value : call->args) {
+      ICHECK(SideEffect(value) == CallEffectKind::kPure &&
+             !UsesVar(
+                 value,
+                 [this](const VarNode *var) { return !host_vars_.count(var); }))
+          << "MP31 im2col output dimensions and convolution parameters must "
+             "depend only on kernel arguments";
+    }
+    Var parameter("musa_im2col_params_" + std::to_string(parameter_map_.size()),
+                  PointerType(PrimType(DataType::Int(32, op->args.size())),
+                              "grid_constant"));
+    parameter_map_.emplace(call, parameter);
+    Array<PrimExpr> init{StringImm("__tvm_musa_im2col_parameter_create"),
+                         parameter};
+    init.insert(init.end(), op->args.begin(), op->args.end());
+    parameter_init_args_.Set(parameter, init);
+    parameter_inits_.push_back(
+        Bind(parameter, Call(DataType::Handle(), builtin::tvm_stack_alloca(),
+                             {StringImm("tvm_ffi_any"), 1})));
+    parameter_inits_.push_back(
+        Evaluate(Call(DataType::Handle(), builtin::tvm_call_packed(), init)));
+    return parameter;
+  }
+
   PrimExpr VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(Op::Get("tl.musa.make_im2col_params")))
+      return LowerIm2ColParams(op);
     if (!op->op.same_as(create_tma_descriptor())) {
       return StmtExprMutator::VisitExpr_(op);
     }
@@ -254,6 +310,11 @@ private:
   int next_barrier_token_{0};
   Array<Stmt> prefetch_calls_;
   bool enable_prefetch_{false};
+  std::unordered_set<const VarNode *> host_vars_;
+  std::unordered_map<Call, Var, StructuralHash, tirx::ExprDeepEqual>
+      parameter_map_;
+  Map<Var, Array<PrimExpr>> parameter_init_args_;
+  Array<Stmt> parameter_inits_;
 };
 
 namespace transform {

@@ -4,6 +4,7 @@
  */
 
 #include "musa/op/copy.h"
+#include "musa/op/im2col.h"
 
 #include "backend/common/target_utils.h"
 #include "musa/layout/swizzle_layout.h"
@@ -684,7 +685,8 @@ PrimExpr MakeIm2ColTmaDescriptor(const Buffer &global_buffer,
                                  const Array<PrimExpr> &box_dims,
                                  const Array<PrimExpr> &global_stride_bytes) {
   size_t rank = global_buffer->shape.size();
-  ICHECK_EQ(rank, 4) << "MP31 TME im2col requires an NHWC 4D input";
+  ICHECK(rank == 4 || rank == 5)
+      << "MP31 TME im2col requires NHWC or NDHWC input";
   Array<PrimExpr> global_shape = Reverse(global_buffer->shape);
   TMEDesc desc{/*rank=*/rank,
                /*data_type=*/GetTmaDescriptorDataType(global_buffer->dtype),
@@ -1447,8 +1449,19 @@ struct Im2Col {
     if (lower_args.buffer_remap.count(shared)) {
       shared = lower_args.buffer_remap.at(shared);
     }
+    ICHECK(IsSupportedTmeSharedLayout(dst_unmapped, &lower_args.layout_map))
+        << "MP31 TME im2col requires a linear or hardware-swizzled shared "
+           "layout";
+    ICHECK(IsDenseTmeSharedRegion(dst_unmapped, dst_region->region, analyzer))
+        << "MP31 TME im2col requires a dense shared-memory region";
+    ICHECK(!GetPanelizedCols(dst_unmapped, lower_args).has_value())
+        << "MP31 TME im2col does not support panelized shared destinations";
+    SwizzleLayout swizzle = GetSwizzleParams(dst_unmapped, lower_args);
     if (lower_args.require_smem_alignment) {
-      lower_args.require_smem_alignment(shared->data, 128);
+      lower_args.require_smem_alignment(
+          shared->data, swizzle.swizzle_granularity == SwizzleGranularity::kNone
+                            ? 128
+                            : SwizzleBaseAlignment(swizzle));
     }
 
     PrimExpr shared_offset = Integer(0);
@@ -1484,21 +1497,25 @@ struct Im2Col {
                            {IntImm(DataType::Int(32), barrier_slot)});
     }
 
-    Array<PrimExpr> args = {descriptor,
-                            barrier,
-                            shared_ptr,
-                            block_k,
-                            block_m,
-                            block_pos[0],
-                            block_pos[1],
-                            block_pos[2],
-                            block_pos[3],
-                            weight_pos,
-                            p,
-                            q,
-                            Integer(padding * 257),
-                            Integer(65536 + stride * 257),
-                            Integer(65536 + dilation * 257)};
+    Array<PrimExpr> args = {
+        descriptor,
+        barrier,
+        shared_ptr,
+        block_k,
+        block_m,
+        block_pos[0],
+        block_pos[1],
+        block_pos[2],
+        block_pos[3],
+        weight_pos,
+        p,
+        q,
+        Integer(padding * 257),
+        Integer(65536 + stride * 257),
+        Integer(65536 + dilation * 257),
+        Integer(static_cast<int>(swizzle.swizzle_granularity)),
+        Integer(static_cast<int>(swizzle.swizzle_stride)),
+        Integer(static_cast<int>(swizzle.swizzle_line))};
     Stmt load =
         Evaluate(Call(DataType::Handle(), tma_load_im2col(), std::move(args)));
     Stmt expect = Evaluate(Call(DataType::Handle(), mbarrier_expect_tx(),
@@ -1532,6 +1549,69 @@ struct Im2Col {
     return SeqStmt({producer, wait});
   }
 };
+
+// Share ordinary TME's physical panel and swizzle planning.
+std::vector<ExplicitIm2ColTransfer>
+PlanExplicitIm2ColTransfers(const ExplicitIm2ColNode &op, const LowerArgs &args,
+                            arith::Analyzer *analyzer) {
+  if (op.src->dtype.bits() < 8 || op.src->dtype.lanes() != 1 ||
+      !TmaDescriptorSupportsDataType(op.src->dtype) ||
+      !is_zero(op.src->elem_offset) ||
+      args.bind_var_to_expr.count(op.src->data) ||
+      !IsSupportedTmeSharedLayout(op.dst, &args.layout_map) ||
+      !IsDenseTmeSharedRegion(op.dst, op.dst_region->region, analyzer))
+    return {};
+  auto global_stride = GetTmaGlobalStrideBytes(op.src, analyzer);
+  if (!global_stride.has_value())
+    return {};
+  const size_t rank = op.dst_region->region.size();
+  if (!analyzer->CanProveEqual(op.dim_c,
+                               op.dst_region->region[rank - 1]->extent) ||
+      !analyzer->CanProveEqual(op.dim_nx,
+                               op.dst_region->region[rank - 2]->extent))
+    return {};
+  const int64_t *columns = as_const_int(op.dim_c);
+  const int64_t *rows = as_const_int(op.dim_nx);
+  if (!columns || !rows || *columns <= 0 || *rows <= 0 || *rows > 256 ||
+      (*columns * op.src->dtype.bytes()) % 16 != 0)
+    return {};
+  auto panel_cols = GetPanelizedCols(op.dst, args);
+  int64_t width = *columns;
+  if (panel_cols) {
+    width = *panel_cols;
+    if (*columns % width != 0 ||
+        !analyzer->CanProveEqual(op.dst_region->region[rank - 2]->min, 0) ||
+        !analyzer->CanProveEqual(op.dim_nx, op.dst->shape[rank - 2]) ||
+        !analyzer->CanProveEqual(
+            floormod(op.dst_region->region[rank - 1]->min, Integer(width)), 0))
+      return {};
+  } else if (*columns * op.src->dtype.bytes() > 256) {
+    // A partial narrow transfer cannot represent gaps between linear rows.
+    // Only the physical SQMMA panel layout makes these splits contiguous.
+    return {};
+  }
+  SwizzleLayout swizzle = GetSwizzleParams(op.dst, args);
+  if (args.require_smem_alignment)
+    args.require_smem_alignment(
+        op.dst->data, swizzle.swizzle_granularity == SwizzleGranularity::kNone
+                          ? 128
+                          : SwizzleBaseAlignment(swizzle));
+  std::vector<ExplicitIm2ColTransfer> result;
+  for (int64_t consumed = 0; consumed < *columns; consumed += width) {
+    Array<Range> range = op.dst_region->region;
+    range.Set(rank - 1,
+              Range::FromMinExtent(range[rank - 1]->min + Integer(consumed),
+                                   Integer(width)));
+    Array<PrimExpr> box(op.src->shape.size(), Integer(1));
+    box.Set(0, Integer(width));
+    box.Set(1, op.dim_nx);
+    result.push_back(
+        {MakeIm2ColTmaDescriptor(op.src, box, global_stride.value()),
+         MakeTmaSharedPtr(op.dst, range, args, analyzer, 2), Integer(consumed),
+         Integer(width), swizzle});
+  }
+  return result;
+}
 
 } // namespace musa
 

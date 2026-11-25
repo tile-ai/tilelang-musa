@@ -76,6 +76,9 @@ from .atomic import __all__ as _ATOMIC_ALL
 from .distributed import *  # noqa: F401,F403
 from .distributed import __all__ as _DISTRIBUTED_ALL
 
+from .im2col_op import *  # noqa: F401,F403
+from .im2col_op import __all__ as _IM2COL_ALL
+
 _MUSA_API_ALL = (
     "annotate_layout",
     "annotate_l2_hit_ratio",
@@ -142,6 +145,7 @@ __all__ = tuple(
             *_SQMMA_ALL,
             *_WMMA_ALL,
             *_COPY_ALL,
+            *_IM2COL_ALL,
             *_ROBUST_ALL,
             *_REDUCE_ALL,
             *_RANDOM_ALL,
@@ -160,6 +164,7 @@ del (
     _SQMMA_ALL,
     _WMMA_ALL,
     _COPY_ALL,
+    _IM2COL_ALL,
     _ROBUST_ALL,
     _REDUCE_ALL,
     _RANDOM_ALL,
