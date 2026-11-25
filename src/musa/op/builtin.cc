@@ -58,6 +58,10 @@ const Op &lsu_ld_volatile_cache_hint() {
 using namespace tvm;
 using namespace tvm::tirx;
 
+TVM_REGISTER_OP("tl.musa.clamp")
+    .set_num_inputs(3)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kPure));
+
 TVM_REGISTER_OP("tl.musa.get_rank")
     .set_num_inputs(0)
     .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kReadState));

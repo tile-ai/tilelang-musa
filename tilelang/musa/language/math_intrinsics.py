@@ -1,6 +1,7 @@
 """Explicit math operations provided by the MUSA language dialect."""
 
-from tvm import tirx
+from tvm import DataType, DataTypeCode, tirx
+import tilelang.language as T
 
 
 def fma4(x: tirx.PrimExpr, y: tirx.PrimExpr, z: tirx.PrimExpr) -> tirx.PrimExpr:
@@ -27,4 +28,40 @@ def fma4(x: tirx.PrimExpr, y: tirx.PrimExpr, z: tirx.PrimExpr) -> tirx.PrimExpr:
     return tirx.call_intrin(args[1].dtype, tirx.op.Op.get("tl.musa.fma4"), *args)
 
 
-__all__ = ["fma4"]
+_NON_FLOAT_TYPE_CODES = (DataTypeCode.INT, DataTypeCode.UINT, DataTypeCode.BOOL, DataTypeCode.HANDLE)
+
+
+def clamp(dst: tirx.PrimExpr, min_val: tirx.PrimExpr, max_val: tirx.PrimExpr) -> tirx.PrimExpr:
+    """Clamps the input value dst between [min_val, max_val]
+
+    Floating-point ``NaN`` values in the input or either bound propagate to
+    the result. When ``min_val > max_val``, the result is ``max_val`` (unless
+    an operand is ``NaN``), matching ``torch.clamp``. Each operand is evaluated
+    once, and vector operands are clamped independently in each lane.
+
+    Args:
+        dst: Input value to be clamped
+        min_val: Minimum value
+        max_val: Maximum value
+
+    Returns:
+        Value clamped to the specified range
+    """
+    dst, min_val, max_val = (tirx.convert(value) for value in (dst, min_val, max_val))
+    clamped = T.min(T.max(dst, min_val), max_val)
+    dtype = DataType(clamped.dtype)
+    if dtype.type_code in _NON_FLOAT_TYPE_CODES:
+        return clamped
+    # Match min/max's type promotion, including scalar bounds on vector inputs.
+    lanes = max(DataType(value.dtype).lanes for value in (dst, min_val, max_val))
+    dtype = dtype.with_lanes(lanes)
+    args = []
+    for value in (dst, min_val, max_val):
+        if DataType(value.dtype).lanes == 1 and lanes != 1:
+            value = tirx.Broadcast(value, lanes)
+        args.append(T.cast(value, dtype))
+    return T.call_intrin(dtype, tirx.op.Op.get("tl.musa.clamp"), *args)
+
+
+
+__all__ = ["fma4", "clamp"]

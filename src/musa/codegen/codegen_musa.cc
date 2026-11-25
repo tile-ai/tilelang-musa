@@ -2691,7 +2691,7 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
           << "Invalid number of lanes for float4_e2m1fn reinterpret: " << lanes;
     }
     EndScope(ssa_scope);
-  } else if (op->op.same_as(tl::clamp())) {
+  } else if (op->op.same_as(Op::Get("tl.musa.clamp"))) {
     ICHECK_EQ(op->args.size(), 3U);
     ffi::Array<PrimExpr> args;
     for (PrimExpr arg : op->args) {
