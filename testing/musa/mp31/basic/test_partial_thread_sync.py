@@ -187,3 +187,31 @@ def test_named_barrier_arrive_musa_guard():
                 T.copy(inp, out)
 
         tilelang.compile(kernel, target=_TARGET, out_idx=[1])
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("operation", ["cumsum", "cummax"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_scan_in_nonzero_thread_group(operation, reverse):
+    @T.prim_func
+    def kernel(A: T.Tensor((65,), T.int32), B: T.Tensor((65,), T.int32)):
+        with T.Kernel(1, threads=256):
+            shared = T.alloc_shared((65,), T.int32)
+            T.copy(A, shared, prefer_instruction="sync")
+            T.sync_threads()
+            with T.ws(1):
+                if operation == "cumsum":
+                    T.cumsum(shared, dim=0, reverse=reverse)
+                else:
+                    T.cummax(shared, dim=0, reverse=reverse)
+            T.sync_threads()
+            T.copy(shared, B, prefer_instruction="sync")
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1])
+    values = torch.arange(65, dtype=torch.int32) - 10
+    ordered = values.flip(0) if reverse else values
+    expected = ordered.cumsum(0).to(torch.int32) if operation == "cumsum" else ordered.cummax(0).values
+    if reverse:
+        expected = expected.flip(0)
+    actual = compiled(values.to("musa"))
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
