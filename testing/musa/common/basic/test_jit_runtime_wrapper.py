@@ -20,6 +20,24 @@ from tilelang.jit.adapter import TVMFFIKernelAdapter
 from tilelang.backend.runtime_device import resolve_runtime_device
 
 
+@tilelang.testing.requires_musa
+def test_default_tensor_supply_uses_registered_runtime(monkeypatch):
+    from tilelang.engine.param import KernelParam
+    from tilelang.utils import device as device_utils
+    from tilelang.utils.tensor import TensorSupplyType, get_tensor_supply
+
+    monkeypatch.setattr(device_utils, "IS_CUDA", False)
+    monkeypatch.setattr(device_utils, "IS_NPU", False)
+    monkeypatch.setattr(device_utils, "IS_MPS", False)
+    current = resolve_runtime_device("musa").current_device()
+    assert device_utils.get_current_device() == current
+    param = KernelParam(dtype=tvm.DataType("float32"), shape=[128])
+    tensor = get_tensor_supply(TensorSupplyType.One)(param)
+    assert tensor.device == current
+    assert tensor.shape == (128,)
+    torch.testing.assert_close(tensor.cpu(), torch.ones(128))
+
+
 @T.prim_func
 def _copy_one(A: T.Tensor((1,), "float32"), B: T.Tensor((1,), "float32")):
     with T.Kernel(1, threads=32):

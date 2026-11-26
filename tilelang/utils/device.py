@@ -41,6 +41,12 @@ def get_current_device():
         device = torch.npu.current_device()
     elif IS_MPS:
         device = "mps:0"
+    else:
+        from tilelang.backend.runtime_device import available_benchmark_device
+
+        runtime = available_benchmark_device()
+        if runtime is not None:
+            device = runtime.current_device()
 
     return device
 
