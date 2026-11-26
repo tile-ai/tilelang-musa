@@ -75,6 +75,20 @@ def _normalize_lsu_hint(value: str | int | tirx.IntImm, name: str, mapping: dict
     return value
 
 
+def builtin_assume(condition: tirx.PrimExpr) -> tirx.PrimExpr:
+    """Emit MTCC ``__builtin_assume(condition)`` inside a device kernel.
+
+    Unlike ``T.assume``, this does not add TileLang analysis constraints.
+    The caller must provide a true, side-effect-free scalar boolean condition.
+    This is an optimization hint, not a runtime check. To feed both compilers,
+    call this before ``T.assume`` with the same condition.
+    """
+    condition = tirx.convert(condition)
+    if str(condition.dtype) != "bool":
+        raise ValueError("builtin_assume expects a scalar boolean condition")
+    return tirx.call_extern("void", "__builtin_assume", condition)
+
+
 def __ffs(value: int | tirx.PrimExpr) -> tirx.PrimExpr:
     """Return the one-based lowest set bit, or zero for an all-zero input.
 
@@ -255,6 +269,7 @@ def lsu_ld_cache_hint(
 
 
 __all__ = [
+    "builtin_assume",
     "shfl_sync",
     "__ffs",
     "mul_half_float_to_bfloat16_x4",

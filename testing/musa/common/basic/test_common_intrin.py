@@ -250,3 +250,98 @@ def test_musa_local_projection_validation_is_backend_specific(extent, offset, al
     else:
         with pytest.raises(ValueError, match=message):
             tilelang.analysis.ParallelLocalIndexChecker(is_thread_local_projection)(mod)
+
+
+@tilelang.jit
+def _builtin_assumption(Output, topk: T.int32, mode: str):
+    Output: T.Tensor((32, 4), T.int32)
+    with T.Kernel(1, threads=32):
+        tx = T.get_thread_binding()
+        if mode == "branch":
+            if topk > 0:
+                T.builtin_assume(topk >= 64)
+                for i in T.unroll(4):
+                    Output[tx, i] = topk + tx + i
+            else:
+                for i in T.unroll(4):
+                    Output[tx, i] = topk - tx - i
+        elif mode == "loop":
+            for i in T.serial(4):
+                value = topk + i
+                T.builtin_assume(value >= 64)
+                Output[tx, i] = value + tx
+        else:
+            if mode == "tir":
+                T.assume(topk >= 64)
+            elif mode != "trailing":
+                T.builtin_assume(topk >= 64)
+                if mode == "both":
+                    T.assume(topk >= 64)
+            for i in T.unroll(4):
+                if mode == "only":
+                    Output[tx, i] = tx + i
+                else:
+                    Output[tx, i] = T.if_then_else(topk >= 64, topk + tx + i, -777)
+            if mode == "trailing":
+                T.builtin_assume(topk >= 64)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("mode", ["builtin", "tir", "both", "branch", "loop", "trailing", "only"])
+def test_musa_builtin_assume(mode):
+    output = torch.empty((32, 4), dtype=torch.int32, device="musa")
+    kernel = _builtin_assumption.compile(output, 64, mode)
+    source = kernel.get_kernel_source()
+    assert ("__builtin_assume(" in source) == (mode != "tir"), source
+    if mode in ["builtin", "tir", "both"]:
+        # Only T.assume lets TileLang eliminate the impossible alternative.
+        assert ("-777" in source) == (mode == "builtin"), source
+    if mode == "branch":
+        assert source.index("if (") < source.index("__builtin_assume(") < source.index("} else {"), source
+    if mode == "only":
+        assert any(p.name == "topk" for f in kernel.artifact.device_mod.functions.values() for p in f.params)
+    tx = torch.arange(32, dtype=torch.int32, device="musa")[:, None]
+    i = torch.arange(4, dtype=torch.int32, device="musa")[None, :]
+    for topk in [64, 97, 0, -17] if mode == "branch" else [64, 97]:
+        kernel(output, topk)
+        expected = tx + i if mode == "only" else topk + tx + i
+        if mode == "branch" and topk <= 0:
+            expected = topk - tx - i
+        torch.testing.assert_close(output, expected, atol=0, rtol=0)
+
+
+@tilelang.jit
+def _memory_assumption(Input, Output):
+    Input: T.Tensor((32,), T.int32)
+    Output: T.Tensor((32,), T.int32)
+    with T.Kernel(1, threads=32):
+        tx = T.get_thread_binding()
+        T.builtin_assume(Input[tx] >= 64)
+        Output[tx] = Input[tx] - 64
+
+
+@tilelang.testing.requires_musa
+def test_builtin_assume_memory_condition():
+    inputs = torch.arange(32, dtype=torch.int32, device="musa") + 64
+    output = torch.empty_like(inputs)
+    kernel = _memory_assumption.compile(inputs, output)
+    assert "__builtin_assume(" in kernel.get_kernel_source()
+    kernel(inputs, output)
+    torch.testing.assert_close(output, inputs - 64, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("condition", [True, False])
+def test_builtin_assume_frontend(condition):
+    call = T.builtin_assume(condition)
+    assert call.dtype.bits == 0 and call.dtype.lanes == 0
+    assert call.op == tvm.ir.Op.get("tirx.call_extern")
+    assert call.args[0].value == "__builtin_assume"
+    assert call.args[1].dtype == "bool" and bool(call.args[1].value) == condition
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("condition", [1, 1.5, tirx.Broadcast(tirx.const(True, "bool"), 4)])
+def test_builtin_assume_requires_boolean_scalar(condition):
+    with pytest.raises(ValueError, match="scalar boolean"):
+        T.builtin_assume(condition)
