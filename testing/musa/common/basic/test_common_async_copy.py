@@ -508,3 +508,58 @@ def test_scalar_robust_copy_stays_elementwise_in_parallel():
     assert len(stores) == 1
     assert isinstance(stores[0].value, tirx.Cast)
     assert "tl.tileop.copy" not in calls
+
+@tilelang.jit
+def per_thread_copy(A, dtype: str, width: int, robust: bool, active: int, elems: int):
+    A: T.Tensor((32 * elems,), dtype)
+    Out = T.empty((32 * elems,), dtype)
+    with T.Kernel(1, threads=32):
+        tid = T.get_thread_binding()
+        shared = T.alloc_shared((32 * elems,), dtype)
+        for i in T.unroll(elems):
+            shared[tid * elems + i] = T.Cast(dtype, 97)
+        T.sync_threads()
+        if tid < active:
+            if robust:
+                bounds = T.make_robust_desc(A.data, 19 * width)
+                T.thread_async_copy(A[tid * elems], shared[tid * elems], bytes=width, src_robust_desc=bounds)
+            else:
+                T.thread_async_copy(A[tid * elems], shared[tid * elems], bytes=width)
+        T.ptx_commit_group()
+        T.ptx_wait_group(0)
+        T.sync_threads()
+        for i in T.unroll(elems):
+            Out[tid * elems + i] = shared[tid * elems + i]
+    return Out
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype,bits", [("uint8", 8), ("bfloat16", 16), ("float32", 32)])
+@pytest.mark.parametrize("width", [4, 8, 16])
+@pytest.mark.parametrize("robust,active", [(False, 32), (False, 16), (True, 32)])
+def test_per_thread_async_copy(dtype, bits, width, robust, active):
+    elems = width * 8 // bits
+    a = torch.arange(32 * elems).remainder(97).to(getattr(torch, dtype))
+    kernel = per_thread_copy.compile(dtype=dtype, width=width, robust=robust, active=active, elems=elems)
+    source = kernel.get_kernel_source()
+    assert f"tl::cp_async_gs{'_robust' if robust else ''}<{width}>" in source
+    assert source.count("tl::cp_async_commit();") == 1
+    assert source.count("tl::cp_async_wait<0>();") == 1
+    out = kernel(a.to("musa"))
+    expected = a.clone()
+    expected[active * elems :] = 97
+    if robust:
+        expected[19 * elems : active * elems] = 0
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+
+@tilelang.testing.requires_musa
+def test_thread_async_copy_validation():
+    from tvm import tirx
+
+    for width in (0, 2, 32, True, tirx.Var("width", "int32")):
+        with pytest.raises(ValueError, match="4, 8 or 16"):
+            T.thread_async_copy(None, None, bytes=width)
+    with pytest.raises(ValueError, match="global BufferLoad"):
+        T.thread_async_copy(tirx.const(1, "int32"), None, bytes=4)

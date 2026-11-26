@@ -1796,6 +1796,22 @@ bool CodeGenMUSA::PrintIEEEMath(const CallNode *op, std::ostream &os) {
 }
 
 void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
+  if (op->op.same_as(Op::Get("tl.musa.thread_async_copy"))) {
+    ICHECK(op->args.size() == 3U || op->args.size() == 4U);
+    const auto *bytes = op->args[2].as<IntImmNode>();
+    ICHECK(bytes && (bytes->value == 4 || bytes->value == 8 || bytes->value == 16))
+        << "thread_async_copy requires a per-thread byte width of 4, 8 or 16";
+    need_async_copy_h_ = true;
+    const bool robust = op->args.size() == 4U;
+    need_robust_copy_h_ |= robust;
+    os << (robust ? "tl::cp_async_gs_robust<" : "tl::cp_async_gs<")
+       << bytes->value << ">(" << PrintExpr(op->args[0]) << ", "
+       << PrintExpr(op->args[1]);
+    if (robust)
+      os << ", " << PrintExpr(op->args[3]);
+    os << ")";
+    return;
+  }
   if (op->op.same_as(Op::Get("tl.musa.mulhi")) ||
       op->op.same_as(Op::Get("tl.musa.memcpy"))) {
     const bool copy = op->op.same_as(Op::Get("tl.musa.memcpy"));

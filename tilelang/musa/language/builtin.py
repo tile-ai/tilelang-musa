@@ -137,6 +137,39 @@ def load_volatile(src: tirx.BufferLoad) -> tirx.PrimExpr:
     return _musa_call(src.dtype, "load_volatile", access_ptr(src, "r", extent=1), int(src.buffer.scope() != "global"))
 
 
+def thread_async_copy(src: tirx.BufferLoad, dst: tirx.BufferLoad, *, bytes: int, src_robust_desc=None) -> tirx.PrimExpr:
+    """Issue one per-thread global-to-shared transfer of 4/8/16 bytes.
+
+    src/dst identify first elements. Byte width is per executing thread;
+    callers own disjoint destination addresses, bounds and width alignment.
+    No thread partition, leader election, commit or wait is inserted.
+    Optional robust bounds describe the source allocation in bytes.
+    """
+    from tvm import DataType
+    from tilelang.language.builtin import access_ptr
+
+    if not isinstance(bytes, int) or isinstance(bytes, bool) or bytes not in (4, 8, 16):
+        raise ValueError("thread_async_copy bytes must be a constant 4, 8 or 16")
+    if not isinstance(src, tirx.BufferLoad) or src.buffer.scope() != "global":
+        raise ValueError("thread_async_copy source must be a global BufferLoad")
+    if not isinstance(dst, tirx.BufferLoad) or dst.buffer.scope() not in ("shared", "shared.dyn"):
+        raise ValueError("thread_async_copy destination must be a shared BufferLoad")
+    for value in (src, dst):
+        dt = DataType(value.dtype)
+        if dt.lanes != 1 or dt.bits not in (8, 16, 32, 64) or bytes * 8 % dt.bits:
+            raise ValueError("thread_async_copy requires byte-addressable scalar elements dividing the transfer width")
+        if any(isinstance(index, tirx.Ramp) for index in value.indices):
+            raise ValueError("thread_async_copy expects scalar start indices")
+    args = [
+        access_ptr(dst, "w", extent=bytes * 8 // DataType(dst.dtype).bits),
+        access_ptr(src, "r", extent=bytes * 8 // DataType(src.dtype).bits),
+        bytes,
+    ]
+    if src_robust_desc is not None:
+        args.append(src_robust_desc)
+    return _musa_call("void", "thread_async_copy", *args)
+
+
 def __ffs(value: int | tirx.PrimExpr) -> tirx.PrimExpr:
     """Return the one-based lowest set bit, or zero for an all-zero input.
 
@@ -317,6 +350,7 @@ def lsu_ld_cache_hint(
 
 
 __all__ = [
+    "thread_async_copy",
     "mulhi",
     "memcpy",
     "load_volatile",
