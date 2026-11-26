@@ -6,6 +6,10 @@
 #pragma once
 
 #include "intrin.h"
+#include "bit_cast.h"
+
+#include <cstdint>
+#include <type_traits>
 
 namespace tl {
 
@@ -138,6 +142,37 @@ TL_DEVICE int syncthreads_and(int predicate) {
 
 TL_DEVICE int syncthreads_or(int predicate) {
   return __syncthreads_or(predicate);
+}
+
+TL_DEVICE uint32_t mulhi(uint32_t lhs, uint32_t rhs) {
+  return __umulhi(lhs, rhs);
+}
+
+TL_DEVICE void memcpy(void *dst, const void *src, size_t nbytes) {
+  __builtin_memcpy(dst, src, nbytes);
+}
+
+template <bool Shared, typename T>
+TL_DEVICE T load_volatile(const T *pointer) {
+  using Bits = typename std::conditional<
+      sizeof(T) == 1, uint8_t,
+      typename std::conditional<
+          sizeof(T) == 2, uint16_t,
+          typename std::conditional<sizeof(T) == 4, uint32_t,
+                                    uint64_t>::type>::type>::type;
+  static_assert(sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 ||
+                    sizeof(T) == 8,
+                "Volatile loads require an 8/16/32/64-bit scalar.");
+  typedef Bits AliasBits __attribute__((may_alias));
+  Bits value;
+  if constexpr (Shared) {
+    using SharedBits = AliasBits __attribute__((address_space(3)));
+    auto address = static_cast<uint64_t>(__cvta_generic_to_shared(pointer));
+    value = *reinterpret_cast<const volatile SharedBits *>(address);
+  } else {
+    value = *reinterpret_cast<const volatile AliasBits *>(pointer);
+  }
+  return bit_cast<T>(value);
 }
 
 } // namespace tl

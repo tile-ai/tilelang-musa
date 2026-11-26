@@ -1796,6 +1796,25 @@ bool CodeGenMUSA::PrintIEEEMath(const CallNode *op, std::ostream &os) {
 }
 
 void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
+  if (op->op.same_as(Op::Get("tl.musa.mulhi")) ||
+      op->op.same_as(Op::Get("tl.musa.memcpy"))) {
+    const bool copy = op->op.same_as(Op::Get("tl.musa.memcpy"));
+    ICHECK_EQ(op->args.size(), copy ? 3U : 2U);
+    need_builtin_h_ = true;
+    CodeGenC::PrintCallExtern(GetType(ffi::GetRef<PrimExpr>(op)),
+                              copy ? "tl::memcpy" : "tl::mulhi", op->args,
+                              false, os);
+    return;
+  }
+  if (op->op.same_as(Op::Get("tl.musa.load_volatile"))) {
+    ICHECK_EQ(op->args.size(), 2U);
+    need_builtin_h_ = true;
+    const bool shared = Downcast<IntImm>(op->args[1])->value;
+    os << "tl::load_volatile<" << (shared ? "true" : "false") << ", ";
+    PrintType(op->dtype, os);
+    os << ">(" << PrintExpr(op->args[0]) << ")";
+    return;
+  }
   if (op->op.same_as(builtin::call_extern()) &&
       op->dtype.is_fixed_length_vector()) {
     ICHECK_GE(op->args.size(), 1U);

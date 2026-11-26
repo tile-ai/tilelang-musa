@@ -391,3 +391,138 @@ def test_vector_extern_bits_and_call_count(dtype, lanes):
     actual = _vector_extern(inp, count, dtype, lanes)
     torch.testing.assert_close(actual.cpu().view(bits_dtype), bits, rtol=0, atol=0)
     torch.testing.assert_close(count.cpu(), torch.ones(32, dtype=torch.int32), rtol=0, atol=0)
+
+@tilelang.jit
+def multiply_high(A, B):
+    N = T.const("N")
+    A: T.Tensor((N,), T.uint32)
+    B: T.Tensor((N,), T.uint32)
+    Out = T.empty((N,), T.uint32)
+    with T.Kernel(T.ceildiv(N, 128), threads=128) as bx:
+        i = bx * 128 + T.get_thread_binding()
+        if i < N:
+            Out[i] = T.mulhi(A[i], B[i])
+    return Out
+
+
+@tilelang.testing.requires_musa
+def test_unsigned_multiply_high():
+    patterns = [0, 1, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x10001, 0x12345678]
+    pairs = [(a, b) for a in patterns for b in patterns]
+    a = torch.tensor([p[0] for p in pairs], dtype=torch.uint32, device="musa")
+    b = torch.tensor([p[1] for p in pairs], dtype=torch.uint32, device="musa")
+    expected = torch.tensor([(a * b) >> 32 for a, b in pairs], dtype=torch.uint32)
+    kernel = multiply_high.compile(N=len(pairs))
+    assert "tl::mulhi(" in kernel.get_kernel_source()
+    torch.testing.assert_close(kernel(a, b).cpu(), expected, rtol=0, atol=0)
+
+
+@tilelang.jit
+def fragment_memcpy(Bits, dtype: str, whole: bool):
+    Bits: T.Tensor((256, 8), T.uint32)
+    Out = T.empty((256, 8), T.uint32)
+    Packed = T.empty((64, 64), dtype)
+    with T.Kernel(1, threads=256):
+        tid = T.get_thread_binding()
+        row, lane = tid // 4, tid % 4
+        words = T.alloc_local((8,), T.uint32)
+        back = T.alloc_local((8,), T.uint32)
+        packed = T.alloc_fragment((64, 64), dtype)
+        T.annotate_layout(
+            {
+                packed: T.Fragment(
+                    (64, 64), forward_thread_fn=lambda i, j: i * 4 + j % 8 // 2, forward_index_fn=lambda i, j: j // 8 * 2 + j % 2
+                )
+            }
+        )
+        for r in T.unroll(8):
+            words[r] = Bits[tid, r]
+        if whole:
+            T.memcpy(T.access_ptr(packed[row, lane * 2], "w", 16), T.access_ptr(words[0], "r", 8), 32)
+        else:
+            for r in T.unroll(8):
+                T.memcpy(T.access_ptr(packed[row, r * 8 + lane * 2], "w", 2), T.access_ptr(words[r], "r", 1), 4)
+        T.memcpy(T.access_ptr(back[0], "w", 8), T.access_ptr(packed[row, lane * 2], "r", 16), 32)
+        for r in T.unroll(8):
+            Out[tid, r] = back[r]
+        T.copy(packed, Packed)
+    return Out, Packed
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+@pytest.mark.parametrize("whole", [False, True])
+def test_mate_local_to_fragment_memcpy(dtype, whole):
+    # Raw halves include NaN payloads, subnormals and signed zero.
+    patterns = [0, 0x80000000, 0x00010001, 0x7FC17F81, 0xFFFFFFFF, 0x80017FFF, 0x0001FFFF, 0x12345678]
+    bits = torch.tensor(patterns * 256, dtype=torch.uint32).reshape(256, 8)
+    out, packed = fragment_memcpy(bits.to("musa"), dtype, whole)
+    torch.testing.assert_close(out.cpu(), bits, rtol=0, atol=0)
+    expected = bits.reshape(64, 4, 8).permute(0, 2, 1).contiguous().reshape(64, 32)
+    torch.testing.assert_close(packed.cpu().view(torch.uint32), expected, rtol=0, atol=0)
+
+
+@tilelang.jit
+def unaligned_memcpy(A, Count, Out):
+    A: T.Tensor((32, 64), T.uint8)
+    Count: T.Tensor((1,), T.int32)
+    Out: T.Tensor((32, 64), T.uint8)
+    with T.Kernel(1, threads=32):
+        tid = T.get_thread_binding()
+        T.memcpy(T.access_ptr(Out[tid, 3], "w", 48), T.access_ptr(A[tid, 1], "r", 48), Count[0])
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("nbytes", [0, 17, 36])
+def test_memcpy_dynamic_byte_count_and_canaries(nbytes):
+    a = torch.arange(32 * 64).remainder(251).to(torch.uint8).reshape(32, 64)
+    result = torch.full((32, 64), 0xA5, dtype=torch.uint8, device="musa")
+    unaligned_memcpy(a.to("musa"), torch.tensor([nbytes], dtype=torch.int32, device="musa"), result)
+    expected = torch.full((32, 64), 0xA5, dtype=torch.uint8)
+    expected[:, 3 : 3 + nbytes] = a[:, 1 : 1 + nbytes]
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+
+@tilelang.jit
+def _volatile_memory(A, dtype: str, scope: str):
+    A: T.Tensor((32,), dtype)
+    Out = T.empty((32,), dtype)
+    with T.Kernel(1, threads=32):
+        tid = T.get_thread_binding()
+        if scope == "global":
+            Out[tid] = T.load_volatile(A[(tid + 1) % 32])
+        else:
+            shared = T.alloc_shared((32,), dtype, scope=scope)
+            for stage in T.serial(2):
+                shared[tid] = A[(tid + stage) % 32]
+                T.sync_threads()
+                Out[tid] = T.load_volatile(shared[(tid + 1) % 32])
+                T.sync_threads()
+    return Out
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "float16", "bfloat16", "float32", "float64"])
+@pytest.mark.parametrize("scope", ["global", "shared", "shared.dyn"])
+def test_volatile_memory(dtype, scope):
+    a = torch.arange(32).to(getattr(torch, dtype))
+    kernel = _volatile_memory.compile(dtype=dtype, scope=scope)
+    assert "tl::load_volatile<" in kernel.get_kernel_source()
+    actual = kernel(a.to("musa")).cpu()
+    torch.testing.assert_close(actual, a.roll(-1 if scope == "global" else -2), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
+def test_memory_operation_validation():
+    from tvm import tirx
+
+    with pytest.raises(ValueError, match="uint32"):
+        T.mulhi(tirx.const(1, "int32"), tirx.const(2, "uint32"))
+    with pytest.raises(ValueError, match="pointers"):
+        T.memcpy(0, 0, 4)
+    pointer = tirx.Var("pointer", "handle")
+    with pytest.raises(ValueError, match="nonnegative"):
+        T.memcpy(pointer, pointer, -1)
+    with pytest.raises(ValueError, match="BufferLoad"):
+        T.load_volatile(tirx.const(1, "int32"))

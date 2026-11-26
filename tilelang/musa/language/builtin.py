@@ -89,6 +89,54 @@ def builtin_assume(condition: tirx.PrimExpr) -> tirx.PrimExpr:
     return tirx.call_extern("void", "__builtin_assume", condition)
 
 
+def _musa_call(dtype, name, *args):
+    return tirx.call_intrin(dtype, tirx.op.Op.get("tl.musa." + name), *args)
+
+
+def mulhi(a: tirx.PrimExpr, b: tirx.PrimExpr) -> tirx.PrimExpr:
+    """Return bits [63:32] of the unsigned uint32 x uint32 product."""
+    a, b = tirx.convert(a), tirx.convert(b)
+    if str(a.dtype) != "uint32" or str(b.dtype) != "uint32":
+        raise ValueError("mulhi requires two uint32 scalars")
+    return _musa_call("uint32", "mulhi", a, b)
+
+
+def memcpy(dst_ptr: tirx.PrimExpr, src_ptr: tirx.PrimExpr, nbytes: int | tirx.PrimExpr) -> tirx.PrimExpr:
+    """Copy nbytes without numerical conversion, using per-thread pointers.
+
+    Pointers should carry read/write extents via T.access_ptr. The caller
+    owns allocation bounds, physical contiguity, alignment and thread
+    ownership, including fragment layout. Regions must not overlap.
+    nbytes is a byte count; access_ptr extents remain element counts.
+    """
+    dst_ptr, src_ptr = tirx.convert(dst_ptr), tirx.convert(src_ptr)
+    if str(dst_ptr.dtype) != "handle" or str(src_ptr.dtype) != "handle":
+        raise ValueError("memcpy expects destination and source pointers, such as T.access_ptr(...)")
+    nbytes = tirx.convert(nbytes)
+    if str(nbytes.dtype) not in ("int32", "uint32", "int64", "uint64"):
+        raise ValueError("memcpy nbytes must be an integer scalar")
+    if isinstance(nbytes, tirx.IntImm) and nbytes.value < 0:
+        raise ValueError("memcpy nbytes must be nonnegative")
+    return _musa_call("void", "memcpy", dst_ptr, src_ptr, nbytes)
+
+
+def load_volatile(src: tirx.BufferLoad) -> tirx.PrimExpr:
+    """Load one shared/global scalar with volatile semantics.
+
+    Supported scalar widths are 8/16/32/64 bits. This operation does not
+    synchronize producers, issue a fence or wait for asynchronous engines.
+    """
+    from tvm import DataType
+    from tilelang.language.builtin import access_ptr
+
+    if not isinstance(src, tirx.BufferLoad) or src.buffer.scope() not in ("global", "shared", "shared.dyn"):
+        raise ValueError("load_volatile expects a shared/global scalar BufferLoad")
+    dt = DataType(src.dtype)
+    if dt.lanes != 1 or dt.bits not in (8, 16, 32, 64):
+        raise ValueError("load_volatile requires an 8/16/32/64-bit scalar")
+    return _musa_call(src.dtype, "load_volatile", access_ptr(src, "r", extent=1), int(src.buffer.scope() != "global"))
+
+
 def __ffs(value: int | tirx.PrimExpr) -> tirx.PrimExpr:
     """Return the one-based lowest set bit, or zero for an all-zero input.
 
@@ -269,6 +317,9 @@ def lsu_ld_cache_hint(
 
 
 __all__ = [
+    "mulhi",
+    "memcpy",
+    "load_volatile",
     "builtin_assume",
     "shfl_sync",
     "__ffs",
