@@ -695,3 +695,92 @@ def test_loop_unswitch_with_multiple_bound_values_compiles():
     # Preserve the original compile-only graph, including its short input
     # shape and uninitialized shared atomic target. It must not be executed.
     tilelang.compile(kernel, target="musa")
+
+
+@tilelang.jit
+def _proof_store(B, kind: str):
+    B: T.Tensor((16384,), T.float32)
+    with T.Kernel(1, threads=640):
+        worker = T.get_thread_binding()
+        for lane in T.vectorized(8):
+            if kind == "bounded":
+                B[
+                    T.if_then_else(
+                        worker < 640,
+                        worker * 8 + lane,
+                        worker * 16 + lane * 2,
+                    )
+                ] = T.float32(1)
+            elif kind == "strided":
+                B[worker * 16 + lane * 2] = T.float32(1)
+            else:
+                B[worker * 8 + lane] = T.float32(1)
+
+
+def _proof_vectorized_index(kind, disable):
+    config = {}
+    if disable is not None:
+        config[tilelang.PassConfigKey.TL_DISABLE_ENHANCED_VECTORIZE_PROOF] = disable
+    func = _proof_store.get_tir(kind=kind)
+    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    with tvm.transform.PassContext(config=config):
+        mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+        mod = tilelang.transform.VectorizeLoop()(mod)
+
+    stores = []
+
+    def visit(node):
+        if isinstance(node, tirx.BufferStore):
+            stores.append(node)
+
+    tirx.stmt_functor.post_order_visit(mod["main"].body, visit)
+    assert len(stores) == 1
+    return stores[0].indices[0]
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("disable", [None, False, True])
+def test_vectorize_proof_can_be_disabled(disable):
+    index = _proof_vectorized_index("bounded", disable)
+    if disable is True:
+        assert not isinstance(index, tirx.Ramp)
+    else:
+        assert isinstance(index, tirx.Ramp)
+        assert index.lanes == 8
+        assert tirx.analysis.expr_deep_equal(index.stride, 1)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("disable", [None, False, True])
+def test_disabling_vectorize_proof_preserves_ordinary_vectorization(disable):
+    index = _proof_vectorized_index("contiguous", disable)
+    assert isinstance(index, tirx.Ramp)
+    assert index.lanes == 8
+    assert tirx.analysis.expr_deep_equal(index.stride, 1)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("disable", [None, False, True])
+def test_non_contiguous_proof_store_is_not_proved_contiguous(disable):
+    index = _proof_vectorized_index("strided", disable)
+    assert isinstance(index, tirx.Ramp)
+    assert not tirx.analysis.expr_deep_equal(index.stride, 1)
+
+
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("disable", [False, True])
+@pytest.mark.parametrize("kind", ["bounded", "contiguous", "strided"])
+def test_optional_vectorize_proof_preserves_values(disable, kind):
+    kernel = tilelang.compile(_proof_store.get_tir(kind=kind), target="musa", pass_configs={
+        tilelang.PassConfigKey.TL_DISABLE_ENHANCED_VECTORIZE_PROOF: disable,
+    })
+    values = torch.full((16384,), -3.0, device="musa")
+    kernel(values)
+    expected = torch.full((16384,), -3.0)
+    if kind == "strided":
+        expected[:640 * 16:2] = 1
+    else:
+        expected[:640 * 8] = 1
+    torch.testing.assert_close(values.cpu(), expected, rtol=0, atol=0)

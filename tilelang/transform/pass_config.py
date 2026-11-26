@@ -198,6 +198,13 @@ class PassConfigKey(str, Enum):
     TL_DISABLE_VECTORIZE_256 = "tl.disable_vectorize_256"
     """Disable usage of LDG/STG 256. Default: False"""
 
+    TL_DISABLE_ENHANCED_VECTORIZE_PROOF = "tl.disable_enhanced_vectorize_proof"
+    """Skip additional bounded contiguity proofs. Default: False.
+
+    Ordinary symbolic vectorization remains enabled. Disabling the fallback may
+    reduce vector widths for complex accesses while reducing proof cost.
+    """
+
     TL_ENABLE_LAYOUT_INFERENCE_PRUNING = "tl.enable_layout_inference_pruning"
     """Clone only connected layout components and cache register counts. Default: False."""
 

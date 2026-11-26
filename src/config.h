@@ -59,6 +59,14 @@ inline bool Vectorize256Disabled() {
       .value_or(Bool(false));
 }
 
+/*!\brief Disable additional bounded vectorization proofs. */
+inline bool EnhancedVectorizeProofDisabled() {
+  auto ctxt = tvm::transform::PassContext::Current();
+  return ctxt->GetConfig("tl.disable_enhanced_vectorize_proof", ffi::Optional<Bool>())
+      .value_or(Bool(false));
+}
+
+
 /*!\brief Enable component snapshots and immutable layout register counts. */
 inline bool LayoutInferencePruningEnabled() {
   auto ctxt = tvm::transform::PassContext::Current();

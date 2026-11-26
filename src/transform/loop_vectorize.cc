@@ -1481,6 +1481,9 @@ bool HasContiguousOffsetsInVectorBoundary(const PrimExpr &expr, Var var,
                                           const PrimExpr &iter_var_size,
                                           int width,
                                           arith::Analyzer *analyzer) {
+  if (tl_config::EnhancedVectorizeProofDisabled()) {
+    return false;
+  }
   if (SideEffect(expr) > CallEffectKind::kReadState)
     return false;
   auto extent = as_const_int(analyzer->Simplify(iter_var_size));
