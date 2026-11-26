@@ -1796,6 +1796,21 @@ bool CodeGenMUSA::PrintIEEEMath(const CallNode *op, std::ostream &os) {
 }
 
 void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
+  if (op->op.same_as(Op::Get("tl.musa.depend"))) {
+    ICHECK_GE(op->args.size(), 2U);
+    ICHECK_LE(op->args.size(), 10U);
+    const auto *distinct = op->args[0].as<IntImmNode>();
+    ICHECK(distinct && (distinct->value == 0 || distinct->value == 1));
+    need_builtin_h_ = true;
+    os << "tl::depend<" << (distinct->value ? "true" : "false") << ">(";
+    for (size_t i = 1; i < op->args.size(); ++i) {
+      if (i > 1)
+        os << ", ";
+      os << PrintExpr(op->args[i]);
+    }
+    os << ")";
+    return;
+  }
   if (op->op.same_as(Op::Get("tl.musa.barrier_arrive_noret"))) {
     ICHECK_EQ(op->args.size(), 1U);
     need_mp31_builtin_h_ = true;

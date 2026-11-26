@@ -526,3 +526,61 @@ def test_memory_operation_validation():
         T.memcpy(pointer, pointer, -1)
     with pytest.raises(ValueError, match="BufferLoad"):
         T.load_volatile(tirx.const(1, "int32"))
+
+@tilelang.jit
+def constrained_registers(A, lanes: int, distinct: bool, inputs: int, dtype: str):
+    A: T.Tensor((32, lanes), dtype)
+    Out = T.empty((32, lanes), dtype)
+    with T.Kernel(1, threads=32):
+        tx = T.get_thread_binding()
+        values = T.alloc_local((lanes,), dtype)
+        other = T.alloc_local((8, lanes), dtype)
+        vector = T.view(values, (1,), dtype if lanes == 1 else f"{dtype}x{lanes}")
+        deps = T.view(other, (8,), dtype if lanes == 1 else f"{dtype}x{lanes}")
+        for i in T.unroll(lanes):
+            values[i] = A[tx, i]
+            for j in T.unroll(8):
+                other[j, i] = A[(tx + j + 1) % 32, i]
+        T.sched_boundary(vector[0], deps[0], deps[1], deps[2], deps[3], deps[4], deps[5], deps[6])
+        if inputs == 0:
+            vector[0] = T.depend(vector[0], distinct=distinct)
+        elif inputs == 2:
+            vector[0] = T.depend(vector[0], deps[0], deps[1], distinct=distinct)
+        else:
+            vector[0] = T.depend(vector[0], deps[0], deps[1], deps[2], deps[3], deps[4], deps[5], deps[6], deps[7], distinct=distinct)
+        T.sched_boundary()
+        for i in T.unroll(lanes):
+            Out[tx, i] = values[i]
+    return Out
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["float32", "int32", "uint32"])
+@pytest.mark.parametrize("lanes", [1, 2, 4])
+@pytest.mark.parametrize("distinct", [False, True])
+@pytest.mark.parametrize("inputs", [0, 2, 8])
+def test_register_dependency(lanes, distinct, inputs, dtype):
+    patterns = [0, -2147483648, 1, -2147483647, 1065353216, 2139095040, -8388608, 2143289345]
+    bits = torch.tensor((patterns * (32 * lanes))[: 32 * lanes], dtype=torch.int32).reshape(32, lanes)
+    kernel = constrained_registers.compile(lanes=lanes, distinct=distinct, inputs=inputs, dtype=dtype)
+    source = kernel.get_kernel_source()
+    assert "tl::sched_boundary(" in source
+    assert "tl::sched_boundary();" in source
+    assert f"tl::depend<{str(distinct).lower()}>" in source
+    actual = kernel(bits.view(getattr(torch, dtype)).to("musa"))
+    torch.testing.assert_close(actual.cpu().view(torch.int32), bits, rtol=0, atol=0)
+
+
+
+@tilelang.testing.requires_musa
+def test_register_dependency_validation():
+    with pytest.raises(ValueError, match="register operands"):
+        T.depend(T.float16(1))
+    with pytest.raises(ValueError, match="distinct"):
+        T.depend(T.float32(1), distinct=1)
+    with pytest.raises(ValueError, match="eight"):
+        T.depend(T.float32(1), *[T.float32(1)] * 9)
+    with pytest.raises(ValueError, match="eight"):
+        T.sched_boundary(*[T.float32(1)] * 9)
+    with pytest.raises(TypeError):
+        T.sched_boundary(tag=1)

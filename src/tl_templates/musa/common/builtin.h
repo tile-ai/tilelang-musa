@@ -175,4 +175,273 @@ TL_DEVICE T load_volatile(const T *pointer) {
   return bit_cast<T>(value);
 }
 
+namespace detail {
+
+using RegisterWord2 = uint32_t __attribute__((ext_vector_type(2)));
+using RegisterWord4 = uint32_t __attribute__((ext_vector_type(4)));
+template <typename T>
+using RegisterBits = typename std::conditional<
+    sizeof(T) == 4, uint32_t,
+    typename std::conditional<sizeof(T) == 8, RegisterWord2,
+                              RegisterWord4>::type>::type;
+
+template <typename T>
+TL_DEVICE RegisterBits<T> register_bits(T value) {
+  static_assert(sizeof(T) == 4 || sizeof(T) == 8 || sizeof(T) == 16,
+                "Register operand must occupy 1, 2 or 4 words.");
+  return bit_cast<RegisterBits<T>>(value);
+}
+
+} // namespace detail
+
+template <typename V0> TL_DEVICE void sched_boundary(V0 v0) {
+  asm volatile("" : : "R"(detail::register_bits(v0)) : "memory");
+}
+
+template <typename V0, typename V1>
+TL_DEVICE void sched_boundary(V0 v0, V1 v1) {
+  asm volatile(""
+               :
+               : "R"(detail::register_bits(v0)), "R"(detail::register_bits(v1))
+               : "memory");
+}
+
+template <typename V0, typename V1, typename V2>
+TL_DEVICE void sched_boundary(V0 v0, V1 v1, V2 v2) {
+  asm volatile(""
+               :
+               : "R"(detail::register_bits(v0)), "R"(detail::register_bits(v1)),
+                 "R"(detail::register_bits(v2))
+               : "memory");
+}
+
+template <typename V0, typename V1, typename V2, typename V3>
+TL_DEVICE void sched_boundary(V0 v0, V1 v1, V2 v2, V3 v3) {
+  asm volatile(""
+               :
+               : "R"(detail::register_bits(v0)), "R"(detail::register_bits(v1)),
+                 "R"(detail::register_bits(v2)), "R"(detail::register_bits(v3))
+               : "memory");
+}
+
+template <typename V0, typename V1, typename V2, typename V3, typename V4>
+TL_DEVICE void sched_boundary(V0 v0, V1 v1, V2 v2, V3 v3, V4 v4) {
+  asm volatile(""
+               :
+               : "R"(detail::register_bits(v0)), "R"(detail::register_bits(v1)),
+                 "R"(detail::register_bits(v2)), "R"(detail::register_bits(v3)),
+                 "R"(detail::register_bits(v4))
+               : "memory");
+}
+
+template <typename V0, typename V1, typename V2, typename V3, typename V4,
+          typename V5>
+TL_DEVICE void sched_boundary(V0 v0, V1 v1, V2 v2, V3 v3, V4 v4, V5 v5) {
+  asm volatile(""
+               :
+               : "R"(detail::register_bits(v0)), "R"(detail::register_bits(v1)),
+                 "R"(detail::register_bits(v2)), "R"(detail::register_bits(v3)),
+                 "R"(detail::register_bits(v4)), "R"(detail::register_bits(v5))
+               : "memory");
+}
+
+template <typename V0, typename V1, typename V2, typename V3, typename V4,
+          typename V5, typename V6>
+TL_DEVICE void sched_boundary(V0 v0, V1 v1, V2 v2, V3 v3, V4 v4, V5 v5,
+                                   V6 v6) {
+  asm volatile(""
+               :
+               : "R"(detail::register_bits(v0)), "R"(detail::register_bits(v1)),
+                 "R"(detail::register_bits(v2)), "R"(detail::register_bits(v3)),
+                 "R"(detail::register_bits(v4)), "R"(detail::register_bits(v5)),
+                 "R"(detail::register_bits(v6))
+               : "memory");
+}
+
+template <typename V0, typename V1, typename V2, typename V3, typename V4,
+          typename V5, typename V6, typename V7>
+TL_DEVICE void sched_boundary(V0 v0, V1 v1, V2 v2, V3 v3, V4 v4, V5 v5,
+                                   V6 v6, V7 v7) {
+  asm volatile(""
+               :
+               : "R"(detail::register_bits(v0)), "R"(detail::register_bits(v1)),
+                 "R"(detail::register_bits(v2)), "R"(detail::register_bits(v3)),
+                 "R"(detail::register_bits(v4)), "R"(detail::register_bits(v5)),
+                 "R"(detail::register_bits(v6)), "R"(detail::register_bits(v7))
+               : "memory");
+}
+
+template <bool Distinct, typename Value>
+TL_DEVICE Value depend(Value value) {
+  auto bits = detail::register_bits(value);
+  if constexpr (Distinct) {
+    asm volatile("" : "+&R"(bits) : : "memory");
+  } else {
+    asm volatile("" : "+R"(bits) : : "memory");
+  }
+  return bit_cast<Value>(bits);
+}
+
+template <bool Distinct, typename Value, typename D0>
+TL_DEVICE Value depend(Value value, D0 d0) {
+  auto bits = detail::register_bits(value);
+  if constexpr (Distinct) {
+    asm volatile("" : "+&R"(bits) : "R"(detail::register_bits(d0)) : "memory");
+  } else {
+    asm volatile("" : "+R"(bits) : "R"(detail::register_bits(d0)) : "memory");
+  }
+  return bit_cast<Value>(bits);
+}
+
+template <bool Distinct, typename Value, typename D0, typename D1>
+TL_DEVICE Value depend(Value value, D0 d0, D1 d1) {
+  auto bits = detail::register_bits(value);
+  if constexpr (Distinct) {
+    asm volatile(""
+                 : "+&R"(bits)
+                 : "R"(detail::register_bits(d0)), "R"(detail::register_bits(d1))
+                 : "memory");
+  } else {
+    asm volatile(""
+                 : "+R"(bits)
+                 : "R"(detail::register_bits(d0)), "R"(detail::register_bits(d1))
+                 : "memory");
+  }
+  return bit_cast<Value>(bits);
+}
+
+template <bool Distinct, typename Value, typename D0, typename D1, typename D2>
+TL_DEVICE Value depend(Value value, D0 d0, D1 d1, D2 d2) {
+  auto bits = detail::register_bits(value);
+  if constexpr (Distinct) {
+    asm volatile(""
+                 : "+&R"(bits)
+                 : "R"(detail::register_bits(d0)), "R"(detail::register_bits(d1)),
+                   "R"(detail::register_bits(d2))
+                 : "memory");
+  } else {
+    asm volatile(""
+                 : "+R"(bits)
+                 : "R"(detail::register_bits(d0)), "R"(detail::register_bits(d1)),
+                   "R"(detail::register_bits(d2))
+                 : "memory");
+  }
+  return bit_cast<Value>(bits);
+}
+
+template <bool Distinct, typename Value, typename D0, typename D1, typename D2,
+          typename D3>
+TL_DEVICE Value depend(Value value, D0 d0, D1 d1, D2 d2, D3 d3) {
+  auto bits = detail::register_bits(value);
+  if constexpr (Distinct) {
+    asm volatile(""
+                 : "+&R"(bits)
+                 : "R"(detail::register_bits(d0)), "R"(detail::register_bits(d1)),
+                   "R"(detail::register_bits(d2)), "R"(detail::register_bits(d3))
+                 : "memory");
+  } else {
+    asm volatile(""
+                 : "+R"(bits)
+                 : "R"(detail::register_bits(d0)), "R"(detail::register_bits(d1)),
+                   "R"(detail::register_bits(d2)), "R"(detail::register_bits(d3))
+                 : "memory");
+  }
+  return bit_cast<Value>(bits);
+}
+
+template <bool Distinct, typename Value, typename D0, typename D1, typename D2,
+          typename D3, typename D4>
+TL_DEVICE Value depend(Value value, D0 d0, D1 d1, D2 d2, D3 d3, D4 d4) {
+  auto bits = detail::register_bits(value);
+  if constexpr (Distinct) {
+    asm volatile(""
+                 : "+&R"(bits)
+                 : "R"(detail::register_bits(d0)), "R"(detail::register_bits(d1)),
+                   "R"(detail::register_bits(d2)), "R"(detail::register_bits(d3)),
+                   "R"(detail::register_bits(d4))
+                 : "memory");
+  } else {
+    asm volatile(""
+                 : "+R"(bits)
+                 : "R"(detail::register_bits(d0)), "R"(detail::register_bits(d1)),
+                   "R"(detail::register_bits(d2)), "R"(detail::register_bits(d3)),
+                   "R"(detail::register_bits(d4))
+                 : "memory");
+  }
+  return bit_cast<Value>(bits);
+}
+
+template <bool Distinct, typename Value, typename D0, typename D1, typename D2,
+          typename D3, typename D4, typename D5>
+TL_DEVICE Value depend(Value value, D0 d0, D1 d1, D2 d2, D3 d3, D4 d4,
+                            D5 d5) {
+  auto bits = detail::register_bits(value);
+  if constexpr (Distinct) {
+    asm volatile(""
+                 : "+&R"(bits)
+                 : "R"(detail::register_bits(d0)), "R"(detail::register_bits(d1)),
+                   "R"(detail::register_bits(d2)), "R"(detail::register_bits(d3)),
+                   "R"(detail::register_bits(d4)), "R"(detail::register_bits(d5))
+                 : "memory");
+  } else {
+    asm volatile(""
+                 : "+R"(bits)
+                 : "R"(detail::register_bits(d0)), "R"(detail::register_bits(d1)),
+                   "R"(detail::register_bits(d2)), "R"(detail::register_bits(d3)),
+                   "R"(detail::register_bits(d4)), "R"(detail::register_bits(d5))
+                 : "memory");
+  }
+  return bit_cast<Value>(bits);
+}
+
+template <bool Distinct, typename Value, typename D0, typename D1, typename D2,
+          typename D3, typename D4, typename D5, typename D6>
+TL_DEVICE Value depend(Value value, D0 d0, D1 d1, D2 d2, D3 d3, D4 d4,
+                            D5 d5, D6 d6) {
+  auto bits = detail::register_bits(value);
+  if constexpr (Distinct) {
+    asm volatile(""
+                 : "+&R"(bits)
+                 : "R"(detail::register_bits(d0)), "R"(detail::register_bits(d1)),
+                   "R"(detail::register_bits(d2)), "R"(detail::register_bits(d3)),
+                   "R"(detail::register_bits(d4)), "R"(detail::register_bits(d5)),
+                   "R"(detail::register_bits(d6))
+                 : "memory");
+  } else {
+    asm volatile(""
+                 : "+R"(bits)
+                 : "R"(detail::register_bits(d0)), "R"(detail::register_bits(d1)),
+                   "R"(detail::register_bits(d2)), "R"(detail::register_bits(d3)),
+                   "R"(detail::register_bits(d4)), "R"(detail::register_bits(d5)),
+                   "R"(detail::register_bits(d6))
+                 : "memory");
+  }
+  return bit_cast<Value>(bits);
+}
+
+template <bool Distinct, typename Value, typename D0, typename D1, typename D2,
+          typename D3, typename D4, typename D5, typename D6, typename D7>
+TL_DEVICE Value depend(Value value, D0 d0, D1 d1, D2 d2, D3 d3, D4 d4,
+                            D5 d5, D6 d6, D7 d7) {
+  auto bits = detail::register_bits(value);
+  if constexpr (Distinct) {
+    asm volatile(""
+                 : "+&R"(bits)
+                 : "R"(detail::register_bits(d0)), "R"(detail::register_bits(d1)),
+                   "R"(detail::register_bits(d2)), "R"(detail::register_bits(d3)),
+                   "R"(detail::register_bits(d4)), "R"(detail::register_bits(d5)),
+                   "R"(detail::register_bits(d6)), "R"(detail::register_bits(d7))
+                 : "memory");
+  } else {
+    asm volatile(""
+                 : "+R"(bits)
+                 : "R"(detail::register_bits(d0)), "R"(detail::register_bits(d1)),
+                   "R"(detail::register_bits(d2)), "R"(detail::register_bits(d3)),
+                   "R"(detail::register_bits(d4)), "R"(detail::register_bits(d5)),
+                   "R"(detail::register_bits(d6)), "R"(detail::register_bits(d7))
+                 : "memory");
+  }
+  return bit_cast<Value>(bits);
+}
+
 } // namespace tl

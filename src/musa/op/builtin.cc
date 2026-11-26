@@ -132,7 +132,7 @@ TVM_REGISTER_OP("tl.musa.barrier_alloc")
                                Integer(CallEffectKind::kEmbedInfo));
 
 TVM_REGISTER_OP("tl.musa.sched_boundary")
-    .set_num_inputs(0)
+    .set_num_inputs(-1)
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kOpaque))
     .set_attr<TGlobalSymbol>("TGlobalSymbol", "tl::sched_boundary");
@@ -205,4 +205,8 @@ TVM_REGISTER_OP("tl.musa.thread_async_copy")
 
 TVM_REGISTER_OP("tl.musa.barrier_arrive_noret")
     .set_num_inputs(1)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque));
+
+TVM_REGISTER_OP("tl.musa.depend")
+    .set_num_inputs(-1)
     .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque));

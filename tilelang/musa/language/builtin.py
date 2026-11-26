@@ -181,6 +181,44 @@ def barrier_arrive_noret(barrier) -> tirx.PrimExpr:
     return _musa_call("void", "barrier_arrive_noret", _mbar_to_buffer_load(barrier))
 
 
+def _buffer_region_to_load(region: tirx.BufferRegion) -> tirx.BufferLoad:
+    indices = []
+    for range_ in region.region:
+        extent = range_.extent
+        if isinstance(extent, tirx.IntImm) and extent.value == 1:
+            indices.append(range_.min)
+        else:
+            indices.append(tirx.Ramp(range_.min, 1, extent))
+    return tirx.BufferLoad(region.buffer, indices)
+
+
+def _register_value(value):
+    from tvm import DataType
+
+    value = _buffer_region_to_load(value) if isinstance(value, tirx.BufferRegion) else tirx.convert(value)
+    dt = DataType(value.dtype)
+    if dt.bits != 32 or dt.lanes not in (1, 2, 4) or not str(value.dtype).startswith(("float32", "int32", "uint32")):
+        raise ValueError("register operands require float32/int32/uint32 scalars or x2/x4 vectors")
+    return value
+
+
+def depend(value: tirx.PrimExpr, *dependencies: tirx.PrimExpr, distinct: bool = False) -> tirx.PrimExpr:
+    """Return value unchanged through an opaque read/write register boundary.
+
+    Up to eight dependency operands are read at the boundary. All operands
+    must be float32/int32/uint32 scalars or x2/x4 vectors. distinct=True adds
+    early-clobber constraints separating the output from dependency inputs
+    at this operation, without constraining their entire lifetimes.
+    This is a compiler dependency, not a hardware fence or asynchronous wait.
+    """
+    if not isinstance(distinct, bool):
+        raise ValueError("depend distinct must be bool")
+    if len(dependencies) > 8:
+        raise ValueError("depend supports up to eight dependencies")
+    value = _register_value(value)
+    return _musa_call(value.dtype, "depend", int(distinct), value, *[_register_value(v) for v in dependencies])
+
+
 def __ffs(value: int | tirx.PrimExpr) -> tirx.PrimExpr:
     """Return the one-based lowest set bit, or zero for an all-zero input.
 
@@ -240,15 +278,19 @@ def fence_sys() -> tirx.Call:
     return tirx.call_intrin("handle", tirx.op.Op.get("tl.musa.fence_sys"))
 
 
-def sched_boundary() -> tirx.Call:
+def sched_boundary(*values) -> tirx.Call:
     """Emit a compiler memory scheduling boundary, not a hardware fence.
 
-    MTCC 5.3+ receives an empty volatile assembly with a memory clobber.
+    Up to eight optional float32/int32/uint32 scalar or x2/x4 register values
+    are read at the boundary. With no operands, MTCC 5.3+ receives an empty
+    volatile assembly with a memory clobber.
     Older SDKs receive no marker because their fence pass cannot handle it
     safely. This does not wait for copies, synchronize threads, or disable
     TileLang's automatic synchronization passes.
     """
-    return tirx.call_intrin("void", tirx.op.Op.get("tl.musa.sched_boundary"))
+    if len(values) > 8:
+        raise ValueError("sched_boundary supports up to eight register operands")
+    return _musa_call("void", "sched_boundary", *[_register_value(value) for value in values])
 
 
 def _async_copy_group_id(group_id: int | tirx.IntImm) -> int:
@@ -361,6 +403,7 @@ def lsu_ld_cache_hint(
 
 
 __all__ = [
+    "depend",
     "barrier_arrive_noret",
     "thread_async_copy",
     "mulhi",
