@@ -837,6 +837,7 @@ TVM_DLL const Op &fma4();
 TVM_DLL const Op &ffs();
 TVM_DLL const Op &mul_half_float_to_bfloat16_x4();
 TVM_DLL const Op &lsu_ld_cache_hint();
+TVM_DLL const Op &lsu_st_cache_hint();
 TVM_DLL const Op &lsu_ld_volatile_cache_hint();
 
 } // namespace musa

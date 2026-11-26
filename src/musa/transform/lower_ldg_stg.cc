@@ -237,7 +237,14 @@ public:
       // The first BufferLoad encodes an address, not an ordinary load to
       // replace with LDG. Its index expressions may still be lowered.
       const auto *load = call->args[0].as<BufferLoadNode>();
-      ICHECK(load);
+      if (!load) {
+        // The vector LSU pass already lowered its payload to a pointer.
+        // Preserve that address and the SDK read; neither is an ordinary
+        // BufferLoad to replace with LDG. Predicate handling below still
+        // keeps LSU reads inside their original guard.
+        ICHECK(call->args[0].dtype().is_handle());
+        return ffi::GetRef<PrimExpr>(call);
+      }
       ffi::Array<PrimExpr> args = call->args;
       args.Set(0, StmtExprMutator::VisitExpr_(load));
       return Call(call->dtype, call->op, args, call->annotations, call->span);

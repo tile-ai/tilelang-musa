@@ -57,6 +57,7 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.LegalizeNegativeIndex()(mod)
     if should_enable_race_check():
         mod = tilelang.transform.VerifyParallelLoop()(mod)
+    mod = tilelang.musa.transform.PrepareLSUCacheHint()(mod)
     mod = tilelang.transform.InjectAssumes()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.transform.CanonicalizeLegacyReducer()(mod)
@@ -124,6 +125,8 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     # host/device splitting, just like the existing TME descriptor path.
     mod = tilelang.musa.transform.LowerRobustCopy()(mod)
     mod = tilelang.musa.transform.LowerLSUCopyHints()(mod)
+    mod = tilelang.musa.transform.PrepareLSUCacheHint()(mod)
+    mod = tilelang.musa.transform.LowerLSUCacheHint()(mod)
     mod = tilelang.musa.transform.LowerLDGSTG()(mod)
     # Run immediately before host/device splitting. Public fast-div markers
     # remain opaque until here so a fast_divmod pair can share its quotient;

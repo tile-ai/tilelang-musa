@@ -66,6 +66,11 @@ const Op &lsu_ld_volatile_cache_hint() {
   return op;
 }
 
+const Op &lsu_st_cache_hint() {
+  static const Op &op = Op::Get("tl.musa.lsu_st_cache_hint");
+  return op;
+}
+
 } // namespace musa
 } // namespace tl
 } // namespace tvm
@@ -244,3 +249,7 @@ TVM_REGISTER_OP("tl.musa.mixed_exp2")
 TVM_REGISTER_OP("tl.musa.fp8_to_fp16")
     .set_num_inputs(2)
     .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kPure));
+
+TVM_REGISTER_OP("tl.musa.lsu_st_cache_hint")
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque));

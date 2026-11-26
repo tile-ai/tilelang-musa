@@ -1,6 +1,9 @@
 """Thin bindings to MUSA C functions and function templates."""
 
-from tvm import tirx
+from tvm import DataType, tirx
+from tvm.tirx import PrimExpr
+from tilelang._typing import BufferLikeType, BufferLikeTypeTuple
+from tilelang.utils.language import retrieve_ptr
 
 from tilelang.language.builtin import (
     _DEFAULT_SHFL_WIDTH,
@@ -478,6 +481,37 @@ def sync_warp(mask: int | tirx.PrimExpr | None = None) -> tirx.Call:
     return tirx.call_intrin("void", tirx.op.Op.get("tl.sync_warp"))
 
 
+def _lsu_fields(inner, outer, chrnt, l2, *, store=False, force=False):
+    """Share the SDK field vocabulary without changing ordinary LDG/STG defaults."""
+    if not force and all(value is None for value in (inner, outer, chrnt, l2)):
+        return None
+    return (
+        _normalize_lsu_hint(4 if inner is None else inner, "inner_persistence", _LSU_INNER_PERSISTENCE, 5),
+        _normalize_lsu_hint(2 if outer is None else outer, "outer_persistence", _LSU_OUTER_PERSISTENCE, 3),
+        _normalize_lsu_hint(int(store) if chrnt is None else chrnt, "chrnt", _LSU_CHRNT, 1),
+        _normalize_lsu_hint(int(store) if l2 is None else l2, "l2", _LSU_L2_POLICY, 1),
+    )
+
+
+def _check_lsu_element(element, name):
+    if not isinstance(element, tirx.BufferLoad):
+        raise TypeError(f"{name} expects a tirx.BufferLoad, such as x[i]")
+    if element.buffer.scope() != "global":
+        raise ValueError(f"{name} requires global memory")
+    dtype = DataType(element.dtype)
+    if str(dtype).split("x")[0] not in _LSU_SCALAR_DTYPES:
+        raise TypeError(f"{name} does not support dtype {element.dtype}")
+    if dtype.bits not in (8, 16, 32, 64) or dtype.lanes & (dtype.lanes - 1) or dtype.bits * dtype.lanes > 256:
+        raise ValueError(f"{name} does not support dtype {element.dtype}")
+
+
+def _lsu_zero(dtype):
+    dtype = DataType(dtype)
+    if dtype.lanes == 1:
+        return tirx.const(0, str(dtype))
+    return tirx.Broadcast(tirx.const(0, str(dtype).rsplit("x", 1)[0]), dtype.lanes)
+
+
 def lsu_ld_cache_hint(
     src: tirx.BufferLoad,
     inner_persistence: str | int = 4,
@@ -485,36 +519,256 @@ def lsu_ld_cache_hint(
     chrnt: str | int = 0,
     l2: str | int = 0,
     is_volatile: bool = False,
-) -> tirx.PrimExpr:
-    """Load one scalar global element with MP31 LSU cache hints.
+    *,
+    pred: PrimExpr = None,
+) -> PrimExpr:
+    """Load a global scalar or vector element using explicit LSU cache hints.
 
-    ``src`` must be a flattened 1D BufferLoad of an 8/16/32/64-bit integer
-    or float16/bfloat16/float32/float64. Policies must be compile-time values.
-    Inner persistence accepts cache_none/once/normal/persist, no_override and
-    last_use (0..5); outer accepts the first four (0..3). ``chrnt`` accepts
-    mcu/l1 (0) or slc/l2_l3 (1); ``l2`` accepts new_alloc/new (0) or bypass (1).
+    Field vocabulary follows MUSA C: inner persistence accepts 0..5 or
+    cache_none/cache_once/cache_normal/cache_persist/no_override/last_use;
+    outer accepts 0..3 or the first four policies; chrnt accepts 0/l1/mcu or
+    1/l2_l3/slc, and l2 accepts 0/new_alloc/new or 1/bypass. Fields must be
+    compile-time constants. Defaults match SDK load defaults (4, 2, 0, 0).
 
-    ``is_volatile`` selects the SDK's volatile load, not a different public
-    interface. The SDK must provide that form; no non-volatile fallback is
-    used. This is an ordinary global-to-register load, not an asynchronous
-    copy, fence, or cache-residency guarantee. It does not change T.copy.
+    Contiguous, aligned non-volatile accesses may vectorize on MP31.
+    Volatile accesses are not automatically merged. A false predicate skips
+    the memory access and returns zero. Explicit vector elements require the
+    corresponding vector alignment; a 256-bit element uses two SDK packets.
     """
-    if not isinstance(src, tirx.BufferLoad):
-        raise TypeError("T.lsu_ld_cache_hint expects a one-dimensional BufferLoad, such as x[i].")
-    if len(src.indices) != 1:
-        raise ValueError("T.lsu_ld_cache_hint currently supports flattened 1D buffer accesses only.")
-    if src.buffer.scope() != "global":
-        raise ValueError("T.lsu_ld_cache_hint requires a global-memory BufferLoad.")
-    if str(src.dtype) not in _LSU_SCALAR_DTYPES:
-        raise TypeError(f"T.lsu_ld_cache_hint does not support dtype {src.dtype}; expected a supported scalar dtype.")
+    _check_lsu_element(src, "T.lsu_ld_cache_hint")
     if not isinstance(is_volatile, bool):
-        raise TypeError(f"is_volatile must be bool, got {type(is_volatile)}")
-    inner = _normalize_lsu_hint(inner_persistence, "inner_persistence", _LSU_INNER_PERSISTENCE, 5)
-    outer = _normalize_lsu_hint(outer_persistence, "outer_persistence", _LSU_OUTER_PERSISTENCE, 3)
-    coherence = _normalize_lsu_hint(chrnt, "chrnt", _LSU_CHRNT, 1)
-    l2_policy = _normalize_lsu_hint(l2, "l2", _LSU_L2_POLICY, 1)
-    name = "tl.musa.lsu_ld_volatile_cache_hint" if is_volatile else "tl.musa.lsu_ld_cache_hint"
-    return tirx.call_intrin(str(src.dtype), tirx.op.Op.get(name), src, inner, outer, coherence, l2_policy)
+        raise TypeError("is_volatile must be bool")
+    fields = _lsu_fields(inner_persistence, outer_persistence, chrnt, l2, force=True)
+    op = "tl.musa.lsu_ld_volatile_cache_hint" if is_volatile else "tl.musa.lsu_ld_cache_hint"
+    value = tirx.call_intrin(str(src.dtype), tirx.op.Op.get(op), src, *fields)
+    return value if pred is None else tirx.if_then_else(pred, value, _lsu_zero(src.dtype))
+
+
+def lsu_st_cache_hint(
+    dst: tirx.BufferLoad,
+    value: PrimExpr,
+    inner_persistence: str | int = 4,
+    outer_persistence: str | int = 2,
+    chrnt: str | int = 1,
+    l2: str | int = 1,
+    *,
+    pred: PrimExpr = None,
+) -> None:
+    """Store a global scalar or vector element using explicit LSU cache hints.
+
+    Fields use the same vocabulary as T.lsu_ld_cache_hint. Defaults match
+    SDK store defaults (4, 2, 1, 1). The value must match the destination
+    element dtype; use an explicit cast for numeric conversion. A false
+    predicate skips the store. Contiguous, aligned accesses may vectorize on
+    MP31. Explicit vectors require their corresponding alignment.
+    """
+    _check_lsu_element(dst, "T.lsu_st_cache_hint")
+    value = tirx.convert(value)
+    if value.dtype != dst.dtype:
+        raise TypeError(f"T.lsu_st_cache_hint value dtype {value.dtype} must match destination {dst.dtype}")
+    fields = _lsu_fields(inner_persistence, outer_persistence, chrnt, l2, store=True, force=True)
+    args = [dst, value, *fields]
+    if pred is not None:
+        args.append(pred)
+    return tirx.call_intrin("handle", tirx.op.Op.get("tl.musa.lsu_st_cache_hint"), *args)
+
+
+def _fixed_lsu_load(name, dtype, src, pred, inner, outer, chrnt, l2, is_volatile):
+    if not isinstance(src, BufferLikeTypeTuple):
+        raise TypeError(f"T.{name} expects a Buffer, BufferRegion or tirx.BufferLoad")
+    if not isinstance(is_volatile, bool):
+        raise TypeError("is_volatile must be bool")
+    fields = _lsu_fields(inner, outer, chrnt, l2, force=is_volatile)
+    ptr = retrieve_ptr(src, access_type="r")
+    args = [ptr]
+    if fields is not None:
+        op = "tl.musa.lsu_ld_volatile_cache_hint" if is_volatile else "tl.musa.lsu_ld_cache_hint"
+        value = tirx.call_intrin(dtype, tirx.op.Op.get(op), ptr, *fields)
+        return value if pred is None else tirx.if_then_else(pred, value, _lsu_zero(dtype))
+    if pred is not None:
+        args.append(pred)
+    return tirx.call_intrin(dtype, tirx.op.Op.get(f"tl.{name}"), *args)
+
+
+def _fixed_lsu_store(name, dst, value, pred, inner, outer, chrnt, l2):
+    if not isinstance(dst, BufferLikeTypeTuple):
+        raise TypeError(f"T.{name} expects a Buffer, BufferRegion or tirx.BufferLoad")
+    fields = _lsu_fields(inner, outer, chrnt, l2, store=True)
+    ptr = retrieve_ptr(dst, access_type="w")
+    args = [ptr, value]
+    if fields is not None:
+        value = tirx.convert(value)
+        value_type = DataType(value.dtype)
+        if value_type.bits * value_type.lanes != int(name[3:]):
+            raise ValueError(f"T.{name} requires a {name[3:]}-bit value")
+        args = [ptr, value, *fields]
+        if pred is not None:
+            args.append(pred)
+        return tirx.call_intrin("handle", tirx.op.Op.get("tl.musa.lsu_st_cache_hint"), *args)
+    if pred is not None:
+        args.append(pred)
+    return tirx.call_intrin("handle", tirx.op.Op.get(f"tl.{name}"), *args)
+
+
+def ldg32(
+    src: BufferLikeType,
+    pred: PrimExpr = None,
+    *,
+    inner_persistence: str | int | None = None,
+    outer_persistence: str | int | None = None,
+    chrnt: str | int | None = None,
+    l2: str | int | None = None,
+    is_volatile: bool = False,
+) -> PrimExpr:
+    """Load 32 bits, optionally using the fields of T.lsu_ld_cache_hint.
+
+    Omitting all fields preserves the ordinary load. Predicate false returns
+    zero without reading memory. Unspecified explicit fields use SDK load
+    defaults (4, 2, 0, 0). Cache hints apply on MP31; the address must
+    satisfy the load width's alignment. A 256-bit load uses two SDK packets.
+    """
+    return _fixed_lsu_load("ldg32", "uint32", src, pred, inner_persistence, outer_persistence, chrnt, l2, is_volatile)
+
+
+def ldg64(
+    src: BufferLikeType,
+    pred: PrimExpr = None,
+    *,
+    inner_persistence: str | int | None = None,
+    outer_persistence: str | int | None = None,
+    chrnt: str | int | None = None,
+    l2: str | int | None = None,
+    is_volatile: bool = False,
+) -> PrimExpr:
+    """Load 64 bits, optionally using the fields of T.lsu_ld_cache_hint.
+
+    Omitting all fields preserves the ordinary load. Predicate false returns
+    zero without reading memory. Unspecified explicit fields use SDK load
+    defaults (4, 2, 0, 0). Cache hints apply on MP31; the address must
+    satisfy the load width's alignment. A 256-bit load uses two SDK packets.
+    """
+    return _fixed_lsu_load("ldg64", "uint32x2", src, pred, inner_persistence, outer_persistence, chrnt, l2, is_volatile)
+
+
+def ldg128(
+    src: BufferLikeType,
+    pred: PrimExpr = None,
+    *,
+    inner_persistence: str | int | None = None,
+    outer_persistence: str | int | None = None,
+    chrnt: str | int | None = None,
+    l2: str | int | None = None,
+    is_volatile: bool = False,
+) -> PrimExpr:
+    """Load 128 bits, optionally using the fields of T.lsu_ld_cache_hint.
+
+    Omitting all fields preserves the ordinary load. Predicate false returns
+    zero without reading memory. Unspecified explicit fields use SDK load
+    defaults (4, 2, 0, 0). Cache hints apply on MP31; the address must
+    satisfy the load width's alignment. A 256-bit load uses two SDK packets.
+    """
+    return _fixed_lsu_load("ldg128", "uint32x4", src, pred, inner_persistence, outer_persistence, chrnt, l2, is_volatile)
+
+
+def ldg256(
+    src: BufferLikeType,
+    pred: PrimExpr = None,
+    *,
+    inner_persistence: str | int | None = None,
+    outer_persistence: str | int | None = None,
+    chrnt: str | int | None = None,
+    l2: str | int | None = None,
+    is_volatile: bool = False,
+) -> PrimExpr:
+    """Load 256 bits, optionally using the fields of T.lsu_ld_cache_hint.
+
+    Omitting all fields preserves the ordinary load. Predicate false returns
+    zero without reading memory. Unspecified explicit fields use SDK load
+    defaults (4, 2, 0, 0). Cache hints apply on MP31; the address must
+    satisfy the load width's alignment. A 256-bit load uses two SDK packets.
+    """
+    return _fixed_lsu_load("ldg256", "uint32x8", src, pred, inner_persistence, outer_persistence, chrnt, l2, is_volatile)
+
+
+def stg32(
+    dst: BufferLikeType,
+    value: PrimExpr,
+    pred: PrimExpr = None,
+    *,
+    inner_persistence: str | int | None = None,
+    outer_persistence: str | int | None = None,
+    chrnt: str | int | None = None,
+    l2: str | int | None = None,
+) -> None:
+    """Store 32 bits, optionally using the fields of T.lsu_st_cache_hint.
+
+    Omitting all fields preserves the ordinary store. Predicate false skips
+    the store. Unspecified explicit fields use SDK store defaults (4, 2, 1, 1).
+    Cache hints apply on MP31; the address must satisfy the store width's
+    alignment. A 256-bit store uses two SDK packets.
+    """
+    return _fixed_lsu_store("stg32", dst, value, pred, inner_persistence, outer_persistence, chrnt, l2)
+
+
+def stg64(
+    dst: BufferLikeType,
+    value: PrimExpr,
+    pred: PrimExpr = None,
+    *,
+    inner_persistence: str | int | None = None,
+    outer_persistence: str | int | None = None,
+    chrnt: str | int | None = None,
+    l2: str | int | None = None,
+) -> None:
+    """Store 64 bits, optionally using the fields of T.lsu_st_cache_hint.
+
+    Omitting all fields preserves the ordinary store. Predicate false skips
+    the store. Unspecified explicit fields use SDK store defaults (4, 2, 1, 1).
+    Cache hints apply on MP31; the address must satisfy the store width's
+    alignment. A 256-bit store uses two SDK packets.
+    """
+    return _fixed_lsu_store("stg64", dst, value, pred, inner_persistence, outer_persistence, chrnt, l2)
+
+
+def stg128(
+    dst: BufferLikeType,
+    value: PrimExpr,
+    pred: PrimExpr = None,
+    *,
+    inner_persistence: str | int | None = None,
+    outer_persistence: str | int | None = None,
+    chrnt: str | int | None = None,
+    l2: str | int | None = None,
+) -> None:
+    """Store 128 bits, optionally using the fields of T.lsu_st_cache_hint.
+
+    Omitting all fields preserves the ordinary store. Predicate false skips
+    the store. Unspecified explicit fields use SDK store defaults (4, 2, 1, 1).
+    Cache hints apply on MP31; the address must satisfy the store width's
+    alignment. A 256-bit store uses two SDK packets.
+    """
+    return _fixed_lsu_store("stg128", dst, value, pred, inner_persistence, outer_persistence, chrnt, l2)
+
+
+def stg256(
+    dst: BufferLikeType,
+    value: PrimExpr,
+    pred: PrimExpr = None,
+    *,
+    inner_persistence: str | int | None = None,
+    outer_persistence: str | int | None = None,
+    chrnt: str | int | None = None,
+    l2: str | int | None = None,
+) -> None:
+    """Store 256 bits, optionally using the fields of T.lsu_st_cache_hint.
+
+    Omitting all fields preserves the ordinary store. Predicate false skips
+    the store. Unspecified explicit fields use SDK store defaults (4, 2, 1, 1).
+    Cache hints apply on MP31; the address must satisfy the store width's
+    alignment. A 256-bit store uses two SDK packets.
+    """
+    return _fixed_lsu_store("stg256", dst, value, pred, inner_persistence, outer_persistence, chrnt, l2)
+
 
 
 __all__ = [
@@ -543,4 +797,7 @@ __all__ = [
     "ldlms_crossbb_wait_1",
     "sync_warp",
     "lsu_ld_cache_hint",
+    "lsu_st_cache_hint",
+    "ldg32", "ldg64", "ldg128", "ldg256",
+    "stg32", "stg64", "stg128", "stg256",
 ]

@@ -91,6 +91,8 @@ def MergeAsyncCopy():
 __all__ = [
     "LowerLDGSTG",
     "LowerLSUCopyHints",
+    "PrepareLSUCacheHint",
+    "LowerLSUCacheHint",
     "LowerRobustCopy",
     "LowerFastDivmod",
     "LowerTMEIntrin",
@@ -107,3 +109,13 @@ __all__ = [
     "VectorizeSingleSide",
     "ProducerConsumerWarpSpecialized",
 ]
+
+
+def PrepareLSUCacheHint():
+    """Preserve typed LSU accesses during memory analysis and vectorization."""
+    return _ffi_api.PrepareLSUCacheHint()
+
+
+def LowerLSUCacheHint():
+    """Restore hinted scalar/vector accesses after vectorization."""
+    return _ffi_api.LowerLSUCacheHint()

@@ -2873,51 +2873,40 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
            << ")), \"r\"((int)" << guard << ")\n";
     stream << ");\n";
   } else if (op->op.same_as(tl::musa::lsu_ld_cache_hint()) ||
-             op->op.same_as(tl::musa::lsu_ld_volatile_cache_hint())) {
-    ICHECK_EQ(op->args.size(), 5U);
-    const auto *load = op->args[0].as<BufferLoadNode>();
-    ICHECK(load && load->indices.size() == 1U)
-        << "T.lsu_ld_cache_hint requires a flattened BufferLoad";
-    ICHECK_EQ(load->buffer.scope(), "global")
-        << "T.lsu_ld_cache_hint requires global memory";
+             op->op.same_as(tl::musa::lsu_ld_volatile_cache_hint()) ||
+             op->op.same_as(tl::musa::lsu_st_cache_hint())) {
+    const bool store = op->op.same_as(tl::musa::lsu_st_cache_hint());
+    const size_t hint_offset = store ? 2 : 1;
+    const bool predicated = store && op->args.size() == 7;
+    ICHECK_EQ(op->args.size(), hint_offset + 4 + int(predicated));
+    ICHECK(op->args[0].dtype().is_handle())
+        << "LSU buffer accesses must be lowered before MUSA codegen";
     need_mp31_builtin_h_ = true;
-    std::ostringstream helper;
-    helper << "tl::lsu_ld_cache_hint<";
-    constexpr int limits[] = {5, 3, 1, 1};
-    for (size_t i = 1; i < 5; ++i) {
-      const auto *hint = op->args[i].as<IntImmNode>();
-      ICHECK(hint && hint->value >= 0 && hint->value <= limits[i - 1])
-          << "T.lsu_ld_cache_hint policy fields must be valid immediates";
-      helper << hint->value << ", ";
+    const int maxima[] = {5, 3, 1, 1};
+    os << (store ? (predicated ? "tl::lsu_st_cache_hint_conditional<"
+                               : "tl::lsu_st_cache_hint<")
+                 : "tl::lsu_ld_cache_hint<");
+    for (size_t i = 0; i < 4; ++i) {
+      const auto *hint = op->args[hint_offset + i].as<IntImmNode>();
+      ICHECK(hint && hint->value >= 0 && hint->value <= maxima[i]);
+      if (i)
+        os << ", ";
+      os << hint->value;
     }
-    bool is_volatile =
-        op->op.same_as(tl::musa::lsu_ld_volatile_cache_hint());
-    helper << (is_volatile ? "true" : "false") << ">";
-    auto scalar_load = [&](PrimExpr index) {
-      return helper.str() + "(&(" +
-             GetBufferRef(op->dtype.element_of(), load->buffer.get(), index) +
-             "))";
-    };
-    if (op->dtype.is_scalar()) {
-      os << scalar_load(load->indices[0]);
-    } else {
-      // The SDK binding is scalar. Preserve the existing copy's vectorized
-      // stores and emit one hinted read per logical lane, with no numeric cast.
-      std::string result = name_supply_->FreshName("lsu_result");
-      PrintIndent();
-      PrintType(op->dtype, stream);
-      stream << ' ' << result << ";\n";
-      int scope = BeginScope();
-      for (int i = 0; i < op->dtype.lanes(); ++i) {
-        PrimExpr index = load->indices[0];
-        if (!index.dtype().is_scalar()) {
-          index = arith::Analyzer().Simplify(Shuffle::ExtractElement(index, i));
-        }
-        PrintVecElemStore(result, op->dtype, i, scalar_load(index));
-      }
-      EndScope(scope);
-      os << result;
-    }
+    if (!store)
+      os << ", " << (op->op.same_as(tl::musa::lsu_ld_volatile_cache_hint())
+                         ? "true" : "false");
+    DataType dtype = store ? op->args[1].dtype() : op->dtype;
+    os << ">((";
+    if (!store)
+      os << "const ";
+    PrintType(dtype, os);
+    os << "*)(" << PrintExpr(op->args[0]) << ")";
+    if (store)
+      os << ", " << PrintExpr(op->args[1]);
+    if (predicated)
+      os << ", " << PrintExpr(op->args[6]);
+    os << ")";
   } else if (op->op.same_as(Op::Get("tl.musa.get_rank")) ||
              op->op.same_as(Op::Get("tl.musa.wait_eq"))) {
     need_distributed_h_ = true;
