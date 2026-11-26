@@ -24,6 +24,7 @@
 #include "../../layout/cute_layout.h"
 #include "../../layout/layout.h"
 #include "../../layout/utils.h"
+#include "../../config.h"
 #include "../../op/copy.h"
 #include "../../op/parallel.h"
 #include "../../op/utils.h"
@@ -859,12 +860,24 @@ std::optional<StatementProbe> BuildLoopProbe(const ParallelOp &loop,
 /*! \brief Total per-thread register slots across every fragment layout of
  *  the attempt. Shared by every cost model: it is the legacy score and the
  *  IO-aware model's tiebreak. */
-int64_t CountRegisterSlots(const LayoutMap &tmp_layout_map) {
+using FragmentRegisterCounts =
+    std::unordered_map<Layout, int64_t, ObjectPtrHash, ObjectPtrEqual>;
+
+int64_t CountRegisterSlots(const LayoutMap &tmp_layout_map,
+                          FragmentRegisterCounts &cache) {
+  const bool prune = tl_config::LayoutInferencePruningEnabled();
   DLOG(INFO) << "[LayoutCost] register count: layout_entries="
              << tmp_layout_map.size();
   int64_t regs = 0;
   for (const auto &[buffer, layout] : tmp_layout_map) {
     if (auto frag = layout.as<Fragment>()) {
+      if (prune) {
+        auto cached = cache.find(layout);
+        if (cached != cache.end()) {
+          regs += cached->second;
+          continue;
+        }
+      }
       int64_t frag_reg_num = 1;
       for (auto i : frag.value()->OutputShape()) {
         auto pci = as_const_int(i);
@@ -877,6 +890,9 @@ int64_t CountRegisterSlots(const LayoutMap &tmp_layout_map) {
                                   "accessing a fragment/local buffer."
                                << SpanHintSuffix(buffer->span);
         frag_reg_num *= *pci;
+      }
+      if (prune) {
+        cache.emplace(layout, frag_reg_num);
       }
       regs += frag_reg_num;
       DLOG(INFO) << "[LayoutCost] register count: buffer=" << buffer
@@ -984,13 +1000,16 @@ public:
                << FormatVector(members);
     AttemptCost cost;
     cost.mem = CountSpilledBytes(members, infer_list, tmp_layout_map);
-    cost.regs = CountRegisterSlots(tmp_layout_map);
+    cost.regs = CountRegisterSlots(tmp_layout_map, fragment_register_counts_);
     DLOG(INFO) << "[LayoutCost] register-count score end: mem(spill)="
                << cost.mem << " regs=" << cost.regs;
     return cost;
   }
   const char *Name() const final { return "register-count"; }
   bool ExploreReducerScalarLayouts() const final { return true; }
+
+private:
+  mutable FragmentRegisterCounts fragment_register_counts_;
 };
 
 /*! \brief IO-aware policy (layout RFC, design B2): every global-touching
@@ -1012,7 +1031,7 @@ public:
     // Spill traffic enters the same byte-denominated channel as the global
     // estimates below, competing rather than vetoing.
     cost.mem = CountSpilledBytes(members, infer_list, tmp_layout_map);
-    cost.regs = CountRegisterSlots(tmp_layout_map);
+    cost.regs = CountRegisterSlots(tmp_layout_map, fragment_register_counts_);
 
     for (int idx : members) {
       const TileOperator &op = infer_list[idx];
@@ -1177,6 +1196,7 @@ private:
   }
 
   Target target_;
+  mutable FragmentRegisterCounts fragment_register_counts_;
   mutable std::unordered_map<int, std::vector<std::pair<Fragment, int64_t>>>
       stmt_cache_;
 };

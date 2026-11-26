@@ -59,6 +59,14 @@ inline bool Vectorize256Disabled() {
       .value_or(Bool(false));
 }
 
+/*!\brief Enable component snapshots and immutable layout register counts. */
+inline bool LayoutInferencePruningEnabled() {
+  auto ctxt = tvm::transform::PassContext::Current();
+  return ctxt->GetConfig("tl.enable_layout_inference_pruning", ffi::Optional<Bool>())
+      .value_or(Bool(false));
+}
+
+
 /*!
  * \brief The ``#line`` emission level from ``tl.emit_line_directives``.
  *

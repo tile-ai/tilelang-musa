@@ -26,7 +26,7 @@
 #include "../../config.h"
 #include "../../layout/layout.h"
 #include "../../layout/utils.h"
-#include "../../op/builtin.h"
+#include "../../config.h"
 #include "../../op/copy.h"
 #include "../../op/parallel.h"
 #include "../../op/reducer.h"
@@ -1350,13 +1350,33 @@ private:
   Target target_;
   LayoutMap annotated_layout_map_;
 
-  std::vector<TileOperator> BackupInferList() {
+  std::vector<TileOperator> BackupInferList(const std::vector<int> &members,
+                                            bool prune) {
     std::vector<TileOperator> back_infer_list;
-    back_infer_list.reserve(infer_list_.size());
-    for (auto &&p : infer_list_) {
-      back_infer_list.push_back(p->Clone());
+    if (prune) {
+      back_infer_list.reserve(members.size());
+      for (int index : members) {
+        back_infer_list.push_back(infer_list_[index]->Clone());
+      }
+    } else {
+      back_infer_list.reserve(infer_list_.size());
+      for (auto &&op : infer_list_) {
+        back_infer_list.push_back(op->Clone());
+      }
     }
     return back_infer_list;
+  }
+
+  void RestoreInferList(const std::vector<int> &members,
+                        std::vector<TileOperator> saved, bool prune) {
+    if (!prune) {
+      infer_list_ = std::move(saved);
+      return;
+    }
+    ICHECK_EQ(members.size(), saved.size());
+    for (size_t i = 0; i < members.size(); ++i) {
+      infer_list_[members[i]] = std::move(saved[i]);
+    }
   }
 
   // One complete free-mode attempt over `members`: seed pre-owned layouts
@@ -1378,7 +1398,8 @@ private:
       const LayoutMap &base_layout_map, const LayoutMap &strict_layout_map,
       const std::vector<std::pair<Buffer, Fragment>> &seed_layouts,
       const LayoutCostModel &cost_model, int candidate_vector_size_limit = 0) {
-    auto back_infer_list = BackupInferList();
+    const bool prune = tl_config::LayoutInferencePruningEnabled();
+    auto back_infer_list = BackupInferList(members, prune);
     LayoutMap tmp_layout_map = base_layout_map;
     // A failed attempt can leave pending propagation work. Keep both the
     // queue and its membership flags local so no later attempt inherits it.
@@ -1420,12 +1441,12 @@ private:
     if (ok) {
       AttemptCost cost = cost_model.Score(members, infer_list_, tmp_layout_map);
       outcome =
-          AttemptOutcome{BackupInferList(), std::move(tmp_layout_map), cost};
+          AttemptOutcome{BackupInferList(members, prune), std::move(tmp_layout_map), cost};
     } else {
       DLOG(INFO) << "[InferInFreeMode] attempt root " << attempt_root
                  << " discarded: " << failure;
     }
-    infer_list_ = std::move(back_infer_list);
+    RestoreInferList(members, std::move(back_infer_list), prune);
     return outcome;
   }
 
@@ -1491,6 +1512,7 @@ private:
     // Keep components_buffers for debug purpose
     (void)components_buffers;
 
+    const bool prune = tl_config::LayoutInferencePruningEnabled();
     // For each component, try each op as root, and determine the least
     // replicated one
     std::unique_ptr<LayoutCostModel> cost_model =
@@ -1574,7 +1596,7 @@ private:
       }
       ICHECK(has_best) << "no available layout found" << '\n';
       // Apply the best plan for this component
-      infer_list_ = std::move(best_infer_list);
+      RestoreInferList(members, std::move(best_infer_list), prune);
       layout_map = best_layout_map;
       DLOG(INFO) << "[InferInFreeMode] final selection: attempt root "
                  << best_infer_root << " cost model " << cost_model->Name()

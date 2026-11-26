@@ -198,6 +198,9 @@ class PassConfigKey(str, Enum):
     TL_DISABLE_VECTORIZE_256 = "tl.disable_vectorize_256"
     """Disable usage of LDG/STG 256. Default: False"""
 
+    TL_ENABLE_LAYOUT_INFERENCE_PRUNING = "tl.enable_layout_inference_pruning"
+    """Clone only connected layout components and cache register counts. Default: False."""
+
     TL_ENABLE_FP32X2_REDUCTION = "tl.enable_fp32x2_reduction"
     """Enable packed FP32x2 accumulation for CUDA sum and absolute-sum
     reductions on SM100 and newer GPUs. Per-reduction annotations can still

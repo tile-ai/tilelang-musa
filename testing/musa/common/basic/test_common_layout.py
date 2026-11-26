@@ -88,7 +88,7 @@ def test_unconsumed_fragments_choose_smallest_replication():
     kernel = tilelang.compile(program, target="musa")
     source = kernel.get_kernel_source()
     for name in ("a", "b", "s"):
-        assert f"float {name}[4];" in source, source
+        assert re.search(rf"(?:float {name}\[4\]|tl::local_vector<float,\s*4> {name});", source), source
 
 
 @tilelang.testing.requires_musa
@@ -111,7 +111,7 @@ def test_free_inference_chooses_smallest_replication():
     kernel = tilelang.compile(program, target="musa", out_idx=[1])
     source = kernel.get_kernel_source()
     for name in ("a", "b", "s"):
-        assert f"float {name}[4];" in source, source
+        assert re.search(rf"(?:float {name}\[4\]|tl::local_vector<float,\s*4> {name});", source), source
     values = torch.tensor([1, 2, 3, 4], dtype=torch.float32)
     assert torch.equal(kernel(values.to("musa")).cpu(), values.expand(128, -1) * 2)
 
@@ -363,3 +363,95 @@ def test_layout_visual_visits_sblock(capsys):
     assert output.count("fragment inferred layout:") == 1
     assert "Shape: (8, 4) -> (1,)" in output
     assert "Thread:" in output and "Index:" in output
+
+
+@tvm.instrument.pass_instrument
+class ComparePrunedLayoutInference:
+    def __init__(self):
+        self.expected = None
+        self.checked = False
+
+    def run_before_pass(self, mod, info):
+        if info.name != "tl.LayoutInference":
+            return
+        context = tvm.transform.PassContext.current()
+        # The disabled path retains the original full-function snapshots.
+        config = dict(context.config)
+        config[tilelang.PassConfigKey.TL_ENABLE_LAYOUT_INFERENCE_PRUNING] = False
+        with tvm.transform.PassContext(opt_level=3, config=config):
+            self.expected = tilelang.transform.LayoutInference()(mod)
+
+    def run_after_pass(self, mod, info):
+        if info.name != "tl.LayoutInference":
+            return
+        tvm.ir.assert_structural_equal(mod, self.expected)
+        self.checked = True
+
+
+def _pruned_component_kernel(stages, alias, chained):
+    @T.macro
+    def stage(source, output, row):
+        values = T.alloc_fragment((128,), T.float32)
+        result = T.alloc_fragment((128,), T.float32)
+        T.copy(source[row, 0:128], values)
+        if stages == 1:
+            total = T.alloc_fragment((1,), T.float32)
+            T.reduce_sum(values, total, dim=0)
+            for i in T.Parallel(128):
+                values[i] = values[i] - total[0] / 128
+        if alias:
+            view = T.alias_buffer(values, (16, 8))
+            for i in T.Parallel(128):
+                result[i] = view[i // 8, i % 8] * 2 + 1
+        else:
+            for i in T.Parallel(128):
+                result[i] = values[i] * 2 + 1
+        T.copy(result, output[row, 0:128])
+        T.sync_threads()
+
+    @T.prim_func
+    def kernel(source: T.Tensor((stages, 128), T.float32), output: T.Tensor((stages, 128), T.float32)):
+        with T.Kernel(1, threads=128):
+            stage(source, output, 0)
+            if stages == 8:
+                stage(source, output, 1)
+                stage(source, output, 2)
+                stage(source, output, 3)
+                stage(source, output, 4)
+                stage(source, output, 5)
+                stage(source, output, 6)
+                stage(source, output, 7)
+            # Global-memory dataflow does not require joint fragment layouts.
+            if chained:
+                stage(output, output, 0)
+
+    return kernel
+
+
+@pytest.mark.parametrize(
+    "stages,alias,chained", [(1, False, False), (8, False, False), (1, True, False), (8, True, False), (8, False, True), (8, True, True)]
+)
+@pytest.mark.parametrize("prune", [None, False, True])
+@pytest.mark.parametrize("cost_model", ["register-count", "io-aware"])
+@tilelang.testing.requires_musa
+def test_component_snapshots_match_reference(stages, alias, chained, prune, cost_model, monkeypatch):
+    comparison = ComparePrunedLayoutInference()
+    config = {} if prune is None else {tilelang.PassConfigKey.TL_ENABLE_LAYOUT_INFERENCE_PRUNING: prune}
+    config["tl.layout_cost_model"] = cost_model
+    # v0.1.16 constructs instruments through its JIT instrumentation provider.
+    import importlib
+
+    module = importlib.import_module("tilelang.jit.kernel")
+    original = module.create_pass_instruments
+    monkeypatch.setattr(module, "create_pass_instruments", lambda **kwargs: [*original(**kwargs), comparison])
+    kernel = tilelang.compile(_pruned_component_kernel(stages, alias, chained), target="musa", pass_configs=config)
+    assert comparison.checked
+    source = torch.randn((stages, 128), dtype=torch.float32, device="musa")
+    output = torch.empty_like(source)
+    kernel(source, output)
+    expected = source * 2 + 1
+    if stages == 1:
+        expected = (source - source.mean(dim=1, keepdim=True)) * 2 + 1
+    if chained:
+        expected[0] = expected[0] * 2 + 1
+    torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-5)
