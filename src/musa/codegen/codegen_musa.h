@@ -127,6 +127,7 @@ private:
   // whether enable fp4
   bool enable_fp4_{false};
   bool need_cvt_h_{false};
+  bool need_native_cvt_h_{false};
   bool need_vector_h_{false};
   bool need_threadblock_swizzle_h_{false};
   bool need_dp4a_h_{false};

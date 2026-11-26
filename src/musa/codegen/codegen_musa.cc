@@ -780,6 +780,9 @@ std::string CodeGenMUSA::Finish() {
   if (need_mp31_wmma_h_) {
     decl_stream << "#include <tl_templates/musa/mp31/wmma.h>\n";
   }
+  if (need_native_cvt_h_) {
+    decl_stream << "#include <tl_templates/musa/common/vector_cast.h>\n";
+  }
   if (need_cvt_h_) {
     decl_stream << "#include <tl_templates/musa/common/cvt.h>\n";
   }
@@ -1663,6 +1666,23 @@ void CodeGenMUSA::VisitExpr_(const CastNode *op, std::ostream &os) {
     enable_fp16_ = true;
     enable_bf16_ = true;
     enable_fp8_ = true;
+    if ((lanes == 2 || lanes == 4) &&
+        !(from_name == "fp8e8m0" && target_name == "float")) {
+      need_native_cvt_h_ = true;
+      auto native_type = [lanes](const std::string &name) {
+        const std::string width = std::to_string(lanes);
+        if (name == "float") return "tl::native_float" + width;
+        if (name == "half") return "tl::native_half" + width;
+        if (name == "bfloat16") return "tl::native_bfloat16" + width;
+        return "tl::fp8_bits" + width;
+      };
+      std::ostringstream result_type;
+      PrintType(target_ty, result_type);
+      os << "tl::bit_cast<" << result_type.str() << ">(tl::cvt_" << from_name
+         << "_to_" << target_name << "_x" << lanes << "(tl::bit_cast<"
+         << native_type(from_name) << ">(" << PrintExpr(op->value) << ")))";
+      return;
+    }
     if (lanes > max_lanes) {
       // Keep SDK conversion/rounding semantics, but copy chunks by value
       // instead of aliasing packed storage through unrelated pointer types.

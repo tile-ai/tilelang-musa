@@ -4,9 +4,13 @@
 
 namespace tl {
 
-// Only local storage uses these native vectors. Expressions keep their SDK ABI.
+// Native values support local storage and register operations. Codegen bridges
+// SDK aggregate expression ABIs by value at their boundaries.
 template <typename Element, int Lanes>
-using local_vector = Element __attribute__((ext_vector_type(Lanes)));
+using native_vector = Element __attribute__((ext_vector_type(Lanes)));
+
+template <typename Element, int Lanes>
+using local_vector = native_vector<Element, Lanes>;
 
 #if defined(__MUSA_ARCH__)
 using local_half_t = _Float16;

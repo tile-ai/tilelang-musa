@@ -754,3 +754,130 @@ def test_packed_and_wrapper_formats_keep_existing_storage(dtype):
     ).inspect_source()
     assert "tl::local_vector<" not in source, source
     assert re.search(r"\bvalues(?:_packed)?\[\d+\];", source), source
+
+_NATIVE_BASE_CONVERSIONS = [
+    ("float16", "float32", "half_to_float"),
+    ("float32", "float16", "float_to_half"),
+    ("bfloat16", "float32", "bfloat16_to_float"),
+    ("float32", "bfloat16", "float_to_bfloat16"),
+]
+
+
+def _native_cast_types(dtype, lanes):
+    if dtype == "float16":
+        return f"tl::native_half{lanes}", f"half{lanes}", 2 * lanes
+    if dtype == "bfloat16":
+        return f"tl::native_bfloat16{lanes}", f"mt_bfloat16{lanes}", 2 * lanes
+    if dtype == "float32":
+        return f"tl::native_float{lanes}", f"float{lanes}", 4 * lanes
+    return f"tl::fp8_bits{lanes}", f"__mt_fp8x{lanes}_{dtype}", lanes
+
+
+@tilelang.jit(target="musa")
+def _native_compare_cast(A, src_dtype: str, dst_dtype: str, name: str, lanes: int):
+    rows = T.const("rows")
+    native_src, sdk_src, src_bytes = _native_cast_types(src_dtype, lanes)
+    _, _, dst_bytes = _native_cast_types(dst_dtype, lanes)
+    A: T.Tensor((rows, src_bytes), T.uint8)
+    Out = T.empty((rows, dst_bytes), T.uint8)
+    Ref = T.empty((rows, dst_bytes), T.uint8)
+    source = f"""
+// The oracle uses raw bytes, so codegen has no low-precision tensor types to
+// trigger its usual aggregate declarations. Supply the same x4 value ABI.
+#include <musa_fp16.h>
+#include <musa_bf16.h>
+template <typename Element> struct __align__(8) cast_test_lowp4 {{
+  Element x, y, z, w;
+  __device__ cast_test_lowp4() = default;
+  __device__ cast_test_lowp4(Element a, Element b, Element c, Element d)
+      : x(a), y(b), z(c), w(d) {{}}
+}};
+using half4 = cast_test_lowp4<half>;
+using mt_bfloat164 = cast_test_lowp4<mt_bfloat16>;
+__device__ half4 make_half4(half a, half b, half c, half d) {{ return {{a,b,c,d}}; }}
+__device__ mt_bfloat164 make_mt_bfloat164(mt_bfloat16 a, mt_bfloat16 b, mt_bfloat16 c, mt_bfloat16 d) {{ return {{a,b,c,d}}; }}
+#include <tl_templates/musa/common/vector_cast.h>
+__device__ __noinline__ void native_compare_cast_values(const void *input, void *output, void *reference) {{
+  {native_src} native;
+  {sdk_src} sdk;
+  __builtin_memcpy(&native, input, sizeof(native));
+  __builtin_memcpy(&sdk, input, sizeof(sdk));
+  const auto actual = tl::cvt_{name}_x{lanes}(native);
+  const auto expected = tl::cvt_{name}_x{lanes}(sdk);
+  static_assert(sizeof(actual) == sizeof(expected));
+  __builtin_memcpy(output, &actual, sizeof(actual));
+  __builtin_memcpy(reference, &expected, sizeof(expected));
+}}
+"""
+    with T.Kernel(T.ceildiv(rows, 128), threads=128) as bx:
+        T.import_source(source)
+        row = bx * 128 + T.get_thread_binding()
+        if row < rows:
+            T.call_extern("void", "native_compare_cast_values", T.address_of(A[row, 0]), T.address_of(Out[row, 0]), T.address_of(Ref[row, 0]))
+    return Out, Ref
+
+
+def _check_native_cast_matches_sdk(src_dtype, dst_dtype, name, lanes):
+    if src_dtype in ("float16", "bfloat16"):
+        # Every FP16/BF16 encoding, including all NaN payloads and subnormals.
+        bits = torch.arange(65536, dtype=torch.int32).to(torch.int16)
+    elif src_dtype == "float32":
+        patterns = [
+            0,
+            -2147483648,
+            1,
+            -2147483647,
+            1065353216,
+            1065357312,
+            1065385984,
+            2139095039,
+            2139095040,
+            -8388608,
+            2143289345,
+            2139095041,
+            -4194303,
+        ]
+        random_bits = torch.randint(-(1 << 31), 1 << 31, (65536,), generator=torch.Generator().manual_seed(94359), dtype=torch.int32)
+        bits = torch.cat([torch.tensor(patterns, dtype=torch.int32).repeat(lanes), random_bits])
+    else:
+        bits = torch.arange(256, dtype=torch.int32).to(torch.uint8)
+    input_bytes = bits.contiguous().view(torch.uint8)
+    src_bytes = _native_cast_types(src_dtype, lanes)[2]
+    input_bytes = input_bytes[: input_bytes.numel() // src_bytes * src_bytes].reshape(-1, src_bytes).to("musa")
+    actual, expected = _native_compare_cast(input_bytes, src_dtype, dst_dtype, name, lanes)
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+
+
+@tilelang.jit(target="musa")
+def _native_generated_cast(A, src_dtype: str, dst_dtype: str, lanes: int):
+    A: T.Tensor((128, lanes), src_dtype)
+    Out = T.empty((128, lanes), dst_dtype)
+    with T.Kernel(1, threads=128):
+        tx = T.get_thread_binding()
+        for i in T.vectorized(lanes):
+            Out[tx, i] = A[tx, i].astype(dst_dtype)
+    return Out
+
+
+def _check_generated_cast_uses_native_overload(src_dtype, dst_dtype, name, lanes):
+    dtypes = {"e4m3": "float8_e4m3", "e5m2": "float8_e5m2", "e8m0": "float8_e8m0fnu", "fp4": "float4_e2m1fn"}
+    kernel = _native_generated_cast.compile(src_dtype=dtypes.get(src_dtype, src_dtype), dst_dtype=dtypes.get(dst_dtype, dst_dtype), lanes=lanes)
+    source = kernel.get_kernel_source()
+    assert "common/vector_cast.h" in source, source
+    assert f"tl::cvt_{name}_x{lanes}(" in source, source
+    assert not re.search(r"\*\)\(&\w+\)\)\[0\] = tl::cvt_", source), source
+    if src_dtype in ("float16", "bfloat16", "float32") and dst_dtype in ("float16", "bfloat16", "float32"):
+        assert "tl::bit_cast" in source, source
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("src_dtype,dst_dtype,name", _NATIVE_BASE_CONVERSIONS)
+@pytest.mark.parametrize("lanes", [2, 4])
+def test_native_cast_matches_sdk(src_dtype, dst_dtype, name, lanes):
+    _check_native_cast_matches_sdk(src_dtype, dst_dtype, name, lanes)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("src_dtype,dst_dtype,name", _NATIVE_BASE_CONVERSIONS)
+@pytest.mark.parametrize("lanes", [2, 4])
+def test_generated_cast_uses_native_overload(src_dtype, dst_dtype, name, lanes):
+    _check_generated_cast_uses_native_overload(src_dtype, dst_dtype, name, lanes)

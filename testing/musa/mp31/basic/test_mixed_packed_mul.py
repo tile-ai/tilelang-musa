@@ -358,3 +358,36 @@ def test_packed_fp8_to_fp16(src_format):
 def test_packed_fp8_input_validation(dtype, src_format):
     with pytest.raises(ValueError):
         T.fp8_to_fp16(tirx.Var("packed", dtype), src_format)
+
+
+_NATIVE_FP8_CONVERSIONS = [
+    (wide, fmt, f"{stem}_to_fp8{fmt}")
+    for fmt in ("e4m3", "e5m2")
+    for wide, stem in (("float16", "half"), ("float32", "float"))
+] + [
+    (fmt, wide, f"fp8{fmt}_to_{stem}")
+    for fmt in ("e4m3", "e5m2")
+    for wide, stem in (("float16", "half"), ("float32", "float"))
+] + [
+    ("bfloat16", "e8m0", "bfloat16_to_fp8e8m0"),
+    ("float32", "e8m0", "float_to_fp8e8m0"),
+    ("e8m0", "bfloat16", "fp8e8m0_to_bfloat16"),
+]
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("src_dtype,dst_dtype,name", _NATIVE_FP8_CONVERSIONS)
+@pytest.mark.parametrize("lanes", [2, 4])
+def test_native_fp8_cast_matches_sdk(src_dtype, dst_dtype, name, lanes):
+    from testing.musa.common.basic.test_common_vectorized_cast import _check_native_cast_matches_sdk
+
+    _check_native_cast_matches_sdk(src_dtype, dst_dtype, name, lanes)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("src_dtype,dst_dtype,name", _NATIVE_FP8_CONVERSIONS)
+@pytest.mark.parametrize("lanes", [2, 4])
+def test_generated_fp8_cast_uses_native_overload(src_dtype, dst_dtype, name, lanes):
+    from testing.musa.common.basic.test_common_vectorized_cast import _check_generated_cast_uses_native_overload
+
+    _check_generated_cast_uses_native_overload(src_dtype, dst_dtype, name, lanes)
