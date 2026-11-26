@@ -66,6 +66,100 @@ namespace {
 
 // Enforce clamp's single-evaluation contract without changing other intrinsic
 // lowering (in particular the existing per-lane RNG draw path).
+// Local storage may use a native vector even when ordinary expression codegen
+// uses an SDK aggregate or a packed integer. Keep bit-packed and wrapper-only
+// formats on their existing storage path.
+bool IsValueLocalElementType(DataType t) {
+  return t.is_scalar() &&
+         ((t.is_float() &&
+           (t.bits() == 16 || t.bits() == 32 || t.bits() == 64)) ||
+          t.is_bfloat16() ||
+          ((t.is_int() || t.is_uint()) && (t.bits() == 8 || t.bits() == 16 ||
+                                           t.bits() == 32 || t.bits() == 64)));
+}
+
+// A value vector has no addressable backing array. Reject every use that
+// needs an address, a different buffer view, a dynamic lane, or a partial
+// vector.
+std::unordered_map<const VarNode *, Buffer>
+FindValueLocalBuffers(const Stmt &body) {
+  std::unordered_map<const VarNode *, Buffer> buffers;
+  PostOrderVisit(body, [&](const ffi::ObjectRef &node) {
+    const auto *alloc = node.as<AllocBufferNode>();
+    if (!alloc)
+      return;
+    const Buffer &buffer = alloc->buffer;
+    DataType dtype = buffer->dtype;
+    auto size = ffi::GetRef<AllocBuffer>(alloc).ConstantAllocationSize();
+    if (buffer.scope() == "local" && buffer->shape.size() == 1 &&
+        buffer->strides.empty() && is_zero(buffer->elem_offset) &&
+        alloc->annotations.empty() && IsValueLocalElementType(dtype) &&
+        size.has_value() && (size.value() == 2 || size.value() == 4)) {
+      buffers.emplace(buffer->data.get(), buffer);
+    }
+  });
+  auto same_view = [](const Buffer &buffer, const Buffer &allocated) {
+    return buffer->dtype == allocated->dtype &&
+           buffer.scope() == allocated.scope() && buffer->shape.size() == 1 &&
+           is_const_int(buffer->shape[0],
+                        Downcast<IntImm>(allocated->shape[0])->value) &&
+           buffer->strides.empty() && is_zero(buffer->elem_offset);
+  };
+  auto check_access = [&](const Buffer &buffer, const ffi::Array<PrimExpr> &indices,
+                          DataType dtype, bool predicated) {
+    auto it = buffers.find(buffer->data.get());
+    if (it == buffers.end())
+      return;
+    bool valid = same_view(buffer, it->second) && indices.size() == 1 &&
+                 !predicated && dtype.element_of() == buffer->dtype;
+    if (valid) {
+      int64_t size = Downcast<IntImm>(buffer->shape[0])->value;
+      if (const auto *lane = indices[0].as<IntImmNode>()) {
+        valid = dtype.is_scalar() && lane->value >= 0 && lane->value < size;
+      } else if (const auto *ramp = indices[0].as<RampNode>()) {
+        valid = is_zero(ramp->base) && is_one(ramp->stride) &&
+                dtype.lanes() == size && ramp->dtype.lanes() == size;
+      } else {
+        valid = false;
+      }
+    }
+    if (!valid)
+      buffers.erase(it);
+  };
+  PostOrderVisit(body, [&](const ffi::ObjectRef &node) {
+    if (const auto *var = node.as<VarNode>()) {
+      // Buffer accesses do not visit their data Var; any explicit Var use
+      // therefore requires an address (access_ptr, pointer alias, extern, ...).
+      buffers.erase(var);
+    } else if (const auto *load = node.as<BufferLoadNode>()) {
+      check_access(load->buffer, load->indices, load->dtype,
+                   load->predicate.defined());
+    } else if (const auto *store = node.as<BufferStoreNode>()) {
+      check_access(store->buffer, store->indices, store->value.dtype(),
+                   store->predicate.defined());
+    } else if (const auto *decl = node.as<DeclBufferNode>()) {
+      auto it = buffers.find(decl->buffer->data.get());
+      // Flattening introduces a DeclBuffer for the same scalar view. A
+      // different dtype, extent, offset or stride still needs real storage.
+      if (it != buffers.end() && !same_view(decl->buffer, it->second))
+        buffers.erase(it);
+    } else if (const auto *attr = node.as<AttrStmtNode>()) {
+      if (const auto *var = attr->node.as<VarNode>())
+        buffers.erase(var);
+      if (const auto *buffer = attr->node.as<BufferNode>())
+        buffers.erase(buffer->data.get());
+    } else if (const auto *call = node.as<CallNode>()) {
+      if (call->op.same_as(builtin::address_of())) {
+        PostOrderVisit(ffi::GetRef<Call>(call), [&](const ffi::ObjectRef &arg) {
+          if (const auto *load = arg.as<BufferLoadNode>())
+            buffers.erase(load->buffer->data.get());
+        });
+      }
+    }
+  });
+  return buffers;
+}
+
 class ClampArgumentBinder : public ExprMutator {
   PrimExpr VisitExpr_(const BroadcastNode *op) final {
     auto broadcast = Downcast<Broadcast>(ExprMutator::VisitExpr_(op));
@@ -303,6 +397,8 @@ void CodeGenMUSA::VisitStmt_(const BindNode *op) {
 void CodeGenMUSA::PrintFunctionSignature(const ffi::String &function_name,
                                          const PrimFunc &func,
                                          std::ostream &os) {
+  value_local_buffers_ = FindValueLocalBuffers(func->body);
+  need_value_vector_h_ |= !value_local_buffers_.empty();
   // Pools are allocated per device function, not per generated source module.
   barrier_count_ = -1;
   random_state_.clear();
@@ -532,6 +628,10 @@ std::string CodeGenMUSA::Finish() {
 
   if (need_mp31_mixed_math_h_) {
     decl_stream << "#include <tl_templates/musa/mp31/mixed_math.h>\n";
+  }
+
+  if (need_value_vector_h_) {
+    decl_stream << "#include <tl_templates/musa/common/value_vector.h>\n";
   }
 
   if (need_bit_cast_h_) {
@@ -1386,6 +1486,17 @@ std::string CodeGenMUSA::CastFromTo(std::string value, DataType from,
 }
 
 void CodeGenMUSA::VisitExpr_(const BufferLoadNode *op, std::ostream &os) {
+  if (value_local_buffers_.count(op->buffer->data.get())) {
+    const std::string value = GetVarID(op->buffer->data.get());
+    os << "tl::bit_cast<";
+    PrintType(op->dtype, os);
+    os << ">(" << value;
+    if (op->dtype.is_scalar())
+      os << "[" << PrintExpr(op->indices[0]) << "]";
+    os << ")";
+    return;
+  }
+
   if (op->buffer.scope() == "global" && op->buffer->dtype.is_float4_e2m1fn() &&
       op->buffer->dtype.is_scalar() && op->dtype.is_scalar()) {
     ICHECK_EQ(op->indices.size(), 1)
@@ -1405,6 +1516,29 @@ void CodeGenMUSA::VisitExpr_(const BufferLoadNode *op, std::ostream &os) {
 }
 
 void CodeGenMUSA::VisitStmt_(const BufferStoreNode *op) {
+  if (value_local_buffers_.count(op->buffer->data.get())) {
+    std::string value = PrintExpr(op->value);
+    PrintIndent();
+    stream << GetVarID(op->buffer->data.get());
+    DataType dtype = op->value.dtype();
+    if (dtype.is_scalar()) {
+      stream << "[" << PrintExpr(op->indices[0]) << "] = ";
+      if (dtype.is_float16() || dtype.is_bfloat16()) {
+        stream << "tl::bit_cast<"
+               << (dtype.is_float16() ? "tl::local_half_t"
+                                      : "tl::local_bfloat16_t")
+               << ">(" << value << ")";
+      } else {
+        stream << value;
+      }
+    } else {
+      stream << " = tl::bit_cast<" << GetValueLocalVectorType(dtype)
+             << ">(" << value << ")";
+    }
+    stream << ";\n";
+    return;
+  }
+
   if (op->buffer.scope() == "global" && op->buffer->dtype.is_float4_e2m1fn() &&
       op->buffer->dtype.is_scalar() && op->value.dtype().is_scalar()) {
     ICHECK_EQ(op->indices.size(), 1)
@@ -3441,6 +3575,22 @@ void CodeGenMUSA::VisitStmt_(const AttrStmtNode *op) {
   CodeGenC::VisitStmt_(op);
 }
 
+std::string CodeGenMUSA::GetValueLocalVectorType(DataType dtype) {
+  std::ostringstream type;
+  type << "tl::local_vector<";
+  if (dtype.is_float16()) {
+    enable_fp16_ = true;
+    type << "tl::local_half_t";
+  } else if (dtype.is_bfloat16()) {
+    enable_bf16_ = true;
+    type << "tl::local_bfloat16_t";
+  } else {
+    PrintType(dtype.element_of(), type);
+  }
+  type << ", " << dtype.lanes() << ">";
+  return type.str();
+}
+
 void CodeGenMUSA::VisitStmt_(const AllocBufferNode *op) {
   ICHECK(op->buffer.defined());
   std::string vid = AllocVarID(op->buffer->data.get());
@@ -3449,6 +3599,14 @@ void CodeGenMUSA::VisitStmt_(const AllocBufferNode *op) {
   std::string scope = GetPtrStorageScope(op->buffer->data);
   const VarNode *buffer = op->buffer->data.as<VarNode>();
   DataType dtype = op->buffer->dtype;
+
+  if (value_local_buffers_.count(buffer)) {
+    int lanes = Downcast<IntImm>(op->buffer->shape[0])->value;
+    stream << GetValueLocalVectorType(dtype.with_lanes(lanes)) << ' ' << vid
+           << ";\n";
+    RegisterHandleType(buffer, dtype);
+    return;
+  }
 
   if (scope.find("wmma.") == 0) {
     if (scope == "wmma.matrix_a" || scope == "wmma.matrix_b") {

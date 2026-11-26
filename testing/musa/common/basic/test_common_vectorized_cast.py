@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import torch
 
@@ -5,6 +7,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
+from tilelang.backend.target import determine_target
 
 
 @tilelang.testing.requires_musa
@@ -580,3 +583,174 @@ def test_reinterpret_pointer_roundtrip():
 
 if __name__ == "__main__":
     tilelang.testing.main()
+
+
+@tilelang.jit(target="musa")
+def local_copy(A, dtype: str, lanes: int, mode: str):
+    rows = T.const("rows")
+    A: T.Tensor((rows, lanes), dtype)
+    Out = T.empty((rows, lanes), dtype)
+    with T.Kernel(T.ceildiv(rows, 128), threads=128) as bx:
+        row = bx * 128 + T.get_thread_binding()
+        values = T.alloc_local((lanes,), dtype)
+        if row < rows:
+            if mode == "scalar_store":
+                for i in T.unroll(lanes, explicit=True):
+                    values[i] = A[row, i]
+            elif mode == "reverse_scalar_store":
+                for i in T.unroll(lanes, explicit=True):
+                    values[lanes - 1 - i] = A[row, lanes - 1 - i]
+            else:
+                values[T.Ramp(0, 1, lanes)] = A[row, T.Ramp(0, 1, lanes)]
+            if mode == "scalar_update":
+                values[lanes - 1] = A[row, 0]
+                values[0] = A[row, lanes - 1]
+            if mode == "scalar_load":
+                for i in T.unroll(lanes, explicit=True):
+                    Out[row, i] = values[i]
+            else:
+                Out[row, T.Ramp(0, 1, lanes)] = values[T.Ramp(0, 1, lanes)]
+    return Out
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "dtype", ["float16", "bfloat16", "float32", "float64", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64"]
+)
+@pytest.mark.parametrize("lanes", [2, 4])
+@pytest.mark.parametrize("mode", ["vector", "scalar_load", "scalar_store", "reverse_scalar_store", "scalar_update"])
+def test_local_value_vector_preserves_bits(dtype, lanes, mode):
+    if dtype in ("int8", "uint8"):
+        bits = torch.arange(256, dtype=torch.int32).to(torch.int8)
+    elif dtype in ("float16", "bfloat16", "int16", "uint16"):
+        # Every 16-bit encoding, including FP16/BF16 NaN payloads.
+        bits = torch.arange(65536, dtype=torch.int32).to(torch.int16)
+    elif dtype in ("float64", "int64", "uint64"):
+        patterns = [
+            0,
+            -1,
+            1,
+            -(1 << 63),
+            (1 << 63) - 1,
+            (1 << 32) + 1,
+            0x3FF0000000000000,
+            0x7FF0000000000000,
+            -4503599627370496,
+            0x7FF8000000000001,
+            0x7FF0000000000001,
+            -4503599627370495,
+        ]
+        bits = torch.tensor((patterns * 43)[:512], dtype=torch.int64)
+    else:
+        patterns = [0, -2147483648, 1, -2147483647, 1065353216, 2139095040, -8388608, 2143289345, 2139095041, -4194303]
+        bits = torch.tensor((patterns * 52)[:512], dtype=torch.int32)
+    inp = bits.view(getattr(torch, dtype)).reshape(-1, lanes).to("musa")
+    kernel = local_copy.compile(inp, dtype=dtype, lanes=lanes, mode=mode)
+    source = kernel.get_kernel_source()
+    assert re.search(rf"tl::local_vector<[^;\n]+, {lanes}> values;", source), source
+    expected = bits.reshape(-1, lanes).clone()
+    if mode == "scalar_update":
+        expected[:, 0] = bits.reshape(-1, lanes)[:, -1]
+        expected[:, -1] = bits.reshape(-1, lanes)[:, 0]
+    actual = kernel(inp).cpu().view(bits.dtype)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+
+
+@tilelang.jit(target="musa")
+def addressable_local(A, dtype: str, lanes: int, mode: str):
+    A: T.Tensor((32, lanes), dtype)
+    Out = T.empty((32, lanes), dtype)
+    c_type = {"float32": "float", "float64": "double", "int8": "signed char", "uint64": "uint64_t"}[dtype]
+    source = f"""
+#include <stdint.h>
+__device__ __noinline__ void change_first({c_type} *p) {{ p[0] = p[1]; }}
+"""
+    with T.Kernel(1, threads=32):
+        T.import_source(source)
+        tx = T.get_thread_binding()
+        values = T.alloc_local((lanes,), dtype)
+        for i in T.vectorized(lanes):
+            values[i] = A[tx, i]
+        if mode == "address":
+            T.call_extern("void", "change_first", T.address_of(values[0]))
+            for i in T.vectorized(lanes):
+                Out[tx, i] = values[i]
+        else:
+            for i in T.serial(lanes):
+                Out[tx, i] = values[(i + tx) % lanes]
+    return Out
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("lanes", [2, 4])
+@pytest.mark.parametrize("mode", ["address", "dynamic"])
+@pytest.mark.parametrize("dtype", ["float32", "float64", "int8", "uint64"])
+def test_addressable_local_keeps_array(dtype, lanes, mode):
+    kernel = addressable_local.compile(dtype=dtype, lanes=lanes, mode=mode)
+    assert re.search(rf"\bvalues\[{lanes}\];", kernel.get_kernel_source())
+    # Compare through integer storage so unsigned gather/compare support in
+    # torch does not constrain the MUSA codegen regression.
+    cpu = torch.arange(32 * lanes, dtype=torch.int64).to(getattr(torch, dtype)).reshape(32, lanes)
+    inp = cpu.to("musa")
+    bits_dtype = {"float32": torch.int32, "float64": torch.int64, "int8": torch.int8, "uint64": torch.int64}[dtype]
+    expected = cpu.view(bits_dtype).clone()
+    if mode == "address":
+        expected[:, 0] = cpu.view(bits_dtype)[:, 1]
+    else:
+        index = (torch.arange(lanes)[None, :] + torch.arange(32)[:, None]) % lanes
+        expected = cpu.view(bits_dtype).gather(1, index)
+    torch.testing.assert_close(kernel(inp).cpu().view(bits_dtype), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("mode", ["alias", "partial", "pointer", "volatile", "volatile_attr"])
+def test_unsupported_local_uses_keep_array(mode):
+    # Exercise the codegen boundary directly: earlier lowering can erase aliases
+    # or split partial accesses, hiding the cases this eligibility check rejects.
+    from tilelang import tvm
+
+    tir = tvm.tirx
+    values = tir.decl_buffer((4,), "float32", name="values", scope="local")
+    output = tir.decl_buffer((4,), "float32", name="output")
+    statements = [tir.AllocBuffer(values)]
+    statements.append(tir.BufferStore(values, tir.Broadcast(tir.const(1, "float32"), 4), [tir.Ramp(0, 1, 4)]))
+    if mode == "alias":
+        alias = tir.decl_buffer((4,), "int32", data=values.data, name="alias", scope="local")
+        result = tir.Cast("float32x4", tir.BufferLoad(alias, [tir.Ramp(0, 1, 4)]))
+    elif mode == "partial":
+        result = tir.BufferLoad(values, [tir.Ramp(0, 1, 2)])
+    elif mode == "pointer":
+        statements.append(tir.Evaluate(tir.call_extern("void", "consume", values.data)))
+        result = tir.BufferLoad(values, [tir.Ramp(0, 1, 4)])
+    elif mode == "volatile_attr":
+        statements.append(tir.AttrStmt(values.data, "volatile_scope", 1, tir.Evaluate(0)))
+        result = tir.BufferLoad(values, [tir.Ramp(0, 1, 4)])
+    else:
+        statements[0] = tir.AllocBuffer(values, annotations={"volatile": 1})
+        result = tir.BufferLoad(values, [tir.Ramp(0, 1, 4)])
+    statements.append(tir.BufferStore(output, result, [tir.Ramp(0, 1, tvm.DataType(result.dtype).lanes)]))
+    func = tir.PrimFunc([output.data], tir.SeqStmt(statements)).with_attr("global_symbol", "main").with_attr("calling_conv", 2)
+    source = tvm.get_global_func("target.build.musa_without_compile")(
+        tvm.IRModule({"main": func}), determine_target("musa", return_object=True)
+    ).inspect_source()
+    assert "float values[4];" in source, source
+
+
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["bool", "int4", "uint4", "float8_e4m3fn", "float4_e2m1fn"])
+def test_packed_and_wrapper_formats_keep_existing_storage(dtype):
+    from tilelang import tvm
+
+    tir = tvm.tirx
+    values = tir.decl_buffer((4,), dtype, name="values", scope="local")
+    body = tir.SeqStmt([tir.AllocBuffer(values), tir.Evaluate(0)])
+    func = tir.PrimFunc([], body).with_attr("global_symbol", "main").with_attr("calling_conv", 2)
+    source = tvm.get_global_func("target.build.musa_without_compile")(
+        tvm.IRModule({"main": func}), determine_target("musa", return_object=True)
+    ).inspect_source()
+    assert "tl::local_vector<" not in source, source
+    assert re.search(r"\bvalues(?:_packed)?\[\d+\];", source), source

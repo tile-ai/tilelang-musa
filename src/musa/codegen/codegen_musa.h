@@ -50,7 +50,7 @@ public:
             need_ldg_stg_h_ || need_cvt_h_ || need_threadblock_swizzle_h_ ||
             need_dp4a_h_ || need_mp31_tme_h_ || need_mp31_im2col_h_ ||
             need_mp31_sqmma_h_ || need_mp31_wmma_h_ || need_robust_copy_h_ ||
-            need_mp31_cvt_h_ || need_mp31_mixed_math_h_ || need_register_reduce_h_ || need_bit_cast_h_ || need_builtin_h_ || need_mp31_builtin_h_ || need_distributed_h_ ||
+            need_value_vector_h_ || need_mp31_cvt_h_ || need_mp31_mixed_math_h_ || need_register_reduce_h_ || need_bit_cast_h_ || need_builtin_h_ || need_mp31_builtin_h_ || need_distributed_h_ ||
             need_mp31_distributed_h_ || need_vector_h_ || need_random_h_);
   }
   // override behavior
@@ -134,6 +134,9 @@ private:
   // whether need math_constants.h
   bool need_math_constants_h_{false};
   // whether need tl MUSA math helpers
+  bool need_value_vector_h_{false};
+  std::unordered_map<const VarNode *, Buffer> value_local_buffers_;
+  std::string GetValueLocalVectorType(DataType dtype);
   bool need_mp31_cvt_h_{false};
   bool need_mp31_mixed_math_h_{false};
   bool need_math_h_{false};
