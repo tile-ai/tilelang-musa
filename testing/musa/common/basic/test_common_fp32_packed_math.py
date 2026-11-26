@@ -4,6 +4,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.language.math_intrinsics as common_math
+import tilelang.musa.language.math_intrinsics as musa_math
 import tilelang.testing
 from tilelang import tvm
 from tvm import tirx
@@ -59,7 +60,7 @@ def _check_source(source, name):
 def _inputs(size=256, pattern="random"):
     if pattern == "random":
         # Keep exponents close so FP64 represents product+sum exactly. This
-        # makes the RTZ reference independent of double-rounding accidents.
+        # makes the fused FP32 reference independent of double-rounding accidents.
         generator = torch.Generator().manual_seed(20261016)
         return [
             (torch.rand(size, generator=generator) + 0.5) * (torch.randint(0, 2, (size,), generator=generator) * 2 - 1) for _ in range(3)
@@ -78,11 +79,7 @@ def _oracle(name, a, b, c):
         result = a * b
     elif name == "fma2":
         result = a * b + c
-        nearest = result.float()
-        if torch.musa.get_device_capability() < (3, 1):
-            return nearest
-        toward_zero = torch.nextafter(nearest, torch.zeros_like(nearest))
-        return torch.where(nearest.double().abs() > result.abs(), toward_zero, nearest)
+        return result.float()
     elif name == "max2":
         result = torch.maximum(a, b)
     elif name == "min2":
@@ -104,7 +101,7 @@ def _assert_bits(actual, expected):
 def test_fp32_packed_common_frontend_and_ir():
     for name in _OPS:
         op = getattr(T, name)
-        assert op is getattr(common_math, name)
+        assert op is (musa_math.fma2 if name == "fma2" else getattr(common_math, name))
         a, b, c = [tirx.Var(label, "float32x2") for label in ("a", "b", "c")]
         call = _apply(name, a, b, c)
         assert call.op.name == "tl." + name
@@ -127,7 +124,7 @@ def _native_reference(name):
         "add2": "__musa_add_f_bst2_vv(av, bv)",
         "sub2": "av - bv",
         "mul2": "__musa_mul_f_bst2_vv(av, bv)",
-        "fma2": "__musa_fma_f_bst2_vvv(av, bv, cv)",
+        "fma2": "__musa_fma_rn_f_bst2_vvv(av, bv, cv)",
         "max2": "__musa_max_f_bst2_vv(av, bv)",
         "min2": "__builtin_elementwise_min(av, bv)",
         "abs2": "__builtin_elementwise_abs(av)",
@@ -140,6 +137,9 @@ def _native_reference(name):
     }.get(name, expression)
     # Self-contained native reference: do not include the product math helper.
     # Public __fadd2_rn etc. are not available on MP31 in this SDK.
+    condition = "defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310"
+    if name == "fma2":
+        condition += " && __has_builtin(__musa_fma_rn_f_bst2_vvv)"
     prelude = f"""
 #include <musa_runtime.h>
 using ReferenceFloat2 = float __attribute__((ext_vector_type(2)));
@@ -149,7 +149,7 @@ __device__ __forceinline__ void fp32_native_reference(
   __builtin_memcpy(&av, static_cast<const float *>(a) + tx * 2, sizeof(av));
   __builtin_memcpy(&bv, static_cast<const float *>(b) + tx * 2, sizeof(bv));
   __builtin_memcpy(&cv, static_cast<const float *>(c) + tx * 2, sizeof(cv));
-#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+#if {condition}
   ReferenceFloat2 result = {expression};
 #else
   ReferenceFloat2 result = {fallback};

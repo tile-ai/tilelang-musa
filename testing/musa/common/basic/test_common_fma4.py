@@ -85,8 +85,6 @@ def _reference(mode, inputs, form="contiguous"):
     # double-rounding oracle for arbitrary exponents.
     exact = a * b + c
     nearest = exact.float()
-    if torch.musa.get_device_capability() >= (3, 1):
-        nearest = torch.where(nearest.double().abs() > exact.abs(), torch.nextafter(nearest, torch.zeros_like(nearest)), nearest)
     return nearest
 
 
@@ -193,8 +191,12 @@ __device__ __forceinline__ void fma4_sdk_reference(
   float4 av, bv, cv, result;
   __builtin_memcpy(&bv, b + tx * 4, sizeof(bv));
   if (svs) {
-#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
-    result = ::fma(a[tx], bv, c[tx]);
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310 && __has_builtin(__musa_fma_rn_f_bst4_svs)
+    using Packed = float __attribute__((ext_vector_type(4)));
+    Packed packed_b;
+    __builtin_memcpy(&packed_b, &bv, sizeof(packed_b));
+    const auto value = __musa_fma_rn_f_bst4_svs(a[tx], packed_b, c[tx]);
+    __builtin_memcpy(&result, &value, sizeof(result));
 #else
     result = float4{fmaf(a[tx], bv.x, c[tx]), fmaf(a[tx], bv.y, c[tx]),
                     fmaf(a[tx], bv.z, c[tx]), fmaf(a[tx], bv.w, c[tx])};
@@ -202,8 +204,14 @@ __device__ __forceinline__ void fma4_sdk_reference(
   } else {
     __builtin_memcpy(&av, a + tx * 4, sizeof(av));
     __builtin_memcpy(&cv, c + tx * 4, sizeof(cv));
-#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
-    result = ::fma(av, bv, cv);
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310 && __has_builtin(__musa_fma_rn_f_bst4_vvv)
+    using Packed = float __attribute__((ext_vector_type(4)));
+    Packed pa, pb, pc;
+    __builtin_memcpy(&pa, &av, sizeof(pa));
+    __builtin_memcpy(&pb, &bv, sizeof(pb));
+    __builtin_memcpy(&pc, &cv, sizeof(pc));
+    const auto value = __musa_fma_rn_f_bst4_vvv(pa, pb, pc);
+    __builtin_memcpy(&result, &value, sizeof(result));
 #else
     result = float4{fmaf(av.x, bv.x, cv.x), fmaf(av.y, bv.y, cv.y),
                     fmaf(av.z, bv.z, cv.z), fmaf(av.w, bv.w, cv.w)};

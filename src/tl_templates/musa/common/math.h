@@ -103,11 +103,15 @@ TL_DEVICE float4 mul4(float a, float4 b) {
 
 TL_DEVICE float4 mul4(float4 a, float b) { return mul4(b, a); }
 
-// Preserve develop's native packed RTZ behavior on MP31 and scalar fused
-// fmaf behavior on MP22; these are not identical rounding modes.
+// Public MUSA C fma currently selects RTZ. Preserve explicit RN semantics
+// with the RN builtin when available, otherwise use fused scalar fmaf.
 TL_DEVICE float4 fma4(float4 a, float4 b, float4 c) {
-#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
-  return ::fma(a, b, c);
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310 && \
+    __has_builtin(__musa_fma_rn_f_bst4_vvv)
+  using Packed = float __attribute__((ext_vector_type(4)));
+  const auto value = __musa_fma_rn_f_bst4_vvv(
+      vector_get<Packed>(a, 0), vector_get<Packed>(b, 0), vector_get<Packed>(c, 0));
+  return vector_get<float4>(value, 0);
 #else
   return float4{fmaf(a.x, b.x, c.x), fmaf(a.y, b.y, c.y),
                 fmaf(a.z, b.z, c.z), fmaf(a.w, b.w, c.w)};
@@ -115,11 +119,32 @@ TL_DEVICE float4 fma4(float4 a, float4 b, float4 c) {
 }
 
 TL_DEVICE float4 fma4(float a, float4 b, float c) {
-#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
-  return ::fma(a, b, c);
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310 && \
+    __has_builtin(__musa_fma_rn_f_bst4_svs)
+  using Packed = float __attribute__((ext_vector_type(4)));
+  const auto value = __musa_fma_rn_f_bst4_svs(a, vector_get<Packed>(b, 0), c);
+  return vector_get<float4>(value, 0);
 #else
   return float4{fmaf(a, b.x, c), fmaf(a, b.y, c), fmaf(a, b.z, c),
                 fmaf(a, b.w, c)};
+#endif
+}
+
+TL_DEVICE float4 fma4_rz(float4 a, float4 b, float4 c) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return ::fma(a, b, c);
+#else
+  return float4{__fmaf_rz(a.x, b.x, c.x), __fmaf_rz(a.y, b.y, c.y),
+                __fmaf_rz(a.z, b.z, c.z), __fmaf_rz(a.w, b.w, c.w)};
+#endif
+}
+
+TL_DEVICE float4 fma4_rz(float a, float4 b, float c) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return ::fma(a, b, c);
+#else
+  return float4{__fmaf_rz(a, b.x, c), __fmaf_rz(a, b.y, c),
+                __fmaf_rz(a, b.z, c), __fmaf_rz(a, b.w, c)};
 #endif
 }
 
@@ -338,14 +363,26 @@ TL_DEVICE float2 mul2(float a, float2 b) {
 TL_DEVICE float2 mul2(float2 a, float b) { return mul2(b, a); }
 
 TL_DEVICE float2 fma2(float2 a, float2 b, float2 c) {
-#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
-  // Preserve native fused RTZ rounding, as in develop's packed path.
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310 && \
+    __has_builtin(__musa_fma_rn_f_bst2_vvv)
+  // MUSA C has no packed FP32 rounding selector. Use the RN builtin when
+  // present; the plain SDK burst FMA rounds toward zero instead.
+  return detail::from_packed_float2(__musa_fma_rn_f_bst2_vvv(
+      detail::to_packed_float2(a), detail::to_packed_float2(b),
+      detail::to_packed_float2(c)));
+#else
+  return float2{fmaf(a.x, b.x, c.x), fmaf(a.y, b.y, c.y)};
+#endif
+}
+
+TL_DEVICE float2 fma2_rz(float2 a, float2 b, float2 c) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310 && \
+    __has_builtin(__musa_fma_f_bst2_vvv)
   return detail::from_packed_float2(__musa_fma_f_bst2_vvv(
       detail::to_packed_float2(a), detail::to_packed_float2(b),
       detail::to_packed_float2(c)));
 #else
-  // Keep each lane fused; plain a * b + c would permit two rounding steps.
-  return float2{fmaf(a.x, b.x, c.x), fmaf(a.y, b.y, c.y)};
+  return float2{__fmaf_rz(a.x, b.x, c.x), __fmaf_rz(a.y, b.y, c.y)};
 #endif
 }
 

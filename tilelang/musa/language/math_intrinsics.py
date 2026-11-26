@@ -4,15 +4,39 @@ from tvm import DataType, DataTypeCode, tirx
 import tilelang.language as T
 
 
-def fma4(x: tirx.PrimExpr, y: tirx.PrimExpr, z: tirx.PrimExpr) -> tirx.PrimExpr:
+from tilelang.language.math_intrinsics import fma2 as _common_fma2
+
+
+def _fma_rounding(dtype, mode):
+    if mode is not None:
+        if not isinstance(mode, str) or mode not in ("rn", "rz"):
+            raise ValueError(f"Invalid rounding mode {mode!r}; expected 'rn' or 'rz'")
+        if not str(dtype).startswith("float32"):
+            raise ValueError("rounding_mode is only supported for packed fp32 FMA")
+    if not str(dtype).startswith("float32"):
+        return {}
+    return {"musa_fma_rounding_mode": tirx.StringImm(mode or "rn")}
+
+
+def fma2(x: tirx.PrimExpr, y: tirx.PrimExpr, z: tirx.PrimExpr, rounding_mode=None) -> tirx.PrimExpr:
+    """Explicit packed x2 FMA, with selectable RN/RZ for FP32.
+
+    FP32 defaults to round-to-nearest; 'rz' selects round-toward-zero.
+    FP16/BF16 retain SDK rounding and must leave rounding_mode unset.
+    No ordinary multiply/add expression is contracted automatically.
+    """
+    call = _common_fma2(x, y, z)
+    return tirx.call_intrin(call.dtype, call.op, *call.args, annotations=_fma_rounding(call.dtype, rounding_mode))
+
+
+def fma4(x: tirx.PrimExpr, y: tirx.PrimExpr, z: tirx.PrimExpr, rounding_mode=None) -> tirx.PrimExpr:
     """Compute an explicit fused x4 multiply-add.
 
     Accept three matching float16x4, bfloat16x4 or float32x4 operands, or
-    float32 scalar / float32x4 vector / float32 scalar. The result retains the
-    vector dtype; the scalar form is not broadcast in the IR. FP16 uses native
-    x4 RTZ FMA on MP31 and scalar fused FMA on MP22. BF16 uses two SDK x2 FMAs.
-    FP32 retains native packed RTZ on MP31 and scalar fused fmaf on MP22.
-    SDK rounding and special values are preserved without automatic contraction.
+    float32 scalar / float32x4 vector / float32 scalar. FP32 defaults to RN
+    and accepts rounding_mode='rn'/'rz'. FP16/BF16 keep their native SDK
+    rounding and must leave rounding_mode unset. Scalar operands remain
+    scalar in the IR; ordinary multiply/add expressions are not contracted.
     """
     args = [tirx.convert(arg) for arg in (x, y, z)]
     if not all(isinstance(arg, tirx.PrimExpr) for arg in args):
@@ -25,7 +49,9 @@ def fma4(x: tirx.PrimExpr, y: tirx.PrimExpr, z: tirx.PrimExpr) -> tirx.PrimExpr:
         ("float32", "float32x4", "float32"),
     ):
         raise ValueError(f"MUSA T.fma4 supports matching FP16/BF16/FP32 x4 VVV or FP32 SVS operands, got {signature}")
-    return tirx.call_intrin(args[1].dtype, tirx.op.Op.get("tl.musa.fma4"), *args)
+    return tirx.call_intrin(
+        args[1].dtype, tirx.op.Op.get("tl.musa.fma4"), *args, annotations=_fma_rounding(args[1].dtype, rounding_mode)
+    )
 
 
 _NON_FLOAT_TYPE_CODES = (DataTypeCode.INT, DataTypeCode.UINT, DataTypeCode.BOOL, DataTypeCode.HANDLE)
@@ -64,4 +90,4 @@ def clamp(dst: tirx.PrimExpr, min_val: tirx.PrimExpr, max_val: tirx.PrimExpr) ->
 
 
 
-__all__ = ["fma4", "clamp"]
+__all__ = ["fma2", "fma4", "clamp"]

@@ -1799,6 +1799,18 @@ bool CodeGenMUSA::PrintIEEEMath(const CallNode *op, std::ostream &os) {
   return true;
 }
 
+static bool PackedFmaRoundsTowardZero(const CallNode *op) {
+  auto rounding = op->annotations.Get("musa_fma_rounding_mode");
+  if (!rounding)
+    return false;
+  const auto *mode = rounding.value().as<StringImmNode>();
+  ICHECK(mode && (mode->value == "rn" || mode->value == "rz"))
+      << "MUSA packed FP32 FMA rounding mode must be rn or rz";
+  ICHECK(op->dtype.is_float() && op->dtype.bits() == 32)
+      << "MUSA packed rounding selection requires FP32";
+  return mode->value == "rz";
+}
+
 void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
   if (op->op.same_as(Op::Get("tl.musa.tce_commit_group")) ||
       op->op.same_as(Op::Get("tl.musa.tce_wait_group"))) {
@@ -2052,7 +2064,7 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
         << "MUSA fma4 requires matching FP16/BF16/FP32 x4 VVV or FP32 SVS "
            "operands";
     need_math_h_ = true;
-    os << "tl::fma4";
+    os << (PackedFmaRoundsTowardZero(op) ? "tl::fma4_rz" : "tl::fma4");
     if (vector.is_float16()) {
       enable_fp16_ = true;
       os << "<__half4>";
@@ -2092,7 +2104,7 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     else if (op->op.same_as(tl::mul2()))
       name = "mul2";
     else if (op->op.same_as(tl::fma2()))
-      name = "fma2";
+      name = PackedFmaRoundsTowardZero(op) ? "fma2_rz" : "fma2";
     else if (op->op.same_as(tl::max2()))
       name = "max2";
     else if (op->op.same_as(tl::min2()))

@@ -6,6 +6,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.language.math_intrinsics as common_math
+import tilelang.musa.language.math_intrinsics as musa_math
 import tilelang.testing
 from tilelang import tvm
 from tvm import tirx
@@ -109,7 +110,7 @@ def _assert_bits(actual, expected):
 def test_packed_common_frontend_and_ir():
     for name in _OPS:
         op = getattr(T, name)
-        assert op is getattr(common_math, name)
+        assert op is (musa_math.fma2 if name == "fma2" else getattr(common_math, name))
         for dtype in _DTYPES:
             a, b, c = [tirx.Var(label, dtype + "x2") for label in ("a", "b", "c")]
             call = _apply(name, a, b, c)
