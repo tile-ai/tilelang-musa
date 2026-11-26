@@ -144,13 +144,15 @@ bool UsePackedVectorStorage(DataType t) {
          (((t.is_float() && t.bits() == 32) || t.is_tfloat32()) &&
           (lanes == 6 || lanes == 8)) ||
          (t.is_float8() && (lanes == 2 || lanes == 4 || lanes == 8 ||
-                           lanes == 16 || lanes == 32)) ||
+                            lanes == 16 || lanes == 32)) ||
          ((t.is_int() || t.is_uint()) && t.bits() == 8 &&
           (lanes == 4 || lanes == 8 || lanes == 16 || lanes == 32)) ||
+         ((t.is_int() || t.is_uint()) && t.bits() == 16 &&
+          (lanes == 6 || lanes == 8)) ||
          ((t.is_int() || t.is_uint()) && t.bits() == 32 && lanes == 8) ||
          (t.is_int() && t.bits() == 32 && (lanes == 16 || lanes == 32)) ||
          (t.is_vector_bool() && (lanes == 6 || lanes == 8 || lanes == 12 ||
-                                lanes == 16 || lanes == 32));
+                                 lanes == 16 || lanes == 32));
 }
 
 // Wide predicates match byte-addressable scalar bool Buffer storage.

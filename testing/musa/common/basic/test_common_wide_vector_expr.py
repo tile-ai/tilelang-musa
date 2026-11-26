@@ -25,6 +25,24 @@ _TORCH_DTYPES = {"float8_e8m0fnu": torch.uint8}
 
 
 @tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["int16", "uint16"])
+def test_parallel_short_broadcast_bitwise_not(dtype):
+    mask = -1 if dtype == "int16" else 65535
+
+    @T.prim_func
+    def kernel(A: T.Tensor((4096,), dtype), B: T.Tensor((4096,), dtype)):
+        with T.Kernel(1, threads=512):
+            for i in T.Parallel(4096):
+                B[i] = T.bitwise_xor(A[i], T.cast(mask, dtype))
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1])
+    assert "tl::make_vector<" in compiled.get_kernel_source()
+    values = torch.arange(-2048, 2048, dtype=torch.int32).to(getattr(torch, dtype))
+    expected = torch.bitwise_not(values.to(torch.int32)).to(values.dtype)
+    torch.testing.assert_close(compiled(values.to("musa")).cpu(), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
 def test_parallel_uint8x16_bitwise_codegen_and_values():
     @T.prim_func
     def kernel(A: T.Tensor((4096,), T.uint8), B: T.Tensor((4096,), T.uint8), C: T.Tensor((4096,), T.uint8)):
