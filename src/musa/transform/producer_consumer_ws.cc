@@ -2092,8 +2092,11 @@ private:
     // by doing a dry replacement that populates extracted_consumer_init_.
     Stmt dummy_producer = rewritten_producer;
     const Stmt &dummy_consumer = rewritten_consumer;
-    Stmt dummy_ws = IfThenElse(LT(thread_iv_->var, consumer_extent),
-                               dummy_consumer, dummy_producer);
+    // Keep producers before consumers in the statement traversal. Shared
+    // memory lifetime analysis can then reuse staged inputs for the
+    // consumer epilogue after the final producer/consumer handshake.
+    Stmt dummy_ws = IfThenElse(GE(thread_iv_->var, consumer_extent),
+                               dummy_producer, dummy_consumer);
     dummy_ws =
         AttrStmt(ws_partition, attr::kWarpSpecializationScope, 0, dummy_ws);
     Optional<Stmt> replaced =
@@ -2179,8 +2182,8 @@ private:
                                    : SeqStmt(consumer_parts);
       Stmt scoped_producer = enriched_producer;
       const Stmt &scoped_consumer = enriched_consumer;
-      Stmt ws_body = IfThenElse(LT(thread_iv_->var, consumer_extent),
-                                scoped_consumer, scoped_producer);
+      Stmt ws_body = IfThenElse(GE(thread_iv_->var, consumer_extent),
+                                scoped_producer, scoped_consumer);
       ws_body =
           AttrStmt(ws_partition, attr::kWarpSpecializationScope, 0, ws_body);
       // Second pass: replace again with the enriched WS body.
@@ -2326,15 +2329,15 @@ private:
       if (!if_node || !if_node->else_case.defined()) {
         return false;
       }
-      const auto *lt = if_node->condition.as<LTNode>();
-      if (!lt) {
+      const auto *ge = if_node->condition.as<GENode>();
+      if (!ge) {
         return false;
       }
-      const auto *lhs = lt->a.as<VarNode>();
+      const auto *lhs = ge->a.as<VarNode>();
       if (!lhs || !ffi::GetRef<Var>(lhs).same_as(thread_var_)) {
         return false;
       }
-      if (!SameExpr(lt->b, consumer_extent_)) {
+      if (!SameExpr(ge->b, consumer_extent_)) {
         return false;
       }
       *branch = GetRef<IfThenElse>(if_node);
@@ -2401,8 +2404,8 @@ private:
                                  const Array<Stmt> &consumer_postlude) const {
       auto *branch_ptr = const_cast<IfThenElse &>(branch).CopyOnWrite();
       ICHECK(branch_ptr->else_case.defined());
-      branch_ptr->then_case =
-          AppendToStmt(branch_ptr->then_case, consumer_postlude);
+      branch_ptr->else_case =
+          AppendToStmt(branch_ptr->else_case.value(), consumer_postlude);
       if (container.same_as(branch)) {
         return branch;
       }

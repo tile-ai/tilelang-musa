@@ -9,6 +9,34 @@ from tilelang import tvm
 from tvm import tirx
 
 
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_ws_epilogue_reuses_staged_shared_memory(dtype):
+    @T.prim_func
+    def kernel(A: T.Tensor((128, 256), dtype), B: T.Tensor((256, 256), dtype), C: T.Tensor((128, 256), dtype)):
+        with T.Kernel(1, threads=256):
+            A_shared = T.alloc_shared((128, 64), dtype)
+            B_shared = T.alloc_shared((256, 64), dtype)
+            C_shared = T.alloc_shared((128, 256), dtype)
+            C_local = T.alloc_fragment((128, 256), T.float32)
+            T.clear(C_local)
+            for k in T.Pipelined(4, num_stages=3):
+                T.copy(A[:, k * 64 : (k + 1) * 64], A_shared)
+                T.copy(B[:, k * 64 : (k + 1) * 64], B_shared)
+                T.gemm(A_shared, B_shared, C_local, transpose_B=True)
+            T.copy(C_local, C_shared)
+            T.copy(C_shared, C, prefer_instruction="sync")
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[2])
+    source = compiled.get_kernel_source()
+    assert "__launch_bounds__(384" in source
+    assert "tl::tme_load" in source
+    a = torch.randn((128, 256), dtype=getattr(torch, dtype), device="musa") * 0.1
+    b = torch.randn((256, 256), dtype=a.dtype, device="musa") * 0.1
+    expected = (a.float() @ b.float().T).to(a.dtype)
+    torch.testing.assert_close(compiled(a, b), expected, atol=2e-2, rtol=2e-2)
+
+
 @T.prim_func
 def _warp_specialized_copy(
     src: T.Tensor((4, 128), T.float32),
@@ -591,7 +619,7 @@ def test_ws_preloop_scalar_bind_remains_shared():
     bind = source.index("int start =")
     first_load = source.index("tl::tme_load(")
     operand = source.index("K_in_desc", first_load)
-    branch = source.index("if (((int)threadIdx.x) < 128)")
+    branch = source.index("if (128 <= ((int)threadIdx.x))")
     assert bind < operand < branch
 
 
@@ -622,10 +650,9 @@ def test_ws_grouped_gemm_shared_prelude_local_variables():
         pass_configs={"tl.disable_warp_specialized": False},
     )
     source = kernel.get_kernel_source()
-    # Current MUSA WS emits the 256-thread consumer branch first, followed
-    # by its 128-thread producer branch (develop printed the opposite order).
+    # Producer-first traversal preserves input-to-epilogue shared reuse.
     assert "__launch_bounds__(384, 1)" in source
-    branch = source.index("(int)threadIdx.x) < 256")
+    branch = source.index("if (256 <= ((int)threadIdx.x))")
     loop = source.index("for (int i = 0; i < 2; ++i)")
     start = source.index("int m_start =")
     rows = source.index("int actual_rows =")
