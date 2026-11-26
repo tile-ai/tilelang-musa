@@ -24,6 +24,7 @@ __all__ = ["copy", "async_copy", "tma_copy"]
 CachePolicy = Literal["cache_none", "cache_once", "cache_normal", "cache_persist"]
 LsuInnerCachePolicy = Literal["cache_none", "cache_once", "cache_normal", "cache_persist", "no_override", "last_use"]
 _CACHE_POLICY_IDS = {"cache_none": 0, "cache_once": 1, "cache_normal": 2, "cache_persist": 3}
+_EVICTION_POLICY_IDS = {"evict_normal": 0, "evict_first": 1, "evict_last": 2}
 
 
 def _check_copy_tile_extents(src: BufferLikeType, dst: BufferLikeType) -> None:
@@ -132,6 +133,7 @@ def copy(
     force_async_copy: bool = False,
     prefer_instruction: str | None = None,
     src_robust_desc: tirx.PrimExpr | None = None,
+    eviction_policy: Literal["evict_normal", "evict_first", "evict_last"] | int | None = None,
     inner_cache_policy: LsuInnerCachePolicy | int | None = None,
     outer_cache_policy: CachePolicy | int | None = None,
     chrnt: str | int | None = None,
@@ -160,6 +162,10 @@ def copy(
     hints and require a TME copy. Omitted policies use ``cache_normal``.
     Annotation values take precedence over the corresponding keywords.
 
+    ``eviction_policy`` accepts the legacy TME cache hint. It is applied only
+    when a copy selects TME, and does not force TME selection. It cannot be
+    combined with explicit inner/outer policies or LSU hints.
+
     Supplying ``chrnt``, ``l2`` or ``is_volatile`` (even False), selecting
     inner ``no_override``/``last_use``, or setting annotation
     ``lsu_cache_hint=True`` selects synchronous MP31 LSU loads instead.
@@ -168,6 +174,16 @@ def copy(
     LSU hints cannot be combined with TME, cp_async or robust descriptors.
     """
 
+    annotations = dict(annotations) if annotations is not None else {}
+    if "eviction_policy" not in annotations and eviction_policy is not None:
+        annotations["eviction_policy"] = eviction_policy
+    if "eviction_policy" in annotations:
+        annotations["eviction_policy"] = _normalize_policy(annotations["eviction_policy"], "eviction_policy", _EVICTION_POLICY_IDS)
+        if any(hint is not None for hint in (inner_cache_policy, outer_cache_policy, chrnt, l2, is_volatile)) or any(
+            key in annotations
+            for key in ("inner_cache_policy", "outer_cache_policy", "lsu_cache_hint", "lsu_chrnt", "lsu_l2", "lsu_volatile")
+        ):
+            raise ValueError("eviction_policy cannot be combined with inner/outer cache policies or LSU hints")
     if force_async_copy:
         if prefer_instruction not in (None, "cp_async") or any(
             hint is not None for hint in (inner_cache_policy, outer_cache_policy, chrnt, l2, is_volatile)

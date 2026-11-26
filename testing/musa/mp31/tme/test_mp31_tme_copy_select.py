@@ -8,6 +8,27 @@ from tilelang import tvm
 
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("eviction,encoding", [("evict_normal", 2), ("evict_first", 1), ("evict_last", 3)])
+def test_copy_legacy_eviction_policy_maps_to_tme_cache(eviction, encoding):
+    @T.prim_func
+    def kernel(A: T.Tensor((128, 32), T.float32), B: T.Tensor((128, 32), T.float32)):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared((128, 32), T.float32)
+            T.copy(A, shared, prefer_instruction="tma", eviction_policy=eviction)
+            T.copy(shared, B, prefer_instruction="sync")
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1])
+    source = compiled.get_kernel_source()
+    if encoding == 2:
+        assert "tl::tme_load(" in source
+    else:
+        policy = "CACHE_ONCE" if encoding == 1 else "CACHE_PERSIST"
+        assert f"tl::tme_load<tl::CacheHint::{policy}, tl::CacheHint::{policy}>" in source
+    values = torch.randn((128, 32), dtype=torch.float32, device="musa")
+    torch.testing.assert_close(compiled(values), values, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
 @pytest.mark.parametrize("per_warp", [False, True])
 def test_explicit_tme_leader_scope_contract(per_warp):
     rows = 32 if per_warp else 256

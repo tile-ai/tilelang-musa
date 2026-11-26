@@ -127,6 +127,13 @@ int GetTmeCachePolicy(const CopyNode &op, const char *key) {
         << key << " must be an integer cache policy in [0, 3]";
     return static_cast<int>(policy->value);
   }
+  if (auto value = op.annotations.Get("eviction_policy")) {
+    const auto *policy = value->as<IntImmNode>();
+    ICHECK(policy && policy->value >= 0 && policy->value <= 2)
+        << "eviction_policy must be an integer in [0, 2]";
+    constexpr int policies[] = {2, 1, 3};
+    return policies[policy->value];
+  }
   return 2; // __musa::CACHE_NORMAL
 }
 
