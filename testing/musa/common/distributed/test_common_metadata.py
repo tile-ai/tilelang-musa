@@ -1,4 +1,4 @@
-"""MUSA Cython metadata initialization and explicit volatile signal waits."""
+"""MUSA Cython metadata initialization and explicit signal waits."""
 
 import gc
 import os
@@ -196,3 +196,51 @@ _metadata_worker(int(sys.argv[1]), sys.argv[2])
             if worker.poll() is None:
                 worker.kill()
             worker.communicate()
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["int32", "uint32", "int64", "uint64"])
+def test_remote_integer_signals_same_rank(dtype):
+    @T.prim_func
+    def program(signals: T.Tensor((4,), dtype), output: T.Tensor((2,), dtype)):
+        with T.Kernel(1, threads=32):
+            if T.get_thread_binding() == 0:
+                T.remote_store(T.address_of(signals[1]), T.cast(37, dtype), 0)
+                T.remote_add(T.address_of(signals[1]), T.cast(5, dtype), 0)
+                T.fence_sys_noflush()
+                T.wait_eq(signals[1], T.cast(42, dtype))
+                output[0] = signals[1]
+                T.remote_add(T.address_of(signals[2]), T.cast(7, dtype), 0)
+                output[1] = signals[2]
+
+    compiled = tilelang.compile(program, target="musa", execution_backend="cython")
+    with get_allocator(4096, is_distributed=False) as arena:
+        signals = tensor((4,), getattr(torch, dtype), allocator=arena)
+        signals.fill_(11)
+        output = torch.zeros(2, dtype=getattr(torch, dtype), device="musa")
+        with pytest.raises(RuntimeError, match="initialize"):
+            compiled(signals, output)
+        compiled.initialize(arena)
+        compiled(signals, output)
+        torch.musa.synchronize()
+        assert output.cpu().tolist() == [42, 18]
+        assert signals.cpu().tolist() == [11, 42, 18, 11]
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("initial,expected", [(0, 0), (9, 7), (0x80000000, 0x7fffffff), (0xffffffff, 0xffffffff)])
+def test_wait_ge_unsigned_signal(initial, expected):
+    @T.prim_func
+    def program(signal: T.Tensor((1,), T.uint32), output: T.Tensor((32,), T.int32)):
+        with T.Kernel(1, threads=32):
+            T.wait_ge(T.address_of(signal[0]), T.uint32(expected))
+            output[T.get_thread_binding()] = 7
+
+    compiled = tilelang.compile(program, target="musa", execution_backend="cython")
+    signal = torch.full((1,), initial, dtype=torch.uint32, device="musa")
+    output = torch.zeros(32, dtype=torch.int32, device="musa")
+    with get_allocator(1024, is_distributed=False) as arena:
+        compiled.initialize(arena)
+        compiled(signal, output)
+        torch.musa.synchronize()
+        assert output.cpu().tolist() == [7] * 32

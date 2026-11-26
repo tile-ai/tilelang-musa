@@ -70,7 +70,10 @@ class MUSACythonKernelAdapter(CythonKernelAdapter):
 
     def _convert_torch_func(self):
         forward = super()._convert_torch_func()
-        requires_metadata = "tl::get_rank(" in self.get_kernel_source(kernel_only=True)
+        source = self.get_kernel_source(kernel_only=True)
+        requires_metadata = any(name in source for name in (
+            "tl::get_rank(", "tl::remote_ptr(", "tl::remote_store(", "tl::remote_add(",
+        ))
 
         def call(*args, stream=-1, skip_tensor_validation=False):
             device = next((value.device for value in args if isinstance(value, torch.Tensor)), None)

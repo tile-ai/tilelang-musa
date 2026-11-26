@@ -5,7 +5,7 @@ from tvm import tirx
 from tilelang._typing import BufferLikeTypeTuple
 from tilelang.utils.language import retrieve_ptr
 
-__all__ = ["ldg128_peer", "stg128_peer", "peer_warp_reduce128", "peer_release_fence", "get_rank", "wait_eq"]
+__all__ = ["ldg128_peer", "stg128_peer", "peer_warp_reduce128", "peer_release_fence", "get_rank", "wait_eq", "fence_sys_noflush", "wait_ge", "remote_store", "remote_add"]
 
 
 def get_rank():
@@ -14,7 +14,10 @@ def get_rank():
 
 
 def wait_eq(value, expected):
-    """Poll a volatile global signal until it equals the expected value.
+    """Poll a global signal until it equals the expected value.
+
+    32-bit integer signals use system-scope atomic polling. Other types
+    retain volatile polling.
 
     This is an explicit protocol primitive, not a grid barrier or an implicit
     acquire operation. The caller supplies publication, ordering and forward
@@ -83,3 +86,27 @@ def peer_release_fence():
     supplies the store/signal/poll protocol; this does not signal a peer.
     """
     return tirx.call_intrin("void", tirx.op.Op.get("tl.musa.peer_release_fence"))
+
+
+def fence_sys_noflush():
+    """Publish MUSA system-scope writes without a cache flush."""
+    return tirx.call_extern("void", "tl::fence_sys_noflush")
+
+
+def wait_ge(ptr, expected):
+    """Poll a global 32-bit counter until its unsigned value is >= expected."""
+    return tirx.call_extern("void", "tl::wait_ge", ptr, expected)
+
+
+def remote_store(local_ptr, value, dst_rank):
+    """Atomically store an integer into a peer's symmetric allocation.
+
+    local_ptr specifies the same offset in this rank's allocation. Metadata
+    must be initialized; callers supply publication and forward progress.
+    """
+    return tirx.call_extern("void", "tl::remote_store", local_ptr, value, dst_rank)
+
+
+def remote_add(local_ptr, value, dst_rank):
+    """Atomically add to a peer-relative 32- or 64-bit integer."""
+    return tirx.call_extern("void", "tl::remote_add", local_ptr, value, dst_rank)
