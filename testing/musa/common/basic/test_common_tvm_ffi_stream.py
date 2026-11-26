@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import textwrap
 
 import pytest
 import torch
@@ -166,3 +167,118 @@ print('CACHE_OK')
         )
         assert result.returncode == 0, result.stdout + result.stderr
         assert "CACHE_OK" in result.stdout
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("import_order", ["tilelang_first", "torch_first"])
+def test_torch_import_stream(import_order, tmp_path):
+    # Each order needs a fresh interpreter: FFI caches the Torch exchange API.
+    script = tmp_path / "check_stream.py"
+    script.write_text(
+        textwrap.dedent(
+            r'''
+            import json
+            import sys
+
+            if sys.argv[1] == "tilelang_first":
+                import tilelang
+                import torch
+                import torch_musa
+            else:
+                import torch
+                import torch_musa
+                import tilelang
+
+            import tilelang.language as T
+            import tvm_ffi
+            import tvm_ffi.cpp
+
+            mod = tvm_ffi.cpp.load_inline(
+                name="tilelang_torch_import_stream",
+                cpp_sources=r"""
+                    #include <tvm/ffi/container/tensor.h>
+                    #include <tvm/ffi/extra/c_env_api.h>
+                    #include <cstdint>
+
+                    int64_t stream_entry(tvm::ffi::TensorView tensor) {
+                      auto dev = tensor.device();
+                      return reinterpret_cast<int64_t>(
+                          TVMFFIEnvGetStream(dev.device_type, dev.device_id));
+                    }
+                """,
+                functions=["stream_entry"],
+            )
+
+            device_id = torch.musa.current_device()
+            device = tvm_ffi.device("ext_dev", device_id)
+            x = torch.zeros(256, device="musa")
+            streams = [torch.musa.Stream(), torch.musa.Stream(), torch.musa.default_stream()]
+            for stream in streams:
+                with torch.musa.stream(stream):
+                    expected = int(stream.musa_stream)
+                    before = tvm_ffi.get_raw_stream(device)
+                    assert mod.stream_entry(x) == expected, "automatic Torch stream"
+                    assert tvm_ffi.get_raw_stream(device) == before
+                    with tvm_ffi.use_raw_stream(device, expected):
+                        assert mod.stream_entry(x) == expected, "raw stream + Torch Tensor"
+                        assert mod.stream_entry(tvm_ffi.from_dlpack(x)) == expected
+                    assert tvm_ffi.get_raw_stream(device) == before
+                    with tvm_ffi.use_torch_musa_stream():
+                        assert tvm_ffi.get_raw_stream(device) == expected
+
+            @tilelang.jit(target="musa", execution_backend="tvm_ffi")
+            def add_one(A, B):
+                N = T.const("N")
+                A: T.Tensor[[N], "float32"]
+                B: T.Tensor[[N], "float32"]
+                with T.Kernel(T.ceildiv(N, 128), threads=128) as block:
+                    for i in T.Parallel(128):
+                        B[block * 128 + i] = A[block * 128 + i] + 1
+
+            kernel = add_one.compile(N=256)
+            # Preallocate so the test does not require graph-aware Torch allocation.
+            output = torch.empty_like(x)
+            torch.musa.synchronize()
+            # Explicit stream differs from Torch's current stream.
+            kernel(x, output, stream=int(streams[0].musa_stream))
+            torch.musa.synchronize()
+            torch.testing.assert_close(output, x + 1)
+
+            with torch.musa.stream(streams[1]):
+                for _ in range(3):
+                    kernel(x, output)
+                torch.musa.synchronize()
+                graph = torch.musa.MUSAGraph()
+                with torch.musa.graph(graph, stream=streams[1]):
+                    kernel(x, output)
+                for value in (2, 7):
+                    x.fill_(value)
+                    graph.replay()
+                    torch.musa.synchronize()
+                    torch.testing.assert_close(output, torch.full_like(x, value + 1))
+
+            print(json.dumps({
+                "import_order": sys.argv[1],
+                "python": sys.executable,
+                "torch": torch.__version__,
+                "tilelang": tilelang.__version__,
+                "tilelang_path": tilelang.__file__,
+                "tilelang_library": tilelang._LIB_PATH,
+                "ffi_path": tvm_ffi.__file__,
+                "ffi_library": tvm_ffi.LIB._name,
+                "torch_dlpack_addon": getattr(
+                    getattr(tvm_ffi._optional_torch_c_dlpack, "_LIB", None), "_name", None
+                ),
+                "stream_checks": len(streams),
+                "graph_replays": 2,
+            }), flush=True)
+            '''
+        )
+    )
+    env = os.environ.copy()
+    # Reproduce late registration even when Torch's plugin autoload is enabled by default.
+    env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    env["TVM_FFI_DISABLE_TORCH_C_DLPACK"] = "0"
+    env["TVM_FFI_SKIP_DLPACK_C_EXCHANGE_API"] = "0"
+    env.setdefault("TVM_FFI_CACHE_DIR", str(tmp_path / "ffi-cache"))
+    subprocess.run([sys.executable, str(script), import_order], env=env, check=True, timeout=300)

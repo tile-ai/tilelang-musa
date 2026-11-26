@@ -134,6 +134,14 @@ def _disable_tvm_ffi_torch_c_dlpack(torch_module):
 def _lazy_load_lib():
     import torch  # preload torch to avoid dlopen errors
 
+    # Register MUSA before TVM/FFI snapshots Torch's DLPack and stream support.
+    # Torch backend autoload can be disabled, so importing torch is insufficient.
+    try:
+        import torch_musa  # noqa: F401
+    except ModuleNotFoundError as exc:
+        if exc.name != "torch_musa":
+            raise
+
     _disable_tvm_ffi_torch_c_dlpack(torch)
 
     if sys.platform.startswith("win32"):
