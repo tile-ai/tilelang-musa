@@ -131,6 +131,21 @@ def mixed_exp2(x, out_dtype):
 
 
 
+def fp8_to_fp16(packed, src_format="e4m3"):
+    """Unpack four FP8 bytes from uint32 into FP16 with native MP31 BST4.
+
+    ``src_format`` is "e4m3" or "e5m2". The least significant byte produces
+    lane zero. This explicit packed API complements normal typed casts.
+    """
+    if src_format not in ("e4m3", "e5m2"):
+        raise ValueError("FP8 format must be e4m3 or e5m2")
+    packed = _mixed_value(packed)
+    if str(packed.dtype) != "uint32":
+        raise ValueError("FP8 BST4 input must be uint32")
+    return tirx.call_intrin("float16x4", tirx.op.Op.get("tl.musa.fp8_to_fp16"),
+                           packed, 1 if src_format == "e4m3" else 2)
+
+
 _NON_FLOAT_TYPE_CODES = (DataTypeCode.INT, DataTypeCode.UINT, DataTypeCode.BOOL, DataTypeCode.HANDLE)
 
 
@@ -167,4 +182,4 @@ def clamp(dst: tirx.PrimExpr, min_val: tirx.PrimExpr, max_val: tirx.PrimExpr) ->
 
 
 
-__all__ = ["fma2", "fma4", "mixed_mul", "mixed_exp2", "clamp"]
+__all__ = ["fma2", "fma4", "mixed_mul", "mixed_exp2", "fp8_to_fp16", "clamp"]

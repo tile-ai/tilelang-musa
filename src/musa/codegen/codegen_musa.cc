@@ -526,6 +526,10 @@ std::string CodeGenMUSA::Finish() {
   musa_declare_vector_type_extensions(decl_stream, enable_fp16_, enable_bf16_,
                                       enable_fp8_, enable_fp4_);
 
+  if (need_mp31_cvt_h_) {
+    decl_stream << "#include <tl_templates/musa/mp31/cvt.h>\n";
+  }
+
   if (need_mp31_mixed_math_h_) {
     decl_stream << "#include <tl_templates/musa/mp31/mixed_math.h>\n";
   }
@@ -1870,6 +1874,19 @@ static bool PackedFmaRoundsTowardZero(const CallNode *op) {
 }
 
 void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
+  if (op->op.same_as(Op::Get("tl.musa.fp8_to_fp16"))) {
+    ICHECK_EQ(op->args.size(), 2U);
+    ICHECK(op->dtype == DataType::Float(16, 4));
+    ICHECK(op->args[0].dtype() == DataType::UInt(32));
+    const auto *format = op->args[1].as<IntImmNode>();
+    ICHECK(format && (format->value == 1 || format->value == 2));
+    need_mp31_cvt_h_ = true;
+    os << "tl::fp8_to_fp16<" << format->value << ", ";
+    PrintType(op->dtype, os);
+    os << ">(" << PrintExpr(op->args[0]) << ")";
+    return;
+  }
+
   if (op->op.same_as(Op::Get("tl.musa.mixed_mul")) ||
       op->op.same_as(Op::Get("tl.musa.mixed_exp2"))) {
     PrintCallExtern(GetType(ffi::GetRef<PrimExpr>(op)),

@@ -328,3 +328,33 @@ def test_mixed_vectorized_scalar_calls(kernel):
     c, h = kernel(a, b)
     torch.testing.assert_close(c.cpu(), (a.cpu().double() * b.cpu().double()).bfloat16(), atol=0, rtol=0)
     torch.testing.assert_close(h.cpu(), torch.exp2(b.cpu().double()).half(), atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("src_format", ["e4m3", "e5m2"])
+def test_packed_fp8_to_fp16(src_format):
+    @T.prim_func
+    def kernel(Packed: T.Tensor((64,), T.uint32), Out: T.Tensor((256,), T.float16)):
+        with T.Kernel(1, threads=64):
+            tx = T.get_thread_binding()
+            Out[tx * 4 : tx * 4 + 4] = T.fp8_to_fp16(Packed[tx], src_format)
+
+    compiled = _compile(kernel, out_idx=(1,))
+    source = compiled.get_kernel_source()
+    assert f"tl::fp8_to_fp16<{1 if src_format == 'e4m3' else 2}," in source
+    # Cover every encoding, permuting the bytes so lane order is observable.
+    raw = torch.arange(256, dtype=torch.int64).reshape(64, 4)[:, [2, 0, 3, 1]]
+    packed = sum(raw[:, i] << (8 * i) for i in range(4)).to(torch.uint32)
+    fp8_dtype = torch.float8_e4m3fn if src_format == "e4m3" else torch.float8_e5m2
+    expected = raw.flatten().to(torch.uint8).view(fp8_dtype).half()
+    actual = compiled(packed.to("musa")).cpu()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    finite = ~torch.isnan(expected)
+    torch.testing.assert_close(actual[finite].view(torch.int16), expected[finite].view(torch.int16), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype,src_format", [("int32", "e4m3"), ("uint16", "e5m2"), ("uint32x2", "e4m3"), ("uint32", "e8m0")])
+def test_packed_fp8_input_validation(dtype, src_format):
+    with pytest.raises(ValueError):
+        T.fp8_to_fp16(tirx.Var("packed", dtype), src_format)

@@ -240,3 +240,7 @@ TVM_REGISTER_OP("tl.musa.mixed_exp2")
     .set_num_inputs(1)
     .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kPure))
     .set_attr<TVectorizable>("TVectorizable", true);
+
+TVM_REGISTER_OP("tl.musa.fp8_to_fp16")
+    .set_num_inputs(2)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kPure));
