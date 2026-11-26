@@ -379,6 +379,10 @@ CodeGenMUSA::CodeGenMUSA() { restrict_keyword_ = "__restrict__"; }
 void CodeGenMUSA::Init(bool output_ssa) { CodeGenC::Init(output_ssa); }
 
 void CodeGenMUSA::VisitStmt_(const BindNode *op) {
+  if (const auto *value = op->value.as<FloatImmNode>()) {
+    if (op->var.dtype() == DataType::Float(32) && value->value == 1.0)
+      unit_float_vars_.insert(op->var.get());
+  }
   if (!op->var.dtype().is_handle() || !op->value.as<VarNode>()) {
     CodeGenC::VisitStmt_(op);
     return;
@@ -398,6 +402,7 @@ void CodeGenMUSA::VisitStmt_(const BindNode *op) {
 void CodeGenMUSA::PrintFunctionSignature(const ffi::String &function_name,
                                          const PrimFunc &func,
                                          std::ostream &os) {
+  unit_float_vars_.clear();
   value_local_buffers_ = FindValueLocalBuffers(func->body);
   need_value_vector_h_ |= !value_local_buffers_.empty();
   // Pools are allocated per device function, not per generated source module.
@@ -1169,6 +1174,26 @@ void CodeGenMUSA::PrintVecBinaryOp(const std::string &op, DataType t,
   // Consume existing expressions only: no vectorization policy, min/max
   // substitution, or multiply-add contraction is introduced here.
   const int lanes = t.lanes();
+  if (op == "/" && t.is_float() && t.bits() == 32 &&
+      (lanes == 2 || lanes == 4)) {
+    const auto *broadcast = lhs.as<BroadcastNode>();
+    const auto *one = broadcast ? broadcast->value.as<FloatImmNode>() : nullptr;
+    const auto *var = broadcast ? broadcast->value.as<VarNode>() : nullptr;
+    if ((one && one->value == 1.0) ||
+        (var && unit_float_vars_.count(var))) {
+      // Expressions keep their SDK aggregate ABI. Bridge by value so MTCC
+      // sees a native vector reciprocal without scalar lane extraction.
+      need_value_vector_h_ = true;
+      std::ostringstream sdk_type;
+      PrintType(t, sdk_type);
+      const std::string native = "tl::local_vector<float, " +
+                                 std::to_string(lanes) + ">";
+      os << "tl::bit_cast<" << sdk_type.str() << ">(tl::bit_cast<" << native
+         << ">(" << PrintExpr(lhs) << ") / tl::bit_cast<" << native << "> ("
+         << PrintExpr(rhs) << "))";
+      return;
+    }
+  }
   const bool lowp = t.is_float16() || t.is_bfloat16();
   if ((lanes == 2 || lanes == 4 || lanes == 6 || lanes == 8 ||
        (lowp && (lanes == 12 || lanes == 16))) &&
@@ -1965,7 +1990,11 @@ bool CodeGenMUSA::PrintIEEEMath(const CallNode *op, std::ostream &os) {
   std::string name;
   size_t operands = 2;
   bool implicit_rn = false;
-  if (op->op.same_as(tl::ieee_add()))
+  if (op->op.same_as(Op::Get("tl.musa.ieee_frcp_rn"))) {
+    name = "ieee_frcp";
+    operands = 1;
+    implicit_rn = true;
+  } else if (op->op.same_as(tl::ieee_add()))
     name = "ieee_add";
   else if (op->op.same_as(tl::ieee_sub()))
     name = "ieee_sub";

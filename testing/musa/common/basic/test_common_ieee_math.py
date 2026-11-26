@@ -2,6 +2,8 @@
 
 from itertools import product
 
+import re
+
 import pytest
 import torch
 
@@ -100,7 +102,6 @@ __device__ __forceinline__ {c_type} ieee_sdk_reference({c_type} x, {c_type} y, {
 
 def _kernel(name, dtype, mode, width):
     n = 64 * width
-    vector_dtype = dtype if width == 1 else f"{dtype}x{width}"
     prelude = _oracle_source(name, dtype, mode)
 
     @T.prim_func
@@ -112,7 +113,11 @@ def _kernel(name, dtype, mode, width):
             tx = T.get_thread_binding()
             index = tx if width == 1 else T.Ramp(tx * width, 1, width)
             D[index] = _apply(name, A[index], B[index], C[index], mode)
-            E[index] = T.call_extern(vector_dtype, "ieee_sdk_reference", A[index], B[index], C[index])
+            # The imported oracle has a scalar ABI; keep it independent of
+            # the explicitly vector-valued candidate above.
+            for lane in T.unroll(width):
+                item = tx * width + lane
+                E[item] = T.call_extern(dtype, "ieee_sdk_reference", A[item], B[item], C[item])
 
     return kernel
 
@@ -233,3 +238,126 @@ def test_ieee_math_parallel_loop(dtype):
     actual = compiled(a.to("musa"), b.to("musa"))
     torch.musa.synchronize()
     _assert_bits(actual, expected)
+
+
+RECIPROCAL_CONFIGS = {"tl.enable_musa_burst": True}
+
+
+@tilelang.jit(target="musa", pass_configs=RECIPROCAL_CONFIGS)
+def reciprocal(A, lanes: int, out_dtype: str, silu: bool, numerator: float = 1.0):
+    A: T.Tensor((32, lanes), T.float32)
+    Out = T.empty((32, lanes), out_dtype)
+    with T.Kernel(1, threads=32):
+        tx = T.get_thread_binding()
+        values = T.alloc_local((lanes,), T.float32)
+        den = T.alloc_local((lanes,), T.float32)
+        for i in T.vectorized(lanes):
+            values[i] = A[tx, i]
+        if silu:
+            for i in T.vectorized(lanes):
+                den[i] = T.exp2(values[i] * T.float32(-1.4426950408889634))
+            for i in T.vectorized(lanes):
+                den[i] = den[i] + T.float32(1)
+        else:
+            for i in T.vectorized(lanes):
+                den[i] = values[i]
+        for i in T.vectorized(lanes):
+            den[i] = T.float32(numerator) / den[i]
+        if silu:
+            for i in T.vectorized(lanes):
+                values[i] = values[i] * den[i]
+            for i in T.vectorized(lanes):
+                Out[tx, i] = T.Cast(out_dtype, values[i])
+        else:
+            for i in T.vectorized(lanes):
+                Out[tx, i] = T.Cast(out_dtype, den[i])
+    return Out
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("lanes", [2, 4])
+@pytest.mark.parametrize("out_dtype", ["float32", "bfloat16"])
+@pytest.mark.parametrize("silu", [False, True])
+def test_native_vector_reciprocal(lanes, out_dtype, silu):
+    kernel = reciprocal.compile(lanes=lanes, out_dtype=out_dtype, silu=silu)
+    source = kernel.get_kernel_source()
+    # The regression was a vector expression split back into lane divisions.
+    assert re.search(r"\([^;\n]+ / [^;\n]+\)", source), source
+    if silu:
+        assert f"tl::vec_exp2_f{lanes}(" in source
+    values = torch.linspace(-6, 6, 32 * lanes) if silu else torch.linspace(0.25, 8, 32 * lanes)
+    inp = values.reshape(32, lanes).to("musa")
+    expected = torch.nn.functional.silu(inp) if silu else torch.reciprocal(inp)
+    expected = expected.to(getattr(torch, out_dtype))
+    tolerance = 0.02 if out_dtype == "bfloat16" else 2e-6
+    torch.testing.assert_close(kernel(inp), expected, rtol=tolerance, atol=tolerance)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("lanes", [2, 4])
+def test_other_uniform_numerator_keeps_existing_lowering(lanes):
+    kernel = reciprocal.compile(lanes=lanes, out_dtype="float32", silu=False, numerator=2.0)
+    assert not re.search(r"\([^;\n]+ / [^;\n]+\)", kernel.get_kernel_source())
+    inp = torch.linspace(0.25, 8, 32 * lanes, device="musa").reshape(32, lanes)
+    torch.testing.assert_close(kernel(inp), 2.0 / inp, rtol=2e-6, atol=2e-6)
+
+
+@tilelang.jit(
+    target="musa",
+    pass_configs={**RECIPROCAL_CONFIGS, tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False},
+)
+def ieee_reciprocal(A, rounding: str, unroll: bool):
+    A: T.Tensor((32, 4), T.float32)
+    Out = T.empty((32, 4), T.float32)
+    Ref = T.empty((32, 4), T.float32)
+    reference_source = f"""
+__device__ __noinline__ float scalar_reciprocal_reference(float x) {{
+  return __frcp_{rounding}(x);
+}}
+"""
+    with T.Kernel(1, threads=32):
+        T.import_source(reference_source)
+        tx = T.get_thread_binding()
+        values = T.alloc_local((4,), T.float32)
+        for i in T.vectorized(4):
+            values[i] = A[tx, i]
+        if unroll:
+            for i in T.unroll(4):
+                values[i] = T.ieee_frcp(values[i], rounding)
+        else:
+            for i in T.vectorized(4):
+                values[i] = T.ieee_frcp(values[i], rounding)
+        for i in T.vectorized(4):
+            Out[tx, i] = values[i]
+        for i in T.unroll(4):
+            Ref[tx, i] = T.call_extern(T.float32, "scalar_reciprocal_reference", A[tx, i])
+    return Out, Ref
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("rounding, slp_vf", [("rn", None), ("rn", 4), ("rz", None), ("ru", None), ("rd", None)])
+@pytest.mark.parametrize("unroll", [False, True])
+def test_ieee_reciprocal_keeps_rounding(rounding, slp_vf, unroll):
+    # Burst formation remains an explicit compiler choice. Exercise the RN
+    # vectorization opportunity without enabling it for other kernels.
+    compile_flags = [] if slp_vf is None else [f"-mllvm -slp-max-vf={slp_vf}"]
+    kernel = tilelang.compile(
+        ieee_reciprocal.get_tir(rounding=rounding, unroll=unroll),
+        target="musa",
+        pass_configs=ieee_reciprocal.pass_configs,
+        compile_flags=compile_flags,
+    )
+    source = kernel.get_kernel_source()
+    assert f"__frcp_{rounding}(" in source
+    if rounding == "rn" and not unroll:
+        # RN lane calls must consume a packed input instead of scalarizing the
+        # surrounding loop and its casts. The scalar MUSA API stays explicit.
+        assert "tl::ieee_frcp_rn(" in source and ".x" in source, source
+    # Keep the scalar reference out of line so the tested SLP configuration
+    # cannot vectorize it together with the candidate calls.
+    # Compare with the same scalar MUSA API, including signed zero, extremes,
+    # and subnormals. This does not assume hardware RCP is perfectly rounded.
+    patterns = [0, -2147483648, 1, -2147483647, 1065353216, -1082130432, 1077936128, 2139095039, 2139095040, -8388608]
+    bits = torch.tensor((patterns * 13)[:128], dtype=torch.int32).reshape(32, 4)
+    actual, expected = kernel(bits.view(torch.float32).to("musa"))
+    torch.testing.assert_close(actual.cpu().view(torch.int32), expected.cpu().view(torch.int32), rtol=0, atol=0)

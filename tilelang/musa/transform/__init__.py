@@ -121,3 +121,8 @@ def PrepareLSUCacheHint():
 def LowerLSUCacheHint():
     """Restore hinted scalar/vector accesses after vectorization."""
     return _ffi_api.LowerLSUCacheHint()
+
+
+def LowerIEEEReciprocal():
+    """Keep explicit FP32 RN reciprocals vectorizable without changing rounding."""
+    return _ffi_api.LowerIEEEReciprocal()

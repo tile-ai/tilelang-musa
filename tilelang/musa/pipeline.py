@@ -71,6 +71,7 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.Simplify()(mod)
 
     mod = ResolveLegacySQMMALayouts(mod)
+    mod = tilelang.musa.transform.LowerIEEEReciprocal()(mod)
     mod = tilelang.musa.transform.PrepareWmmaLayouts()(mod)
     mod = tilelang.transform.LayoutInference()(mod)
     mod = tilelang.transform.ReducerPlanAndMaterialize()(mod)

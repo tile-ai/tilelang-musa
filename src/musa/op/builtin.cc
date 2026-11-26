@@ -266,3 +266,8 @@ TVM_REGISTER_OP("tl.musa.multirank_sync")
     .set_num_inputs(4)
     .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque))
     .set_attr<TGlobalSymbol>("TGlobalSymbol", "tl::multirank_sync");
+
+TVM_REGISTER_OP("tl.musa.ieee_frcp_rn")
+    .set_num_inputs(1)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kPure))
+    .set_attr<TVectorizable>("TVectorizable", true);

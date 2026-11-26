@@ -94,6 +94,7 @@ list(APPEND TILE_LANG_SRCS
   src/musa/transform/lower_ldg_stg.cc
   src/musa/transform/lower_lsu_copy.cc
   src/musa/transform/lower_lsu_cache_hint.cc
+  src/musa/transform/lower_ieee_reciprocal.cc
   src/musa/transform/lower_robust_copy.cc
   src/musa/transform/lower_partial_thread_sync.cc
   src/musa/transform/late_vectorize_planner.cc

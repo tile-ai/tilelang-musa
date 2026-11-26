@@ -139,6 +139,7 @@ private:
   // whether need tl MUSA math helpers
   bool need_ptx_mma_h_{false};
   bool need_matrix_memory_h_{false};
+  std::unordered_set<const VarNode *> unit_float_vars_;
   bool need_value_vector_h_{false};
   std::unordered_map<const VarNode *, Buffer> value_local_buffers_;
   std::string GetValueLocalVectorType(DataType dtype);
