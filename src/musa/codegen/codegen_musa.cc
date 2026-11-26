@@ -526,6 +526,10 @@ std::string CodeGenMUSA::Finish() {
   musa_declare_vector_type_extensions(decl_stream, enable_fp16_, enable_bf16_,
                                       enable_fp8_, enable_fp4_);
 
+  if (need_bit_cast_h_) {
+    decl_stream << "#include <tl_templates/musa/common/bit_cast.h>\n";
+  }
+
   if (need_vector_h_) {
     decl_stream << "#include <tl_templates/musa/common/vector.h>\n";
   }
@@ -1792,6 +1796,21 @@ bool CodeGenMUSA::PrintIEEEMath(const CallNode *op, std::ostream &os) {
 }
 
 void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
+  if (op->op.same_as(builtin::call_extern()) &&
+      op->dtype.is_fixed_length_vector()) {
+    ICHECK_GE(op->args.size(), 1U);
+    const auto symbol = Downcast<StringImm>(op->args[0]);
+    // Explicit extern calls declare the callee's vector ABI. Execute once,
+    // unlike elementwise math calls, and preserve the returned storage bits.
+    need_bit_cast_h_ = true;
+    os << "tl::bit_cast<";
+    PrintType(op->dtype, os);
+    os << ">(";
+    CodeGenC::PrintCallExtern(GetType(ffi::GetRef<PrimExpr>(op)),
+                              symbol->value, op->args, true, os);
+    os << ")";
+    return;
+  }
   if (op->op.same_as(tl::max_nan()) || op->op.same_as(tl::min_nan())) {
     ICHECK_EQ(op->args.size(), 2U);
     PrintCallExtern(GetType(ffi::GetRef<PrimExpr>(op)),

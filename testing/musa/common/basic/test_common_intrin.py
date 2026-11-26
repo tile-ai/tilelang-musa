@@ -345,3 +345,49 @@ def test_builtin_assume_frontend(condition):
 def test_builtin_assume_requires_boolean_scalar(condition):
     with pytest.raises(ValueError, match="scalar boolean"):
         T.builtin_assume(condition)
+
+@tilelang.jit
+def _vector_extern(A, Count, dtype: str, lanes: int):
+    A: T.Tensor((32, lanes), dtype)
+    Count: T.Tensor((32,), T.int32)
+    Out = T.empty((32, lanes), dtype)
+    vector_dtype = f"{dtype}x{lanes}"
+    source = f"""
+using extern_vec = {"_Float16" if dtype == "float16" else "float"}
+    __attribute__((ext_vector_type({lanes})));
+__device__ extern_vec extern_identity(const void *input, void *count) {{
+  extern_vec result;
+  __builtin_memcpy(&result, input, sizeof(result));
+  *static_cast<int *>(count) += 1;
+  return result;
+}}
+"""
+    with T.Kernel(1, threads=32):
+        T.import_source(source)
+        tx = T.get_thread_binding()
+        local = T.alloc_local((lanes,), dtype)
+        vector = T.view(local, (1,), vector_dtype)
+        vector[0] = T.call_extern(vector_dtype, "extern_identity", T.address_of(A[tx, 0]), T.address_of(Count[tx]))
+        for i in T.unroll(lanes):
+            Out[tx, i] = local[i]
+    return Out
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+@pytest.mark.parametrize("lanes", [2, 4])
+def test_vector_extern_bits_and_call_count(dtype, lanes):
+    # Include signed zero, infinities, subnormals and NaN payloads. Compare bits
+    # so that conversion through float cannot hide a changed representation.
+    if dtype == "float16":
+        patterns = [0, -32768, 1, -32767, 15360, -17408, 31744, -1024, 32257, -511]
+        bits_dtype, value_dtype = torch.int16, torch.float16
+    else:
+        patterns = [0, -2147483648, 1, -2147483647, 1065353216, -1082130432, 2139095040, -8388608, 2143289345, -4194303]
+        bits_dtype, value_dtype = torch.int32, torch.float32
+    bits = torch.tensor((patterns * (32 * lanes))[: 32 * lanes], dtype=bits_dtype).reshape(32, lanes)
+    inp = bits.view(value_dtype).to("musa")
+    count = torch.zeros(32, dtype=torch.int32, device="musa")
+    actual = _vector_extern(inp, count, dtype, lanes)
+    torch.testing.assert_close(actual.cpu().view(bits_dtype), bits, rtol=0, atol=0)
+    torch.testing.assert_close(count.cpu(), torch.ones(32, dtype=torch.int32), rtol=0, atol=0)
