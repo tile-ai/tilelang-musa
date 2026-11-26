@@ -1796,6 +1796,12 @@ bool CodeGenMUSA::PrintIEEEMath(const CallNode *op, std::ostream &os) {
 }
 
 void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
+  if (op->op.same_as(Op::Get("tl.musa.barrier_arrive_noret"))) {
+    ICHECK_EQ(op->args.size(), 1U);
+    need_mp31_builtin_h_ = true;
+    os << "tl::barrier_arrive_noret(" << PrintExpr(op->args[0]) << ")";
+    return;
+  }
   if (op->op.same_as(Op::Get("tl.musa.thread_async_copy"))) {
     ICHECK(op->args.size() == 3U || op->args.size() == 4U);
     const auto *bytes = op->args[2].as<IntImmNode>();

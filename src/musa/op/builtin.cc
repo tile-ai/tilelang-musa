@@ -202,3 +202,7 @@ TVM_REGISTER_OP("tl.musa.load_volatile")
 TVM_REGISTER_OP("tl.musa.thread_async_copy")
     .set_num_inputs(-1)
     .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque));
+
+TVM_REGISTER_OP("tl.musa.barrier_arrive_noret")
+    .set_num_inputs(1)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque));

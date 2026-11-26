@@ -48,4 +48,14 @@ TL_DEVICE T lsu_ld_cache_hint(const T *ptr) {
 #endif
 }
 
+TL_DEVICE void barrier_arrive_noret(uint32_t barrier_id) {
+  // Keep the ordering of the existing MP31 barrier-arrival wrapper.
+  __threadfence_block();
+  // MUSA C's async_barrier constructor records its ID again. A dynamic ID
+  // reserves all 63 resources and overrides TileLang's allocation metadata.
+  // The SDK has no public arrival entry without that constructor, so use
+  // the builtin and discard the phase destination required by MP31.
+  (void)__musa_async_arrive(barrier_id);
+}
+
 } // namespace tl

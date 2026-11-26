@@ -170,6 +170,17 @@ def thread_async_copy(src: tirx.BufferLoad, dst: tirx.BufferLoad, *, bytes: int,
     return _musa_call("void", "thread_async_copy", *args)
 
 
+def barrier_arrive_noret(barrier) -> tirx.PrimExpr:
+    """Notify a barrier arrival without returning its phase on MP31.
+
+    Wait parity remains caller-owned. Like barrier_arrive, order preceding
+    shared-memory accesses before publishing the arrival.
+    """
+    from tilelang.language.builtin import _mbar_to_buffer_load
+
+    return _musa_call("void", "barrier_arrive_noret", _mbar_to_buffer_load(barrier))
+
+
 def __ffs(value: int | tirx.PrimExpr) -> tirx.PrimExpr:
     """Return the one-based lowest set bit, or zero for an all-zero input.
 
@@ -350,6 +361,7 @@ def lsu_ld_cache_hint(
 
 
 __all__ = [
+    "barrier_arrive_noret",
     "thread_async_copy",
     "mulhi",
     "memcpy",
