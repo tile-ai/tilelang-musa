@@ -230,3 +230,13 @@ TVM_REGISTER_OP("tl.musa.tce_commit_group")
 TVM_REGISTER_OP("tl.musa.tce_wait_group")
     .set_num_inputs(1)
     .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque));
+
+// Explicit mixed operations can be widened without changing their native rounding.
+TVM_REGISTER_OP("tl.musa.mixed_mul")
+    .set_num_inputs(2)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kPure))
+    .set_attr<TVectorizable>("TVectorizable", true);
+TVM_REGISTER_OP("tl.musa.mixed_exp2")
+    .set_num_inputs(1)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kPure))
+    .set_attr<TVectorizable>("TVectorizable", true);

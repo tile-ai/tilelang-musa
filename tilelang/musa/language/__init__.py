@@ -52,7 +52,7 @@ from .kernel import Kernel  # noqa: F401
 from .warpgroup import WarpSpecialize, ws  # noqa: F401
 from .cast_op import cast  # noqa: F401
 from .loop import Unroll, unroll  # noqa: F401
-from .math_intrinsics import fma2, fma4, clamp  # noqa: F401
+from .math_intrinsics import fma2, fma4, mixed_mul, mixed_exp2, clamp  # noqa: F401
 from .reduce_op import *  # noqa: F401,F403
 from .reduce_op import __all__ as _REDUCE_ALL
 from .builtin import *  # noqa: F401,F403
@@ -93,6 +93,8 @@ _MUSA_API_ALL = (
     "lma_wait",
     "cast",
     "clamp",
+    "mixed_mul",
+    "mixed_exp2",
     "Unroll",
     "unroll",
     "__cos",

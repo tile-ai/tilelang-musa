@@ -526,6 +526,10 @@ std::string CodeGenMUSA::Finish() {
   musa_declare_vector_type_extensions(decl_stream, enable_fp16_, enable_bf16_,
                                       enable_fp8_, enable_fp4_);
 
+  if (need_mp31_mixed_math_h_) {
+    decl_stream << "#include <tl_templates/musa/mp31/mixed_math.h>\n";
+  }
+
   if (need_bit_cast_h_) {
     decl_stream << "#include <tl_templates/musa/common/bit_cast.h>\n";
   }
@@ -1565,6 +1569,61 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
                                   const ffi::Array<PrimExpr> &args,
                                   bool skip_first_arg,
                                   std::ostream &os) { // NOLINT(*)
+  DataType ret_dtype = GetRuntimeDataType(ret_type);
+  const bool mixed_mul = global_symbol == "tl::musa::mixed_mul";
+  const bool mixed_exp2 = global_symbol == "tl::musa::exp2";
+  if (mixed_mul || mixed_exp2) {
+    const size_t first = static_cast<size_t>(skip_first_arg);
+    ICHECK_EQ(args.size(), first + (mixed_mul ? 2U : 1U))
+        << "Invalid MUSA mixed intrinsic argument count";
+    auto kind = [](DataType t) -> int {
+      ICHECK(t.lanes() > 0 && (t.lanes() & (t.lanes() - 1)) == 0)
+          << "MUSA mixed arithmetic requires power-of-two lanes";
+      if (t.is_float16())
+        return 0;
+      if (t.is_bfloat16())
+        return 1;
+      ICHECK(t.is_float() && t.bits() == 32)
+          << "MUSA mixed arithmetic requires FP16, BF16 or FP32 inputs";
+      return 2;
+    };
+    const int lanes = ret_dtype.lanes();
+    std::ostringstream callee;
+    {
+      const int dst_kind = kind(ret_dtype);
+      ICHECK_LT(dst_kind, 2)
+          << "MUSA mixed arithmetic output must be FP16 or BF16";
+      const DataType x = args[first].dtype();
+      const int x_kind = kind(x);
+      if (mixed_mul) {
+        const DataType y = args[first + 1].dtype();
+        const int y_kind = kind(y);
+        ICHECK(x.lanes() == 1 || x.lanes() == lanes)
+            << "MUSA mixed_mul input/output lanes must match";
+        ICHECK_EQ(y.lanes(), lanes)
+            << "MUSA mixed_mul second operand must match output lanes";
+        callee << "tl::musa::mixed_mul<" << dst_kind << ", " << x_kind << ", "
+               << y_kind << ", " << lanes << ", "
+               << (x.is_scalar() ? "true" : "false") << ", ";
+      } else {
+        ICHECK_EQ(x_kind, 2) << "MUSA mixed exp2 input must be FP32";
+        ICHECK_EQ(x.lanes(), lanes)
+            << "MUSA mixed exp2 input/output lanes must match";
+        callee << "tl::musa::mixed_exp2<" << dst_kind << ", " << lanes << ", ";
+      }
+    }
+    PrintType(ret_dtype, callee);
+    callee << ">";
+    need_mp31_mixed_math_h_ = true;
+    os << callee.str() << "(";
+    for (size_t i = first; i < args.size(); ++i) {
+      if (i != first)
+        os << ", ";
+      os << PrintExpr(args[i]);
+    }
+    os << ")";
+    return;
+  }
   if (global_symbol == "tl::fence_sys" || global_symbol == "tl::sync_warp" ||
       global_symbol == "tl::sched_boundary") {
     need_builtin_h_ = true;
@@ -1604,7 +1663,6 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
   if (global_symbol == "mtmusa::wmma::__float_to_tf32") {
     need_mma_h_ = true;
   }
-  DataType ret_dtype = GetRuntimeDataType(ret_type);
   if (global_symbol.find("tl::reduce_burst_") == 0 ||
       global_symbol.find("tl::AllReduce<tl::ReduceBurst") == 0) {
     const size_t arg_begin = static_cast<size_t>(skip_first_arg);
@@ -1812,6 +1870,15 @@ static bool PackedFmaRoundsTowardZero(const CallNode *op) {
 }
 
 void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
+  if (op->op.same_as(Op::Get("tl.musa.mixed_mul")) ||
+      op->op.same_as(Op::Get("tl.musa.mixed_exp2"))) {
+    PrintCallExtern(GetType(ffi::GetRef<PrimExpr>(op)),
+                    op->op.same_as(Op::Get("tl.musa.mixed_mul"))
+                        ? "tl::musa::mixed_mul" : "tl::musa::exp2",
+                    op->args, false, os);
+    return;
+  }
+
   if (op->op.same_as(Op::Get("tl.musa.tce_commit_group")) ||
       op->op.same_as(Op::Get("tl.musa.tce_wait_group"))) {
     ICHECK_EQ(op->args.size(), 1U);

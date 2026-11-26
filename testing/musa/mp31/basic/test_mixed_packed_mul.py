@@ -256,3 +256,75 @@ def test_mixed_packed_mul_coexists_with_math_and_builtin():
     out, other = _compile(kernel, out_idx=(2, 3))(a.to("musa"), b.to("musa"))
     torch.testing.assert_close(out.cpu(), (a.float() * b).bfloat16(), atol=0, rtol=0)
     torch.testing.assert_close(other.cpu(), b[:256] + b[:256], atol=0, rtol=0)
+
+
+@tilelang.jit(target="musa", pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True})
+def _mixed_native_forms(A, B):
+    A: T.Tensor[[4], T.float16]
+    B: T.Tensor[[4], T.float32]
+    C = T.empty((4,), "bfloat16")
+    H = T.empty((4,), "float16")
+    E = T.empty((4,), "bfloat16")
+    S = T.empty((4,), "bfloat16")
+    D2 = T.empty((2,), "bfloat16")
+    D4 = T.empty((4,), "bfloat16")
+    with T.Kernel(1, threads=32):
+        if T.get_thread_binding() == 0:
+            C[0:4] = T.mixed_mul(A[0:4], B[0:4], "bfloat16")
+            H[0:4] = T.mixed_exp2(B[0:4], "float16")
+            E[0:4] = T.mixed_exp2(B[0:4], "bfloat16")
+            S[0:4] = T.mixed_mul(A[0:4], B[0], "bfloat16")
+            D2[0:2] = T.mixed_mul(B[0], B[0:2], "bfloat16")
+            D4[0:4] = T.mixed_mul(B[0], B[0:4], "bfloat16")
+    return C, H, E, S, D2, D4
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_mixed_native_forms():
+    a = torch.tensor([0.5, -1.5, 2.0, -4.0], dtype=torch.float16, device="musa")
+    b = torch.tensor([-2.0, -1.0, 0.0, 2.0], dtype=torch.float32, device="musa")
+    c, h, e, s, d2, d4 = _mixed_native_forms(a, b)
+    torch.testing.assert_close(c.cpu(), (a.cpu().double() * b.cpu().double()).bfloat16(), atol=0, rtol=0)
+    torch.testing.assert_close(h.cpu(), torch.exp2(b.cpu().double()).half(), atol=0, rtol=0)
+    torch.testing.assert_close(e.cpu(), torch.exp2(b.cpu().double()).bfloat16(), atol=0, rtol=0)
+    torch.testing.assert_close(s.cpu(), (a.cpu().double() * b.cpu()[0].double()).bfloat16(), atol=0, rtol=0)
+    expected = (b.cpu()[0].double() * b.cpu().double()).bfloat16()
+    torch.testing.assert_close(d2.cpu(), expected[:2], atol=0, rtol=0)
+    torch.testing.assert_close(d4.cpu(), expected, atol=0, rtol=0)
+
+
+@tilelang.jit(target="musa", pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True})
+def _mixed_vectorized_scalar_calls(A, B):
+    A: T.Tensor[[256], T.float16]
+    B: T.Tensor[[256], T.float32]
+    C = T.empty((256,), "bfloat16")
+    H = T.empty((256,), "float16")
+    with T.Kernel(1, threads=32):
+        for i in T.Parallel(256):
+            C[i] = T.mixed_mul(A[i], B[i], "bfloat16")
+            H[i] = T.mixed_exp2(B[i], "float16")
+    return C, H
+
+
+@tilelang.jit(target="musa", pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True})
+def _mixed_wide_native_calls(A, B):
+    A: T.Tensor[[256], T.float16]
+    B: T.Tensor[[256], T.float32]
+    C = T.empty((256,), "bfloat16")
+    H = T.empty((256,), "float16")
+    with T.Kernel(1, threads=32):
+        idx = T.Ramp(T.get_thread_binding() * 8, 1, 8)
+        # Exercise the internal wide call produced by loop vectorization.
+        C[idx] = T.call_pure_extern("bfloat16x8", "tl::musa::mixed_mul", A[idx], B[idx])
+        H[idx] = T.call_pure_extern("float16x8", "tl::musa::exp2", B[idx])
+    return C, H
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("kernel", [_mixed_vectorized_scalar_calls, _mixed_wide_native_calls], ids=["scalar_loop", "wide_chunks"])
+def test_mixed_vectorized_scalar_calls(kernel):
+    a = (torch.arange(-128, 128, dtype=torch.float32) / 16).half().to("musa")
+    b = torch.tensor([-4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0], dtype=torch.float32).repeat(32).to("musa")
+    c, h = kernel(a, b)
+    torch.testing.assert_close(c.cpu(), (a.cpu().double() * b.cpu().double()).bfloat16(), atol=0, rtol=0)
+    torch.testing.assert_close(h.cpu(), torch.exp2(b.cpu().double()).half(), atol=0, rtol=0)

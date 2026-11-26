@@ -1,5 +1,7 @@
 """Explicit math operations provided by the MUSA language dialect."""
 
+import re
+
 from tvm import DataType, DataTypeCode, tirx
 import tilelang.language as T
 
@@ -61,6 +63,74 @@ def fma4(x: tirx.PrimExpr, y: tirx.PrimExpr, z: tirx.PrimExpr, rounding_mode=Non
     )
 
 
+def _mixed_value(value):
+    if isinstance(value, tirx.BufferRegion):
+        extents = [r.extent for r in value.region]
+        if not extents or not all(isinstance(e, tirx.IntImm) for e in extents):
+            raise ValueError("MUSA intrinsic buffer regions require constant extents")
+        sizes = [int(e) for e in extents]
+        if any(e != 1 for e in sizes[:-1]) or sizes[-1] not in (1, 2, 4):
+            raise ValueError("MUSA intrinsic regions must contain 1, 2 or 4 contiguous innermost elements")
+        indices = [r.min for r in value.region]
+        if sizes[-1] > 1:
+            indices[-1] = tirx.Ramp(indices[-1], 1, sizes[-1])
+        return tirx.BufferLoad(value.buffer, indices)
+    return tirx.convert(value)
+
+
+def _mixed_float_type(dtype):
+    match = re.fullmatch(r"(float16|bfloat16|float32)(?:x([124]))?", str(dtype))
+    if not match:
+        raise ValueError(f"Expected FP16, BF16 or FP32 with 1, 2 or 4 lanes, got {dtype}")
+    return match.group(1), int(match.group(2) or 1)
+
+
+def _mixed_result_type(dtype, lanes):
+    base, requested_lanes = _mixed_float_type(dtype)
+    if base == "float32":
+        raise ValueError("MUSA mixed arithmetic output must be float16 or bfloat16")
+    if requested_lanes not in (1, lanes):
+        raise ValueError(f"Output lane count must match {lanes}, got {dtype}")
+    return base if lanes == 1 else f"{base}x{lanes}"
+
+
+def mixed_mul(x, y, out_dtype):
+    """Multiply FP16/BF16/FP32 inputs, directly producing FP16 or BF16.
+
+    Inputs may be scalars or contiguous two/four-element vector expressions or
+    buffer regions. A scalar first operand uses the native broadcast form.
+    A scalar second operand is broadcast explicitly, preserving operand order.
+    ``out_dtype`` names the output element type, optionally with matching lanes.
+    Native rounding and special-value behavior apply; no intermediate cast is
+    introduced. On MP31 the native forms are FP16x4 * FP32x4 -> BF16x4
+    and FP32 scalar * FP32x2/x4 -> BF16x2/x4. Scalar calls must be
+    vectorized to a supported packed form.
+    """
+    x, y = _mixed_value(x), _mixed_value(y)
+    _, nx = _mixed_float_type(x.dtype)
+    _, ny = _mixed_float_type(y.dtype)
+    if nx != ny and nx != 1 and ny != 1:
+        raise ValueError("MUSA mixed_mul vector lane counts must match")
+    lanes = max(nx, ny)
+    if ny == 1 and nx > 1:
+        y = tirx.Broadcast(y, lanes)
+    return tirx.call_intrin(_mixed_result_type(out_dtype, lanes), tirx.op.Op.get("tl.musa.mixed_mul"), x, y)
+
+
+def mixed_exp2(x, out_dtype):
+    """Compute native EXP2 from FP32 to FP16/BF16, with 1, 2 or 4 lanes.
+
+    ``out_dtype`` specifies the output element type. MP31 supports packed
+    x2/x4 inputs. Scalar calls must be vectorized to a supported packed form.
+    """
+    x = _mixed_value(x)
+    base, lanes = _mixed_float_type(x.dtype)
+    if base != "float32":
+        raise ValueError("MUSA mixed exp2 input must be float32")
+    return tirx.call_intrin(_mixed_result_type(out_dtype, lanes), tirx.op.Op.get("tl.musa.mixed_exp2"), x)
+
+
+
 _NON_FLOAT_TYPE_CODES = (DataTypeCode.INT, DataTypeCode.UINT, DataTypeCode.BOOL, DataTypeCode.HANDLE)
 
 
@@ -97,4 +167,4 @@ def clamp(dst: tirx.PrimExpr, min_val: tirx.PrimExpr, max_val: tirx.PrimExpr) ->
 
 
 
-__all__ = ["fma2", "fma4", "clamp"]
+__all__ = ["fma2", "fma4", "mixed_mul", "mixed_exp2", "clamp"]
