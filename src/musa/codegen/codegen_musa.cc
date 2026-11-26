@@ -2682,13 +2682,29 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     DataType src_dtype = op->args[0]->dtype;
     PrimExpr value = op->args[0];
 
-    // Handle float4_e2m1fn reinterpret
+    auto print_value_bit_cast = [&]() {
+      // Do not cache the source expression with SSAGetID: loads and opaque
+      // calls must execute at each original site, including lazy branches.
+      need_bit_cast_h_ = true;
+      os << "tl::bit_cast<";
+      PrintType(tgt_dtype, os);
+      os << ">(";
+      PrintExpr(value, os);
+      os << ")";
+    };
+
+    // Handle float4_e2m1fn reinterpret.
     if (!src_dtype.is_float4_e2m1fn() && !tgt_dtype.is_float4_e2m1fn()) {
-      return CodeGenC::VisitExpr_(op, os);
+      ICHECK_EQ(tgt_dtype.bits() * tgt_dtype.lanes(),
+                src_dtype.bits() * src_dtype.lanes())
+          << "reinterpret requires the same total bit width";
+      print_value_bit_cast();
+      return;
     }
     if (src_dtype == tgt_dtype || tgt_dtype.lanes() * tgt_dtype.bits() ==
                                       src_dtype.lanes() * src_dtype.bits()) {
-      return CodeGenC::VisitExpr_(op, os);
+      print_value_bit_cast();
+      return;
     }
     ICHECK_EQ(tgt_dtype.lanes(), src_dtype.lanes())
         << "E2M1 float4 reinterpret expects source and target to have the same "
@@ -2706,10 +2722,7 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
       // The case of lane=1 is same as the normal reinterpret,
       // except that we allow the src and dst dtype to have different number of
       // bits.
-      std::string rhs = SSAGetID(PrintExpr(value), src_dtype);
-      os << "(*(";
-      this->PrintType(tgt_dtype, os);
-      os << " *)(&(" << rhs << ")))";
+      print_value_bit_cast();
     } else if (lanes == 2) {
       if (tgt_dtype.is_float4_e2m1fn()) {
         // We view the source as an uint16, and then extract bits of two fp4

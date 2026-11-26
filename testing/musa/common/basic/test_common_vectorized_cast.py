@@ -501,5 +501,82 @@ def test_decoupled_cast_preserves_conditional_stores(dtype, mode):
     torch.testing.assert_close(compiled(values.to("musa")).float().cpu(), expected, rtol=0, atol=0)
 
 
+
+@tilelang.jit
+def _reinterpret_read_after_write(A):
+    A: T.Tensor((32,), T.float32)
+    Out = T.empty((2, 32), T.int32)
+    with T.Kernel(1, threads=32):
+        tid = T.get_thread_binding()
+        Out[0, tid] = T.reinterpret(A[tid], T.int32)
+        A[tid] = A[tid] + T.float32(1)
+        Out[1, tid] = T.reinterpret(A[tid], T.int32)
+    return Out
+
+
+@tilelang.testing.requires_musa
+def test_reinterpret_reads_current_value():
+    before = torch.arange(1, 33, dtype=torch.float32)
+    actual = _reinterpret_read_after_write(before.to("musa")).cpu()
+    expected = torch.stack([before.view(torch.int32), (before + 1).view(torch.int32)])
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@tilelang.jit
+def conditional_atomic(Counter, nested: bool):
+    Counter: T.Tensor((32,), T.uint32)
+    Out = T.empty((2, 32), T.int32)
+    with T.Kernel(1, threads=32):
+        tid = T.get_thread_binding()
+        for i in T.unroll(2):
+            if nested:
+                Out[i, tid] = T.if_then_else(
+                    tid < 16,
+                    T.if_then_else(
+                        tid % 2 == 0, T.reinterpret(T.atomic_add(Counter[tid], T.uint32(1), return_prev=True), T.int32), T.int32(-1)
+                    ),
+                    T.int32(-2),
+                )
+            else:
+                Out[i, tid] = T.if_then_else(
+                    tid % 2 == 0, T.reinterpret(T.atomic_add(Counter[tid], T.uint32(1), return_prev=True), T.int32), T.int32(-1)
+                )
+    return Out
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("nested", [False, True])
+def test_reinterpret_keeps_lazy_evaluation(nested):
+    counter = torch.zeros(32, dtype=torch.uint32, device="musa")
+    actual = conditional_atomic(counter, nested).cpu()
+    active = torch.arange(32) % 2 == 0
+    expected = torch.full((2, 32), -1, dtype=torch.int32)
+    if nested:
+        active &= torch.arange(32) < 16
+        expected[:, 16:] = -2
+    expected[0, active] = 0
+    expected[1, active] = 1
+    assert torch.equal(actual, expected)
+    assert torch.equal(counter.cpu().to(torch.int64), active.to(torch.int64) * 2)
+
+
+@tilelang.jit
+def pointer_roundtrip(A):
+    A: T.Tensor((32,), T.uint32)
+    Out = T.empty((32,), T.uint32)
+    with T.Kernel(1, threads=32):
+        tid = T.get_thread_binding()
+        address = T.reinterpret(T.address_of(A[tid]), T.uint64)
+        view = T.make_tensor_from_addr(address, (1,), T.uint32)
+        Out[tid] = view[0]
+    return Out
+
+
+@tilelang.testing.requires_musa
+def test_reinterpret_pointer_roundtrip():
+    bits = torch.arange(32, dtype=torch.int32).to(torch.uint32)
+    assert torch.equal(pointer_roundtrip(bits.to("musa")).cpu(), bits)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
