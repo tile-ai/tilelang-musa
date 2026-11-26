@@ -87,4 +87,32 @@ template <typename P, typename T> TL_DEVICE void wait_eq(P ptr, T expected) {
   }
 }
 
+template <int N, typename dst_t, typename src_t>
+TL_DEVICE void
+putmem_warp(const src_t *src_addr, dst_t *dst_addr, uint64_t dst_rank) {
+  uint64_t local_base = tl::get_remote_base_ptr(tl::get_rank());
+  uint64_t remote_base = tl::get_remote_base_ptr(dst_rank);
+  uint64_t offset = reinterpret_cast<uint64_t>(dst_addr) - local_base;
+  auto *remote_dst = reinterpret_cast<dst_t *>(remote_base + offset);
+  int lane = (threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)) % warpSize;
+  if constexpr (std::is_same<dst_t, src_t>::value && sizeof(dst_t) == 2 &&
+                (N * (int)sizeof(dst_t)) % 16 == 0) {
+    auto *dst_vec = reinterpret_cast<uint4 *>(remote_dst);
+    auto *src_vec = reinterpret_cast<const uint4 *>(src_addr);
+    for (int i = lane; i < N * (int)sizeof(dst_t) / 16; i += warpSize) {
+      dst_vec[i] = src_vec[i];
+    }
+  } else if constexpr (sizeof(dst_t) == 1 && sizeof(src_t) == 1) {
+    auto *dst_bytes = reinterpret_cast<unsigned char *>(remote_dst);
+    auto *src_bytes = reinterpret_cast<const unsigned char *>(src_addr);
+    for (int i = lane; i < N * (int)sizeof(dst_t); i += warpSize) {
+      dst_bytes[i] = src_bytes[i];
+    }
+  } else {
+    for (int i = lane; i < N; i += warpSize) {
+      remote_dst[i] = static_cast<dst_t>(src_addr[i]);
+    }
+  }
+}
+
 } // namespace tl

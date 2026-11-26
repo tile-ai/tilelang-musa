@@ -244,3 +244,87 @@ def test_wait_ge_unsigned_signal(initial, expected):
         compiled(signal, output)
         torch.musa.synchronize()
         assert output.cpu().tolist() == [7] * 32
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("width", [1, 8, 31, 128, 257])
+@pytest.mark.parametrize("src_dtype,dst_dtype", [
+    ("float16", "float16"), ("bfloat16", "bfloat16"), ("float32", "float32"),
+    ("int8", "int8"), ("uint8", "uint8"), ("int32", "int32"),
+    ("float32", "float16"), ("float32", "bfloat16"),
+])
+def test_putmem_warp_same_rank(width, src_dtype, dst_dtype):
+    size = width + 16
+    @T.prim_func
+    def program(src: T.Tensor((size,), src_dtype), dst: T.Tensor((size,), dst_dtype)):
+        with T.Kernel(1, threads=(8, 4)):
+            T.putmem_warp(width, T.address_of(src[8]), T.address_of(dst[8]), T.get_rank())
+
+    compiled = tilelang.compile(program, target="musa", execution_backend="cython")
+    values = ((torch.arange(size) % 17).float() / 2).to(getattr(torch, src_dtype))
+    with get_allocator(8192, is_distributed=False) as arena:
+        dst = tensor((size,), getattr(torch, dst_dtype), allocator=arena)
+        dst.fill_(3)
+        src = values.to("musa")
+        compiled.initialize(arena)
+        compiled(src, dst)
+        torch.musa.synchronize()
+        expected = torch.full((size,), 3, dtype=getattr(torch, dst_dtype))
+        expected[8:8+width] = values[8:8+width].to(expected.dtype)
+        torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
+
+
+def _putmem_warp_worker(rank, rendezvous):
+    from datetime import timedelta
+    import torch.distributed as dist
+    torch.musa.set_device(rank)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    try:
+        @T.prim_func
+        def program(src: T.Tensor((144,), T.float16), dst: T.Tensor((144,), T.float16)):
+            with T.Kernel(1, threads=32):
+                T.putmem_warp(128, T.address_of(src[8]), T.address_of(dst[8]), 1 - T.get_rank())
+                T.fence_sys()
+
+        compiled = tilelang.compile(program, target="musa", execution_backend="cython")
+        with get_allocator(8192, device=f"musa:{rank}", local_rank=rank, num_local_ranks=2, group=dist.group.WORLD) as arena:
+            dst = tensor((144,), torch.float16, allocator=arena)
+            dst.fill_(-1)
+            src = (torch.arange(144, device="musa") + 100 * rank).half()
+            compiled.initialize(arena)
+            torch.musa.synchronize()
+            dist.barrier()
+            compiled(src, dst)
+            torch.musa.synchronize()
+            dist.barrier()
+            expected = torch.full((144,), -1, dtype=torch.float16)
+            expected[8:136] = torch.arange(8, 136).half() + 100 * (1 - rank)
+            torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
+            dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@tilelang.testing.requires_musa
+def test_putmem_warp_remote_rank(tmp_path):
+    if torch.musa.device_count() < 2:
+        pytest.skip("requires two visible MUSA devices")
+    repo = Path(__file__).resolve().parents[4]
+    script = """
+import sys
+from testing.musa.common.distributed.test_common_metadata import _putmem_warp_worker
+_putmem_warp_worker(int(sys.argv[1]), sys.argv[2])
+"""
+    workers = [subprocess.Popen(
+        [sys.executable, "-c", script, str(rank), "file://" + str(tmp_path / "group")],
+        cwd=repo, env={**os.environ, "PYTHONPATH": str(repo)}, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) for rank in (0, 1)]
+    try:
+        for rank, worker in enumerate(workers):
+            output, error = worker.communicate(timeout=120)
+            assert worker.returncode == 0, f"rank {rank}: {output}\n{error}"
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.kill()
+            worker.communicate()

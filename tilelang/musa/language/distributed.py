@@ -6,7 +6,7 @@ from tilelang.language.builtin import _mbar_to_buffer_load
 from tilelang._typing import BufferLikeTypeTuple
 from tilelang.utils.language import retrieve_ptr
 
-__all__ = ["ldg128_peer", "stg128_peer", "peer_warp_reduce128", "peer_release_fence", "get_rank", "wait_eq", "fence_sys_noflush", "wait_ge", "remote_store", "remote_add", "sync_grid_mbarrier", "multirank_sync"]
+__all__ = ["ldg128_peer", "stg128_peer", "peer_warp_reduce128", "peer_release_fence", "get_rank", "wait_eq", "fence_sys_noflush", "wait_ge", "remote_store", "remote_add", "sync_grid_mbarrier", "multirank_sync", "putmem_warp"]
 
 
 def get_rank():
@@ -187,3 +187,14 @@ def multirank_sync(global_ptr, num_ranks, barrier, phase):
         _mbar_to_buffer_load(barrier),
         phase,
     )
+
+
+def putmem_warp(width: int, src, dst, rank):
+    """Cooperatively copy width elements to a peer-relative symmetric address.
+
+    All lanes of the calling warp participate; src/dst provide typed pointers.
+    Copies do not publish a signal or wait for a remote consumer.
+    """
+    if not isinstance(width, int):
+        raise TypeError("putmem_warp width must be a compile-time integer")
+    return tirx.call_extern("void", f"tl::putmem_warp<{width}>", src, dst, rank)
