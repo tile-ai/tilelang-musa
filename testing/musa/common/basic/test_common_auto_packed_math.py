@@ -542,3 +542,23 @@ def test_auto_packed_wide_reuses_operands_without_modifying_them(dtype, lanes):
     _assert_bits(_compile(kernel)(before_a, before_b), expected)
     _assert_bits(before_a, a)
     _assert_bits(before_b, b)
+
+
+@tilelang.testing.requires_musa
+def test_packed_float4_subtraction_special_values():
+    a = torch.tensor([
+        0.0, -0.0, 0.0, -0.0, 1.0, -1.0, float("inf"), -float("inf"),
+        float("nan"), 2.0**24, 1.0, 2.0, -1.0, -2.0, 2.0**24 + 2, -2.0**24 - 2,
+    ], dtype=torch.float32).repeat(32)
+    b = torch.tensor([
+        0.0, 0.0, -0.0, -0.0, 1.0, -1.0, float("inf"), -float("inf"),
+        1.0, 1.0, -float("inf"), float("inf"), float("nan"), 3.0, -1.0, 1.0,
+    ], dtype=torch.float32).repeat(32)
+    compiled = _compile(_kernel("sub", "float32", "ramp", lanes=4))
+    assert "tl::sub4(" in compiled.get_kernel_source()
+    actual = compiled(a.to("musa"), b.to("musa")).cpu()
+    expected = a - b
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    zeros = expected == 0
+    assert zeros.any()
+    torch.testing.assert_close(actual[zeros].view(torch.int32), expected[zeros].view(torch.int32), rtol=0, atol=0)

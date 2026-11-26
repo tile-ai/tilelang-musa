@@ -67,7 +67,11 @@ TL_DEVICE float4 add4(float4 a, float4 b) {
 }
 
 TL_DEVICE float4 sub4(float4 a, float4 b) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return ::add(a, make_float4(-b.x, -b.y, -b.z, -b.w));
+#else
   return float4{a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w};
+#endif
 }
 
 TL_DEVICE float4 max4(float4 a, float4 b) {
