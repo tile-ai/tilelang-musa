@@ -589,6 +589,10 @@ std::string CodeGenMUSA::Finish() {
   // unconditionally so generated kernels always see their declarations.
   decl_stream << "#include <tl_templates/musa/common/fast_divmod.h>\n";
 
+  if (need_register_reduce_h_) {
+    decl_stream << "#include <tl_templates/musa/common/register_reduce.h>\n";
+  }
+
   if (need_mma_h_) {
     decl_stream << "#include <mma.h>\n";
   }
@@ -1796,6 +1800,34 @@ bool CodeGenMUSA::PrintIEEEMath(const CallNode *op, std::ostream &os) {
 }
 
 void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
+  if (op->op.same_as(Op::Get("tl.musa.local_load"))) {
+    ICHECK_EQ(op->args.size(), 2U);
+    need_builtin_h_ = true;
+    os << "tl::local_load<";
+    PrintType(op->dtype, os);
+    os << ">(" << PrintExpr(op->args[0]) << ", " << PrintExpr(op->args[1]) << ")";
+    return;
+  }
+  if (op->op.same_as(Op::Get("tl.musa.local_store"))) {
+    ICHECK_EQ(op->args.size(), 3U);
+    need_builtin_h_ = true;
+    CodeGenC::PrintCallExtern(GetType(ffi::GetRef<PrimExpr>(op)),
+                              "tl::local_store", op->args, false, os);
+    return;
+  }
+  if (op->op.same_as(Op::Get("tl.musa.reduce_registers"))) {
+    ICHECK_EQ(op->args.size(), 10U);
+    need_register_reduce_h_ = true;
+    need_math_h_ = true;
+    os << "tl::reduce_registers<";
+    for (size_t i = 2; i < 10; ++i) {
+      if (i != 2)
+        os << ", ";
+      os << Downcast<IntImm>(op->args[i])->value;
+    }
+    os << ">(" << PrintExpr(op->args[0]) << ", " << PrintExpr(op->args[1]) << ")";
+    return;
+  }
   if (op->op.same_as(Op::Get("tl.musa.depend"))) {
     ICHECK_GE(op->args.size(), 2U);
     ICHECK_LE(op->args.size(), 10U);

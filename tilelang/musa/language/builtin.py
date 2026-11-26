@@ -219,6 +219,93 @@ def depend(value: tirx.PrimExpr, *dependencies: tirx.PrimExpr, distinct: bool = 
     return _musa_call(value.dtype, "depend", int(distinct), value, *[_register_value(v) for v in dependencies])
 
 
+def _local_operand(buffer, offset, lanes):
+    from tvm import DataType
+    from tilelang.language.builtin import access_ptr
+
+    if not isinstance(buffer, tirx.Buffer) or buffer.scope() not in ("local", "local.fragment"):
+        raise ValueError("local_load/store expects a local or local.fragment buffer")
+    dt = DataType(buffer.dtype)
+    if dt.lanes != 1 or str(buffer.dtype) not in ("float32", "int32", "uint32"):
+        raise ValueError("local_load/store currently supports scalar float32/int32/uint32 storage")
+    if not isinstance(lanes, int) or isinstance(lanes, bool) or lanes not in (1, 2, 4):
+        raise ValueError("local_load/store lanes must be 1, 2 or 4")
+    offset = tirx.convert(offset)
+    if offset.dtype not in ("int32", "uint32", "int64", "uint64"):
+        raise ValueError("local_load/store offset must be an integer scalar")
+    if isinstance(offset, tirx.IntImm) and offset.value < 0:
+        raise ValueError("local_load/store offset must be nonnegative")
+    # Keep the physical element offset separate from the logical Fragment
+    # address. Only the zero base is transformed by layout lowering.
+    return offset, access_ptr(buffer, "rw", extent=1)
+
+
+def local_load(buffer, offset=0, *, lanes=1):
+    """Read a scalar/x2/x4 from this thread's physical local-buffer storage.
+
+    offset is a flat scalar-element offset AFTER Fragment layout lowering.
+    No thread partition, redistribution, conversion or synchronization occurs.
+    The caller owns the Fragment layout, physical bounds, vector alignment,
+    active threads and initialization. This does not guarantee register allocation.
+    """
+    offset, pointer = _local_operand(buffer, offset, lanes)
+    dtype = str(buffer.dtype) + ("x" + str(lanes) if lanes != 1 else "")
+    return _musa_call(dtype, "local_load", pointer, offset)
+
+
+def local_store(buffer, offset, value):
+    """Write a scalar/x2/x4 into this thread's physical local-buffer storage.
+
+    The same physical-storage contract as local_load applies. Different
+    lane-owned partials must be combined before logical Fragment reads that
+    assume replicated values agree. No memory allocation is introduced.
+    """
+    from tvm import DataType
+
+    value = _register_value(value)
+    if str(value.dtype).split("x")[0] != str(buffer.dtype):
+        raise ValueError("local_store value and buffer element dtypes must match")
+    offset, pointer = _local_operand(buffer, offset, DataType(value.dtype).lanes)
+    return _musa_call("void", "local_store", pointer, offset, value)
+
+
+def reduce_registers(src, dst, *, count, batch=1, op="sum", group_size=1, leaf_permutation=None):
+    """Reduce contiguous physical register rows, optionally across lane groups.
+
+    Each thread reads batch rows of count FP32 values and writes batch values.
+    group_size=1 retains lane-owned partials; larger power-of-two groups use
+    XOR shuffles inside each aligned warp subgroup. No layout inference,
+    redistribution, allocation or block synchronization is introduced.
+    """
+    if not isinstance(count, int) or isinstance(count, bool) or count < 4 or count & (count - 1):
+        raise ValueError("reduce_registers count must be a power of two >= 4")
+    if not isinstance(batch, int) or batch not in (1, 2, 4) or isinstance(batch, bool):
+        raise ValueError("reduce_registers batch must be 1, 2 or 4")
+    if (
+        not isinstance(group_size, int)
+        or isinstance(group_size, bool)
+        or group_size < 1
+        or group_size > 32
+        or group_size & (group_size - 1)
+    ):
+        raise ValueError("reduce_registers group_size must be a power of two in [1, 32]")
+    if op not in ("sum", "max"):
+        raise ValueError("reduce_registers op must be 'sum' or 'max'")
+    if leaf_permutation is None or leaf_permutation == "identity":
+        permutation = (0, 1, 2, 3)
+    elif leaf_permutation == "rotate":
+        permutation = (1, 2, 3, 0)
+    elif isinstance(leaf_permutation, (tuple, list)) and sorted(leaf_permutation) == [0, 1, 2, 3]:
+        permutation = tuple(leaf_permutation)
+    else:
+        raise ValueError("reduce_registers leaf_permutation must permute (0,1,2,3), or be 'identity'/'rotate'")
+    _, source = _local_operand(src, 0, 1)
+    _, destination = _local_operand(dst, 0, 1)
+    if str(src.dtype) != "float32" or str(dst.dtype) != "float32":
+        raise ValueError("reduce_registers supports float32 storage")
+    return _musa_call("void", "reduce_registers", source, destination, count, batch, group_size, int(op == "max"), *permutation)
+
+
 def __ffs(value: int | tirx.PrimExpr) -> tirx.PrimExpr:
     """Return the one-based lowest set bit, or zero for an all-zero input.
 
@@ -403,6 +490,9 @@ def lsu_ld_cache_hint(
 
 
 __all__ = [
+    "local_load",
+    "local_store",
+    "reduce_registers",
     "depend",
     "barrier_arrive_noret",
     "thread_async_copy",

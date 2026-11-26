@@ -444,4 +444,24 @@ TL_DEVICE Value depend(Value value, D0 d0, D1 d1, D2 d2, D3 d3, D4 d4,
   return bit_cast<Value>(bits);
 }
 
+// Offsets describe this thread's physical scalar elements, not logical tile
+// indices. Bounds, vector alignment and Fragment ownership are caller-owned.
+template <typename V, typename T, typename Index>
+TL_DEVICE V local_load(const T *src, Index offset) {
+  V value;
+  __builtin_memcpy(&value, src + offset, sizeof(V));
+  return value;
+}
+
+template <typename T, typename Index, typename V>
+TL_DEVICE void local_store(T *dst, Index offset, V value) {
+  // MP31 MTCC 5.3 can discard partial native-vector writes to a larger
+  // scalar local array. Keep destination accesses scalar until promotion.
+  T lanes[sizeof(V) / sizeof(T)];
+  __builtin_memcpy(lanes, &value, sizeof(V));
+#pragma unroll
+  for (int i = 0; i < sizeof(V) / sizeof(T); ++i)
+    dst[offset + i] = lanes[i];
+}
+
 } // namespace tl

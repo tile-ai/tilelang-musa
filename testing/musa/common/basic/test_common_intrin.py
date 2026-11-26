@@ -584,3 +584,99 @@ def test_register_dependency_validation():
         T.sched_boundary(*[T.float32(1)] * 9)
     with pytest.raises(TypeError):
         T.sched_boundary(tag=1)
+
+@tilelang.jit
+def physical_access(A, dtype: str, lanes: int):
+    A: T.Tensor((32, 64), dtype)
+    Out = T.empty((128, lanes), dtype)
+    Changed = T.empty((32, 64), dtype)
+    with T.Kernel(1, threads=128):
+        tid = T.get_thread_binding()
+        values = T.alloc_fragment((32, 64), dtype)
+        local = T.alloc_local((4,), dtype)
+        T.annotate_layout(
+            {values: T.Fragment((32, 64), forward_thread_fn=lambda i, j: i * 4 + j % 4, forward_index_fn=lambda i, j: j // 4)}
+        )
+        T.copy(A, values)
+        read = T.local_load(values, 4, lanes=lanes)
+        T.local_store(local, 0, read)
+        for j in T.serial(lanes):
+            Out[tid, j] = local[j]
+        T.local_store(values, 4, read + (T.Broadcast(T.cast(1, dtype), lanes) if lanes > 1 else T.cast(1, dtype)))
+        T.copy(values, Changed)
+    return Out, Changed
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["float32", "int32"])
+@pytest.mark.parametrize("lanes", [1, 2, 4])
+def test_local_fragment_read_write(dtype, lanes):
+    torch_dtype = torch.float32 if dtype == "float32" else torch.int32
+    data = torch.arange(32 * 64, dtype=torch_dtype).reshape(32, 64)
+    kernel = physical_access.compile(dtype=dtype, lanes=lanes)
+    actual, changed = kernel(data.to("musa"))
+    expected = torch.stack([data[tid // 4, 16 + tid % 4 : 16 + tid % 4 + lanes * 4 : 4] for tid in range(128)])
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    expected_changed = data.clone()
+    expected_changed[:, 16 : 16 + lanes * 4] += 1
+    torch.testing.assert_close(changed.cpu(), expected_changed, rtol=0, atol=0)
+    source = kernel.get_kernel_source()
+    assert "tl::local_load" in source and "tl::local_store" in source
+
+
+@tilelang.testing.requires_musa
+def test_reject_invalid_local_accesses():
+    from tvm import tirx as tir
+
+    shared = tir.decl_buffer((16,), "float32", scope="shared")
+    local = tir.decl_buffer((16,), "float32", scope="local")
+    with pytest.raises(ValueError, match="local"):
+        T.local_load(shared, 0, lanes=4)
+    with pytest.raises(ValueError, match="lanes"):
+        T.local_load(local, 0, lanes=3)
+    with pytest.raises(ValueError, match="nonnegative"):
+        T.local_load(local, -1)
+    with pytest.raises(ValueError, match="integer scalar"):
+        T.local_load(local, 0.5)
+    with pytest.raises(ValueError, match="dtypes"):
+        T.local_store(local, 0, T.int32(1))
+
+
+@tilelang.jit
+def register_reduction(A, count: int, batch: int, group: int, op: str, permutation: str):
+    A: T.Tensor((32, batch * count), T.float32)
+    Out = T.empty((32, batch), T.float32)
+    with T.Kernel(1, threads=32):
+        tid = T.get_thread_binding()
+        values = T.alloc_fragment((32, batch * count), T.float32)
+        result = T.alloc_local((batch,), T.float32)
+        T.annotate_layout({values: T.Fragment((32, batch * count), forward_thread_fn=lambda i, j: i, forward_index_fn=lambda i, j: j)})
+        T.copy(A, values)
+        T.reduce_registers(values, result, count=count, batch=batch, op=op, group_size=group, leaf_permutation=permutation)
+        for j in T.serial(batch):
+            Out[tid, j] = result[j]
+    return Out
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("count,batch,group", [(4, 1, 1), (8, 1, 4), (16, 2, 4), (32, 2, 4), (32, 2, 1), (64, 4, 32)])
+@pytest.mark.parametrize("op", ["sum", "max"])
+def test_register_reduction(count, batch, group, op):
+    data = torch.arange(32 * batch * count, dtype=torch.float32).remainder(29).reshape(32, batch, count) - 14
+    kernel = register_reduction.compile(count=count, batch=batch, group=group, op=op, permutation="identity")
+    actual = kernel(data.reshape(32, batch * count).to("musa"))
+    local = data.sum(dim=2) if op == "sum" else data.max(dim=2).values
+    grouped = local.reshape(32 // group, group, batch)
+    expected = grouped.sum(dim=1) if op == "sum" else grouped.max(dim=1).values
+    expected = expected[:, None, :].expand(-1, group, -1).reshape(32, batch)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
+def test_register_max_leaf_permutation():
+    data = torch.arange(32 * 64, dtype=torch.float32).remainder(23).reshape(32, 64) - 11
+    kernel = register_reduction.compile(count=32, batch=2, group=4, op="max", permutation="rotate")
+    actual = kernel(data.to("musa"))
+    local = data.reshape(32, 2, 32).max(dim=2).values.reshape(8, 4, 2).max(dim=1).values
+    expected = local[:, None, :].expand(-1, 4, -1).reshape(32, 2)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
