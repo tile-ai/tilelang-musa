@@ -11,7 +11,7 @@ from tilelang.utils.language import to_buffer_region
 
 from .copy_op import CachePolicy, _annotate_tme_cache
 
-__all__ = ["c2d_im2col_2d", "c2d_im2col_3d"]
+__all__ = ["c2d_im2col_1d", "c2d_im2col_2d", "c2d_im2col_3d"]
 
 
 def _explicit_im2col(img, col, spatial_rank, args, barrier, inner_cache_policy, outer_cache_policy, annotations):
@@ -32,6 +32,40 @@ def _explicit_im2col(img, col, spatial_rank, args, barrier, inner_cache_policy, 
         buffer_region_to_tile_region(dst, "w", [r.extent for r in dst.region]),
         *args,
         annotations=_normalize_annotations(ann),
+    )
+
+
+def c2d_im2col_1d(
+    img: BufferLikeType,
+    col: BufferLikeType,
+    coord_c: tirx.PrimExpr,
+    coord_w: tirx.PrimExpr,
+    coord_n: tirx.PrimExpr,
+    dim_c: tirx.PrimExpr,
+    dim_nw: tirx.PrimExpr,
+    offset_s: tirx.PrimExpr,
+    output_w: tirx.PrimExpr,
+    kernel: int,
+    stride: int,
+    dilation: int,
+    pad: int,
+    *,
+    barrier=None,
+    inner_cache_policy: CachePolicy | int | None = None,
+    outer_cache_policy: CachePolicy | int | None = None,
+    annotations: dict | None = None,
+) -> tirx.PrimExpr:
+    """Load an explicit NWC im2col tile on MP31.
+
+    Coordinates are C/W/N and offset_s selects the convolution tap.
+    A supplied barrier is user-managed, as for the 2D/3D interfaces.
+    output_w and convolution parameters must be host-evaluable.
+    """
+    return _explicit_im2col(
+        img, col, 1,
+        (coord_c, coord_w, coord_n, dim_c, dim_nw, offset_s, output_w,
+         kernel, stride, dilation, pad),
+        barrier, inner_cache_policy, outer_cache_policy, annotations,
     )
 
 

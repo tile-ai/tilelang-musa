@@ -692,8 +692,8 @@ PrimExpr MakeIm2ColTmaDescriptor(const Buffer &global_buffer,
                                  const Array<PrimExpr> &box_dims,
                                  const Array<PrimExpr> &global_stride_bytes) {
   size_t rank = global_buffer->shape.size();
-  ICHECK(rank == 4 || rank == 5)
-      << "MP31 TME im2col requires NHWC or NDHWC input";
+  ICHECK(rank >= 3 && rank <= 5)
+      << "MP31 TME im2col requires NWC, NHWC or NDHWC input";
   Array<PrimExpr> global_shape = Reverse(global_buffer->shape);
   TMEDesc desc{/*rank=*/rank,
                /*data_type=*/GetTmaDescriptorDataType(global_buffer->dtype),

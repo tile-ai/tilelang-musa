@@ -274,7 +274,7 @@ def _explicit_coordinate_kernel(spatial_rank, dtype, mode, stages=0, panel=False
     channels = 256 if panel else 8
     columns = channels if panel else 16
     rows = 4 if panel else 7
-    shape = (2, 5, 6, channels) if spatial_rank == 2 else (2, 4, 5, 6, channels)
+    shape = (2, 6, channels) if spatial_rank == 1 else ((2, 5, 6, channels) if spatial_rank == 2 else (2, 4, 5, 6, channels))
     epochs = 5 if stages else 1
     # Metadata is W/H/D, while tensors use N/[D]/H/W/C.
     stride = (2, 1, 1)
@@ -294,7 +294,14 @@ def _explicit_coordinate_kernel(spatial_rank, dtype, mode, stages=0, panel=False
                 # Refill a sentinel so out-of-bounds must actively write zero.
                 T.fill(shared[stage, :, :], 17)
                 T.sync_threads()
-                if spatial_rank == 2:
+                if spatial_rank == 1:
+                    T.c2d_im2col_1d(
+                        A, shared[stage, :, :], 0, 1, 0, columns, rows,
+                        offsets[0], 5, 3, stride[0], dilation[0], 1,
+                        barrier=barriers[stage] if stages else None,
+                        inner_cache_policy=1, outer_cache_policy=2,
+                    )
+                elif spatial_rank == 2:
                     T.c2d_im2col_2d(
                         A,
                         shared[stage, :, :],
@@ -364,7 +371,7 @@ def _explicit_coordinate_reference(values, spatial_rank, output_shape, stride, d
     epochs, rows, columns = output_shape
     result = torch.zeros(output_shape, dtype=values.dtype)
     output_dims = output_dims or (5, 4, 3)[:spatial_rank]
-    base = 1 if spatial_rank == 2 else 1 + output_dims[0] * output_dims[1]
+    base = 1 if spatial_rank <= 2 else 1 + output_dims[0] * output_dims[1]
     for epoch, row, channel in itertools.product(range(epochs), range(rows), range(columns)):
         remaining = base + row
         coords = []
@@ -379,13 +386,13 @@ def _explicit_coordinate_reference(values, spatial_rank, output_shape, stride, d
 
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)
-@pytest.mark.parametrize("spatial_rank", [2, 3])
+@pytest.mark.parametrize("spatial_rank", [1, 2, 3])
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
 @pytest.mark.parametrize("mode", ["hardware", "fallback", "negative_offset"])
 @pytest.mark.parametrize("execution_backend", ["tvm_ffi", "cython"])
 def test_explicit_im2col_coordinates_and_zero_fill(spatial_rank, dtype, mode, execution_backend):
     program, shape, output_shape, stride, dilation, offsets = _explicit_coordinate_kernel(spatial_rank, dtype, mode)
-    compiled = tilelang.compile(program, out_idx=-1, target={"kind": "musa", "arch": "mp_31"}, execution_backend=execution_backend)
+    compiled = tilelang.compile(program, out_idx=-1, target="musa", execution_backend=execution_backend)
     source = compiled.get_kernel_source()
     assert (f"tl::tme_load_im2col_{spatial_rank}d<" in source) == (mode == "hardware")
     values = (torch.arange(torch.tensor(shape).prod().item()).reshape(shape) % 37).to(getattr(torch, dtype))
@@ -431,11 +438,11 @@ def test_explicit_im2col_dynamic_host_parameters(spatial_rank, execution_backend
 
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)
-@pytest.mark.parametrize("spatial_rank", [2, 3])
+@pytest.mark.parametrize("spatial_rank", [1, 2, 3])
 @pytest.mark.parametrize("stages", [2, 3])
 def test_explicit_im2col_user_barrier_phase_reuse(spatial_rank, stages):
     program, shape, output_shape, stride, dilation, offsets = _explicit_coordinate_kernel(spatial_rank, "float16", "hardware", stages)
-    compiled = tilelang.compile(program, out_idx=-1, target={"kind": "musa", "arch": "mp_31"})
+    compiled = tilelang.compile(program, out_idx=-1, target="musa")
     values = (torch.arange(torch.tensor(shape).prod().item()).reshape(shape) % 37).half()
     expected = _explicit_coordinate_reference(values, spatial_rank, output_shape, stride, dilation, offsets)
     for _ in range(5):
@@ -474,10 +481,10 @@ def test_explicit_im2col_pipeline_stage_reuse(spatial_rank, warp_specialized):
 
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)
-@pytest.mark.parametrize("spatial_rank", [2, 3])
+@pytest.mark.parametrize("spatial_rank", [1, 2, 3])
 def test_explicit_im2col_physical_panels(spatial_rank):
     program, shape, output_shape, stride, dilation, offsets = _explicit_coordinate_kernel(spatial_rank, "float32", "hardware", panel=True)
-    compiled = tilelang.compile(program, out_idx=-1, target={"kind": "musa", "arch": "mp_31"})
+    compiled = tilelang.compile(program, out_idx=-1, target="musa")
     assert compiled.get_kernel_source().count(f"tl::tme_load_im2col_{spatial_rank}d<") == 4
     values = (torch.arange(torch.tensor(shape).prod().item()).reshape(shape) % 37).float()
     expected = _explicit_coordinate_reference(values, spatial_rank, output_shape, stride, dilation, offsets)
@@ -505,6 +512,25 @@ def test_explicit_im2col_rejects_invalid_tile_or_parameters(spatial_rank, invali
     message = "single 2D tile" if invalid == "tile" else "depend only on kernel arguments"
     with pytest.raises(tvm.error.InternalError, match=message):
         tilelang.compile(program, out_idx=-1, target={"kind": "musa", "arch": "mp_31"})
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("execution_backend", ["tvm_ffi", "cython"])
+def test_explicit_im2col_1d_dynamic_host_parameters(execution_backend):
+    @T.prim_func
+    def program(A: T.Tensor((2, 6, 8), T.float16), C: T.Tensor((1, 7, 16), T.float16), width: T.int32, pad: T.int32):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared((7, 16), T.float16)
+            T.c2d_im2col_1d(A, shared, 0, 1, 0, 16, 7, 1, width, 3, 2, 1, pad)
+            T.sync_threads()
+            T.copy(shared, C[0, :, :], prefer_instruction="sync")
+
+    compiled = tilelang.compile(program, out_idx=[1], target="musa", execution_backend=execution_backend)
+    assert "tl::tme_load_im2col_1d(" in compiled.get_kernel_source()
+    values = (torch.arange(2 * 6 * 8).reshape(2, 6, 8) % 37).half()
+    for width, pad in ((5, 1), (4, 0), (5, 1)):
+        expected = _explicit_coordinate_reference(values, 1, (1, 7, 16), (2,), (1,), (1,), (width,), pad)
+        torch.testing.assert_close(compiled(values.to("musa"), width, pad).cpu(), expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

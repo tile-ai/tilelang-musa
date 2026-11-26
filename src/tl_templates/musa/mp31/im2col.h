@@ -6,6 +6,26 @@ namespace tl {
 
 template <CacheHint inner_hint = CacheHint::CACHE_NORMAL,
           CacheHint outer_hint = CacheHint::CACHE_NORMAL>
+TL_DEVICE void tme_load_im2col_1d(const MUtensorDescriptor &descriptor,
+                                 uint32_t barrier_id, void *smem_ptr, int c,
+                                 int w, int n, int dim_c, int dim_nw,
+                                 int offset_w, int output_w, __musa::i3 conv,
+                                 SwizzleLayout swizzle) {
+  __musa::i2 dims = {dim_c, dim_nw};
+  __musa::i3 coords = {c, w, n};
+  // SDK memcpy_async does not expose cache hints. Use the MTCC builtin.
+  __musa_tme_ld_im2col_3d(
+      barrier_id, (void _AS3 *)smem_ptr,
+      reinterpret_cast<unsigned long long>(&descriptor), dims, coords,
+      static_cast<int>(static_cast<uint8_t>(offset_w)), output_w, conv,
+      EncodeSwizzleGranularity(swizzle.swizzle_granularity),
+      EncodeSwizzleStride(swizzle.swizzle_stride),
+      EncodeSwizzleLine(swizzle.swizzle_line), __musa::SZ_NONE,
+      static_cast<int>(inner_hint), static_cast<int>(outer_hint), 0);
+}
+
+template <CacheHint inner_hint = CacheHint::CACHE_NORMAL,
+          CacheHint outer_hint = CacheHint::CACHE_NORMAL>
 TL_DEVICE void tme_load_im2col_2d(const MUtensorDescriptor &descriptor,
                                   uint32_t barrier_id, void *smem_ptr, int c,
                                   int w, int h, int n, int dim_c, int dim_nhw,

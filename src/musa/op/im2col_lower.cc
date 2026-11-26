@@ -166,9 +166,12 @@ Stmt LowerExplicitIm2Col(const ExplicitIm2ColNode &op, const LowerArgs &args,
         values.push_back(value);
       // MTCC requires output/conv vectors to be kernel arguments or
       // constants. LowerTMEIntrin materializes these uniform values on host.
-      values.push_back(Call(DataType::Handle(),
-                            Op::Get("tl.musa.make_im2col_params"),
-                            op.output_dims));
+      if (op.spatial_rank == 1)
+        values.push_back(op.output_dims[0]);
+      else
+        values.push_back(Call(DataType::Handle(),
+                              Op::Get("tl.musa.make_im2col_params"),
+                              op.output_dims));
       values.push_back(Call(
           DataType::Handle(), Op::Get("tl.musa.make_im2col_params"),
           {PackSpatialBytes(op.paddings, 0), PackSpatialBytes(op.strides, 1),

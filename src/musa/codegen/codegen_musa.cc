@@ -2421,12 +2421,14 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
   } else if (op->op.same_as(tl::tma_load_im2col()) &&
              op->annotations.count("musa_spatial_rank")) {
     int rank = Downcast<IntImm>(op->annotations.at("musa_spatial_rank"))->value;
-    ICHECK(rank == 2 || rank == 3);
-    const bool is_2d = rank == 2;
-    ICHECK_EQ(op->args.size(), is_2d ? 18U : 20U);
+    ICHECK_GE(rank, 1);
+    ICHECK_LE(rank, 3);
+    ICHECK_EQ(op->args.size(), static_cast<size_t>(14 + 2 * rank));
     need_mp31_im2col_h_ = true;
-    os << GetTmeCacheCallee(op, is_2d ? "tl::tme_load_im2col_2d"
-                                      : "tl::tme_load_im2col_3d")
+    static const char *callees[] = {"tl::tme_load_im2col_1d",
+                                    "tl::tme_load_im2col_2d",
+                                    "tl::tme_load_im2col_3d"};
+    os << GetTmeCacheCallee(op, callees[rank - 1])
        << "(";
     const size_t scalar_count = op->args.size() - 5;
     for (size_t i = 0; i < scalar_count; ++i) {
