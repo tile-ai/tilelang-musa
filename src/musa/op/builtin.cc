@@ -11,6 +11,21 @@ namespace tvm {
 namespace tl {
 namespace musa {
 
+const Op &vectorized_rng_rand() {
+  static const Op &op = Op::Get("tl.musa.vectorized_rng_rand");
+  return op;
+}
+
+const Op &vectorized_rng_uniform() {
+  static const Op &op = Op::Get("tl.musa.vectorized_rng_uniform");
+  return op;
+}
+
+const Op &vectorized_rng_normal() {
+  static const Op &op = Op::Get("tl.musa.vectorized_rng_normal");
+  return op;
+}
+
 const Op &barrier_alloc() {
   static const Op &op = Op::Get("tl.musa.barrier_alloc");
   return op;
@@ -57,6 +72,26 @@ const Op &lsu_ld_volatile_cache_hint() {
 
 using namespace tvm;
 using namespace tvm::tirx;
+
+// Carry the logical iteration through VectorizeLoop. Codegen advances the
+// implicit RNG state once for each result lane, without scalarizing memory ops.
+TVM_REGISTER_OP("tl.musa.vectorized_rng_rand")
+    .set_num_inputs(-1)
+    .set_attr<TVectorizable>("TVectorizable", true)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TVM_REGISTER_OP("tl.musa.vectorized_rng_uniform")
+    .set_num_inputs(-1)
+    .set_attr<TVectorizable>("TVectorizable", true)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TVM_REGISTER_OP("tl.musa.vectorized_rng_normal")
+    .set_num_inputs(-1)
+    .set_attr<TVectorizable>("TVectorizable", true)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
 
 TVM_REGISTER_OP("tl.musa.clamp")
     .set_num_inputs(3)

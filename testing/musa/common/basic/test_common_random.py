@@ -79,6 +79,33 @@ def _draw(kind):
     return T.rng_rand() if kind == "uint32" else T.rng_rand_float(bit=int(kind[-2:]), dist=kind[:-2])
 
 
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("kind", _KINDS)
+@pytest.mark.parametrize("lanes", [4, 8])
+def test_vectorized_rng_matches_serial_state_updates(kind, lanes):
+    dtype = "uint32" if kind == "uint32" else "float" + kind[-2:]
+
+    def program(vectorized):
+        @T.prim_func
+        def kernel(Out: T.Tensor((128, lanes), dtype)):
+            with T.Kernel(1, threads=128):
+                tx = T.get_thread_binding()
+                T.rng_init(42)
+                if vectorized:
+                    for j in T.vectorized(lanes):
+                        Out[tx, j] = _draw(kind)
+                else:
+                    for j in T.serial(lanes):
+                        Out[tx, j] = _draw(kind)
+
+        return kernel
+
+    scalar = tilelang.compile(program(False), target="musa", out_idx=[0])
+    vector = tilelang.compile(program(True), target="musa", out_idx=[0])
+    assert "random_values" in vector.get_kernel_source()
+    assert torch.equal(vector().cpu(), scalar().cpu())
+
+
 def _lower(func):
     target = tvm.target.Target(_TARGET)
     with target, tvm.transform.PassContext():

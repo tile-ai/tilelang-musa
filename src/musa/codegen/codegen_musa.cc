@@ -1714,6 +1714,23 @@ std::string CodeGenMUSA::CurrentRandomState() {
   return random_state_;
 }
 
+void CodeGenMUSA::PrintRandomDraw(DataType dtype, const std::string &draw,
+                                  std::ostream &os) {
+  need_random_h_ = true;
+  if (dtype.is_scalar()) {
+    os << draw;
+    return;
+  }
+  const std::string result = name_supply_->FreshName("random_values");
+  PrintIndent();
+  PrintType(dtype, stream);
+  stream << ' ' << result << ";\n";
+  for (int lane = 0; lane < dtype.lanes(); ++lane) {
+    PrintVecElemStore(result, dtype, lane, draw);
+  }
+  os << result;
+}
+
 bool CodeGenMUSA::PrintIEEEMath(const CallNode *op, std::ostream &os) {
   std::string name;
   size_t operands = 2;
@@ -1830,6 +1847,24 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     stream << generator << ' ' << state << ";\n";
     os << "tl::rng_init(" << counters[0] << ", " << counters[1] << ", "
        << counters[2] << ", &" << state << ')';
+    return;
+  } else if (op->op.same_as(tl::musa::vectorized_rng_rand()) ||
+             op->op.same_as(tl::musa::vectorized_rng_uniform()) ||
+             op->op.same_as(tl::musa::vectorized_rng_normal())) {
+    ICHECK_GE(op->args.size(), 1U);
+    const DataType scalar = op->dtype.element_of();
+    std::string draw;
+    if (op->op.same_as(tl::musa::vectorized_rng_rand())) {
+      ICHECK(scalar == DataType::UInt(32));
+      draw = "tl::rng_rand(&" + CurrentRandomState() + ")";
+    } else {
+      ICHECK(scalar == DataType::Float(32) || scalar == DataType::Float(64));
+      draw = "tl::rng_rand_float<" + std::to_string(scalar.bits()) + ", " +
+             (op->op.same_as(tl::musa::vectorized_rng_normal()) ? "true"
+                                                                : "false") +
+             ">(&" + CurrentRandomState() + ")";
+    }
+    PrintRandomDraw(op->dtype, draw, os);
     return;
   } else if (op->op.same_as(tl::rng_rand())) {
     ICHECK(op->args.empty() && op->dtype == DataType::UInt(32));

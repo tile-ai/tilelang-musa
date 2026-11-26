@@ -818,6 +818,10 @@ TVM_DLL const Op &mvb_stage_index();
 
 namespace musa {
 
+TVM_DLL const Op &vectorized_rng_rand();
+TVM_DLL const Op &vectorized_rng_uniform();
+TVM_DLL const Op &vectorized_rng_normal();
+
 // Automatic T.gemm selection only; explicit matrix APIs remain explicit.
 static constexpr const char *kDisableSQMMA = "tl.disable_sqmma";
 static constexpr const char *kDisableWMMA = "tl.disable_wmma";

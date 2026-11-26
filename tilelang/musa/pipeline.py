@@ -22,7 +22,7 @@ from tilelang.musa.transform.fragment_vectorize import (
 from tilelang.musa.transform.legacy_sqmma_layout import ResolveLegacySQMMALayouts
 from tilelang.musa.transform.legalize_fp4 import LegalizeFP4MemoryAccess
 from tilelang.musa.transform.legalize_tf32 import LegalizeTF32Constants
-from tilelang.musa.transform.random_scope import PreserveRandomScopes
+from tilelang.musa.transform.random_scope import PreserveRandomScopes, VectorizeRandomDraws
 from tilelang.musa.transform.shared_alignment import RecordSQMMAAlignment
 from tilelang.musa.transform.shared_update_vectorize import GroupSharedUpdates
 
@@ -74,6 +74,7 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.ReducerPlanAndMaterialize()(mod)
     LayoutVisual(mod)
     mod = MarkScalarFragmentLoops(disable_fragment_vectorize(pass_ctx))(mod)
+    mod = VectorizeRandomDraws(mod)
     mod = tilelang.transform.LowerTileOp()(mod)
     mod = tilelang.musa.transform.LowerExplicitAsyncCopy()(mod)
     mod = LowerScalarFragmentLoops(mod)

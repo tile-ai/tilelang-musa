@@ -101,6 +101,8 @@ private:
 
   std::string random_state_;
   std::string CurrentRandomState();
+  void PrintRandomDraw(DataType dtype, const std::string &draw,
+                       std::ostream &os);
   bool need_random_h_{false};
   bool PrintIEEEMath(const CallNode *op, std::ostream &os);
 
