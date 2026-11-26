@@ -244,7 +244,12 @@ def set_random_seed(seed: int = 42) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    if torch.cuda.is_available():
+    from tilelang.backend.runtime_device import preferred_runtime_device
+
+    runtime = preferred_runtime_device()
+    if runtime is not None and runtime.manual_seed_all is not None:
+        runtime.manual_seed_all(seed)
+    elif torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
 

@@ -11,10 +11,7 @@ from tilelang.backend.runtime_device import RuntimeDevice, register_runtime_devi
 
 
 def _current_device() -> torch.device:
-    torch.musa._lazy_init()
-    current_device = getattr(torch._C, "_musa_getDevice", None)
-    device_id = current_device() if current_device is not None else torch.musa.current_device()
-    return torch.device("musa", device_id)
+    return torch.device("musa", torch.musa.current_device())
 
 
 def _device_guard(device: torch.device):
@@ -41,12 +38,21 @@ register_runtime_device(
         current_device=_current_device,
         device_guard=_device_guard,
         tvm_device=_tvm_device,
-        is_available=torch.musa.is_available,
+        is_available=lambda: torch.musa.is_available(),
         synchronize=_synchronize,
         benchmark=_benchmark,
+        priority=100,
+        event=torch.musa.Event,
+        manual_seed_all=lambda seed: torch.musa.manual_seed_all(seed),
     ),
     override=True,
 )
+
+
+# Runtime registration happens after common utilities are imported by JIT.
+from tilelang.utils.device import _refresh_runtime_defaults  # noqa: E402
+
+_refresh_runtime_defaults()
 
 
 def _mark_runtime_shutdown() -> None:

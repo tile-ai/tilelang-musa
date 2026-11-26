@@ -1,4 +1,5 @@
 import os
+import sys
 
 import torch
 
@@ -33,7 +34,29 @@ else:
     Event = None
 
 
+GPUEvent = Event
+
+
+def _preferred_runtime():
+    # Avoid loading backend modules while package initialization is in flight.
+    module = sys.modules.get("tilelang.backend.runtime_device")
+    select = getattr(module, "preferred_runtime_device", None)
+    return select() if select is not None else None
+
+
+def _refresh_runtime_defaults():
+    """Refresh cached event aliases after a runtime backend registers."""
+    global Event, GPUEvent
+    runtime = _preferred_runtime()
+    if runtime is not None and runtime.event is not None:
+        Event = runtime.event
+    GPUEvent = Event
+
+
 def get_current_device():
+    runtime = _preferred_runtime()
+    if runtime is not None:
+        return runtime.current_device()
     device = None
     if IS_CUDA:
         device = torch.cuda.current_device()
@@ -91,6 +114,11 @@ def get_max_dynamic_shared_memory(device: int | torch.device | None = None) -> i
 
 def device_synchronize(device: int | torch.device | None = None) -> None:
     """Synchronize CUDA/HIP, MPS, or NPU, preferring CUDA when no device is given."""
+    runtime = _preferred_runtime()
+    if runtime is not None and (device is None or isinstance(device, int)):
+        with runtime.device_guard(device):
+            runtime.synchronize()
+        return
     if device is None:
         if IS_CUDA:
             torch.cuda.synchronize()
@@ -102,6 +130,14 @@ def device_synchronize(device: int | torch.device | None = None) -> None:
             raise RuntimeError("No device is available")
         return
 
+    from tilelang.backend.runtime_device import resolve_runtime_device
+
+    if not isinstance(device, int):
+        runtime = resolve_runtime_device(torch.device(device).type, allow_missing=True)
+        if runtime is not None and runtime.synchronize is not None:
+            with runtime.device_guard(device):
+                runtime.synchronize()
+            return
     device_type = "cuda" if isinstance(device, int) else torch.device(device).type
     if device_type == "cuda":
         torch.cuda.synchronize(device)
@@ -123,3 +159,6 @@ def get_available_cpu_count() -> int:
     except AttributeError:
         cpu_count = os.cpu_count()
     return max(1, cpu_count or 1)
+
+
+_refresh_runtime_defaults()

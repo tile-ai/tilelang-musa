@@ -26,6 +26,10 @@ class RuntimeDevice:
     is_available: Callable[[], bool] | None = None
     synchronize: Callable[[], None] | None = None
     benchmark: Callable[..., Any] | None = None
+    # Positive priorities may select backend-owned defaults before legacy APIs.
+    priority: int = 0
+    event: Callable[..., Any] | None = None
+    manual_seed_all: Callable[[int], None] | None = None
 
     def normalize_device(self, device: Any | None) -> Any:
         if device is None or getattr(device, "index", None) is None:
@@ -54,7 +58,15 @@ def resolve_runtime_device(target: str | Target, *, allow_missing: bool = False)
 
 def available_benchmark_device() -> RuntimeDevice | None:
     """Find an explicitly registered, available timing backend."""
-    for runtime in _RUNTIME_DEVICES.values():
+    for runtime in sorted(_RUNTIME_DEVICES.values(), key=lambda item: item.priority, reverse=True):
         if runtime.benchmark is not None and runtime.is_available is not None and runtime.is_available():
+            return runtime
+    return None
+
+
+def preferred_runtime_device() -> RuntimeDevice | None:
+    """Return an available registration that opts into default selection."""
+    for runtime in sorted(_RUNTIME_DEVICES.values(), key=lambda item: item.priority, reverse=True):
+        if runtime.priority > 0 and runtime.is_available is not None and runtime.is_available():
             return runtime
     return None

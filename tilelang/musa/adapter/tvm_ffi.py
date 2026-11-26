@@ -14,6 +14,15 @@ _manual_dlpack = ContextVar("tilelang_musa_manual_dlpack", default=True)
 
 
 class MUSATVMFFIKernelAdapter(TVMFFIKernelAdapter):
+    @staticmethod
+    def get_current_device_functor():
+        from ..runtime import _current_device
+        return _current_device
+
+    @staticmethod
+    def get_current_stream_functor(device=None):
+        return lambda: int(torch.musa.current_stream(device).musa_stream)
+
     def _invoke_executable(self, executable, args):
         if not _manual_dlpack.get():
             return executable(*args)

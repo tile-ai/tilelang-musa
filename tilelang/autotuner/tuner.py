@@ -440,12 +440,23 @@ class AutoTuner:
             elaborate_func = self._default_elaborate
         return compile_func, elaborate_func
 
+    def _selected_runtime_device(self):
+        from tilelang.backend.runtime_device import resolve_runtime_device
+        from tilelang.backend.target import determine_target
+
+        target = self.compile_args.target
+        if target is None or (isinstance(target, str) and target == "auto"):
+            target = determine_target(target)
+        return resolve_runtime_device(Target(target), allow_missing=True)
+
     def _resolve_grouped_compile_mode(
         self,
         enable_grouped_compile: bool,
         group_compile_size: int,
     ) -> tuple[str, str, bool, str]:
-        target_kind = self.compile_args.target.kind.name if isinstance(self.compile_args.target, Target) else str(self.compile_args.target)
+        from tilelang.backend.target import determine_target
+
+        target_kind = Target(determine_target(self.compile_args.target)).kind.name
         execution_backend = str(self.compile_args.execution_backend)
         grouped_compile_requested = enable_grouped_compile and group_compile_size > 1
         grouped_compile_active = grouped_compile_requested and target_kind == "cuda" and execution_backend == "tvm_ffi"
@@ -497,6 +508,15 @@ class AutoTuner:
         futures: list[concurrent.futures.Future] = []
         future_to_unit: dict[concurrent.futures.Future, list[UnitItem]] = {}
 
+        runtime = self._selected_runtime_device()
+        selected_device = runtime.current_device() if runtime is not None else None
+
+        def runtime_device_wrapper(func):
+            def inner(**config_arg):
+                with runtime.device_guard(selected_device):
+                    return func(**config_arg)
+            return inner
+
         def cuda_device_wrapper(func: Callable[..., Any], device: int):
             def inner(**config_arg):
                 torch.cuda.set_device(device)
@@ -506,14 +526,18 @@ class AutoTuner:
 
         def get_compile_func():
             compile_impl = compile_func
-            if torch.cuda.is_available():
+            if runtime is not None:
+                compile_impl = runtime_device_wrapper(compile_func)
+            elif torch.cuda.is_available():
                 device = torch.cuda.current_device()
                 compile_impl = cuda_device_wrapper(compile_func, device)
             return compile_impl
 
         def get_elaborate_func():
             elaborate_impl = elaborate_func
-            if torch.cuda.is_available():
+            if runtime is not None:
+                elaborate_impl = runtime_device_wrapper(elaborate_func)
+            elif torch.cuda.is_available():
                 device = torch.cuda.current_device()
                 elaborate_impl = cuda_device_wrapper(elaborate_func, device)
             return elaborate_impl
@@ -581,7 +605,7 @@ class AutoTuner:
                 logger.warning("Failed to bind benchmark worker to cuda:%s", worker_device)
                 logger.debug("Error: %s", traceback.format_exc())
 
-        benchmark_device = worker_device if torch.cuda.is_available() and target_kind == "cuda" else None
+        benchmark_device = worker_device if target_kind == "cuda" and torch.cuda.is_available() else None
 
         def _call_benchmark_target(
             jit_kernel: tilelang.JITKernel,
@@ -596,6 +620,12 @@ class AutoTuner:
                     benchmark_device=benchmark_device,
                 )
 
+            from tilelang.backend.runtime_device import resolve_runtime_device
+
+            runtime = resolve_runtime_device(target_kind, allow_missing=True)
+            if runtime is not None:
+                with runtime.device_guard(worker_device):
+                    return invoke()
             if benchmark_device is None:
                 return invoke()
             with torch.cuda.device(benchmark_device):
@@ -770,7 +800,11 @@ class AutoTuner:
         benchmark_devices: list[int] | None,
         target_kind: str,
     ) -> tuple[bool, list[int]]:
-        current_device = torch.cuda.current_device() if torch.cuda.is_available() else 0
+        from tilelang.backend.runtime_device import resolve_runtime_device
+
+        runtime = resolve_runtime_device(target_kind, allow_missing=True)
+        current_device = (runtime.current_device().index if runtime is not None
+                          else (torch.cuda.current_device() if target_kind == "cuda" and torch.cuda.is_available() else 0))
         single_device = [current_device]
 
         if not benchmark_multi_gpu:

@@ -105,3 +105,17 @@ def test_execution_backend_rejects_invalid_name():
     target = Target({"kind": "musa", "arch": "mp_31"})
     with pytest.raises(ValueError, match="Invalid execution backend"):
         get_backend("musa").resolve_execution_backend("nvrtc", target)
+
+
+@tilelang.testing.requires_musa
+def test_musa_detector_priority_over_legacy(monkeypatch):
+    musa = target_registry._TARGET_DETECTORS["musa"]
+    assert musa.priority > 0
+    legacy = target_registry.TargetDetectorSpec("legacy", lambda: "cuda")
+    monkeypatch.setattr(target_registry, "_TARGET_DETECTORS", {
+        "legacy": legacy, "musa": replace(musa, detect=lambda: "musa"),
+    })
+    assert target_registry.auto_detect_target() == "musa"
+    assert Target("cuda").kind.name == "cuda"
+    monkeypatch.setitem(target_registry._TARGET_DETECTORS, "musa", replace(musa, detect=lambda: None))
+    assert target_registry.auto_detect_target() == "cuda"

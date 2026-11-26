@@ -237,6 +237,7 @@ if not env.is_light_import():
     from . import metal as metal  # noqa: F401
     from . import webgpu as webgpu  # noqa: F401
     from . import musa as musa  # noqa: F401
+    from .utils.device import GPUEvent as GPUEvent  # noqa: F401
 
     if env.get_lower_trace_mode() is not None:
         from .tools.lower_trace import enable as _lower_trace_enable

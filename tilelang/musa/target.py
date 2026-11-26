@@ -110,5 +110,5 @@ def target_is_mp31(target: Target) -> bool:
     return _target_ffi_api().TargetIsMP31(target)
 
 
-register_target_detector("musa", _detect_musa_target, override=True)
+register_target_detector("musa", _detect_musa_target, priority=100, override=True)
 register_target_normalizer("musa", normalize_musa_target, override=True)

@@ -73,13 +73,15 @@ def do_bench(
     Returns:
         Runtime in milliseconds (float) or list of quantile values if quantiles specified
     """
-    from tilelang.backend.runtime_device import available_benchmark_device, resolve_runtime_device
+    from tilelang.backend.runtime_device import available_benchmark_device, preferred_runtime_device, resolve_runtime_device
 
     registered = None
     if device is not None and not isinstance(device, int):
         registered = resolve_runtime_device(torch.device(device).type, allow_missing=True)
-    elif device is None and Event is None and backend != "wall":
-        registered = available_benchmark_device()
+    elif backend != "wall":
+        registered = preferred_runtime_device()
+        if registered is None and device is None and Event is None:
+            registered = available_benchmark_device()
     if registered is not None and registered.benchmark is not None:
         return registered.benchmark(
             fn,

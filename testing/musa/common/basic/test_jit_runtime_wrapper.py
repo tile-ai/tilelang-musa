@@ -781,3 +781,91 @@ def test_installed_package_uses_tilelang_musa_distribution_metadata(tmp_path: Pa
 
     assert compute_version() == "1.2.3+musa"
     assert requested_distributions == ["tilelang_musa"]
+
+
+@pytest.fixture
+def musa_cuda_alias(monkeypatch):
+    def unexpected(*args, **kwargs):
+        raise AssertionError("MUSA automatic selection called a CUDA API")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for name in ("_lazy_init", "current_device", "current_stream", "manual_seed_all", "synchronize"):
+        monkeypatch.setattr(torch.cuda, name, unexpected)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("backend", ["tvm_ffi", "cython"])
+@pytest.mark.parametrize("output_only", [False, True])
+def test_musa_runtime_priority_launch(musa_cuda_alias, backend, output_only):
+    if output_only:
+        @T.prim_func
+        def program(B: T.Tensor((128,), T.float32)):
+            with T.Kernel(1, threads=128):
+                B[T.get_thread_binding()] = 17
+        kernel = tilelang.compile(program, target="auto", execution_backend=backend, out_idx=[0])
+    else:
+        @T.prim_func
+        def program(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), T.float32)):
+            with T.Kernel(1, threads=128):
+                tx = T.get_thread_binding()
+                B[tx] = A[tx] + 1
+        kernel = tilelang.compile(program, target="auto", execution_backend=backend, out_idx=[1])
+    assert kernel.target.kind.name == "musa"
+    stream = torch.musa.Stream()
+    with torch.musa.stream(stream):
+        actual = kernel() if output_only else kernel(torch.arange(128, dtype=torch.float32, device="musa"))
+    stream.synchronize()
+    expected = torch.full((128,), 17.) if output_only else torch.arange(128).float() + 1
+    assert actual.device.type == "musa"
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
+def test_musa_runtime_priority_defaults(musa_cuda_alias, monkeypatch):
+    from tilelang.utils import device as device_utils
+    from tilelang.backend.runtime_device import preferred_runtime_device
+    assert preferred_runtime_device().target_kind == "musa"
+    assert device_utils.GPUEvent is torch.musa.Event
+    assert tilelang.GPUEvent is torch.musa.Event
+    assert device_utils.get_current_device() == torch.device("musa", torch.musa.current_device())
+    device_utils.device_synchronize()
+    device_utils.device_synchronize(torch.device("musa", torch.musa.current_device()))
+    calls = []
+    monkeypatch.setattr(torch, "manual_seed", lambda seed: None)
+    monkeypatch.setattr(torch.musa, "manual_seed_all", calls.append)
+    tilelang.testing.set_random_seed(17)
+    assert calls == [17]
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("private_init_fails", [False, True])
+def test_musa_runtime_priority_functors(musa_cuda_alias, monkeypatch, private_init_fails):
+    from types import SimpleNamespace
+    from tilelang.musa.adapter import MUSATVMFFIKernelAdapter
+    torch.musa._lazy_init()
+    if private_init_fails:
+        def unavailable():
+            raise RuntimeError("private initialization unavailable")
+        monkeypatch.setattr(torch.musa, "_lazy_init", unavailable)
+        monkeypatch.setattr(torch.musa, "current_device", lambda: 0)
+        monkeypatch.setattr(torch.musa, "current_stream", lambda device=None: SimpleNamespace(musa_stream=123))
+        assert MUSATVMFFIKernelAdapter.get_current_device_functor()() == torch.device("musa", 0)
+        assert MUSATVMFFIKernelAdapter.get_current_stream_functor()() == 123
+    else:
+        stream = torch.musa.Stream()
+        with torch.musa.stream(stream):
+            assert MUSATVMFFIKernelAdapter.get_current_stream_functor()() == int(stream.musa_stream)
+            assert MUSATVMFFIKernelAdapter.get_current_device_functor()() == torch.device("musa", torch.musa.current_device())
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("target,kind", [("auto", "musa"), ("musa", "musa"), ("cuda", None), ("llvm", None)])
+def test_musa_runtime_priority_autotuner(musa_cuda_alias, target, kind):
+    from tilelang.autotuner import AutoTuner
+    from tilelang.autotuner.param import CompileArgs
+    tuner = AutoTuner(lambda: None, [])
+    tuner.compile_args = CompileArgs(target=target)
+    runtime = tuner._selected_runtime_device()
+    assert (None if runtime is None else runtime.target_kind) == kind
+    if kind == "musa":
+        multi, devices = tuner._resolve_benchmark_devices(False, None, kind)
+        assert not multi and devices == [torch.musa.current_device()]
