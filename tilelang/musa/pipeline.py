@@ -158,7 +158,7 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.musa.transform.MergeAsyncCopyGuards()(mod)
     mod = tilelang.transform.MakePackedAPI()(mod)
     mod = tilelang.transform.Simplify()(mod)
-    mod = tilelang.transform.LowerDeviceKernelLaunch()(mod)
+    mod = tilelang.musa.transform.LowerDeviceKernelLaunch()(mod)
     return mod
 
 

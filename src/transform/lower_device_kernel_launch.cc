@@ -12,6 +12,7 @@
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
+#include "common/attr.h"
 #include "common/storage_size.h"
 #include "runtime/thread_storage_scope.h"
 #include "tir/transforms/ir_utils.h"
@@ -42,6 +43,17 @@ struct KernelInfo {
   // `launch_args` to be in terms of the calling scope.
   Array<Var> params;
 
+  // Keep the original signature for launch-expression substitution. Only the
+  // device ABI and its call arguments may omit unused scalar parameters.
+  bool prune_unused_scalar_params{false};
+  std::unordered_set<const VarNode *> device_vars;
+
+  bool KeepParam(size_t index) const {
+    const Var &param = params[index];
+    return !prune_unused_scalar_params || param->dtype.is_handle() ||
+           device_vars.count(param.get());
+  }
+
   // The launch parameters that should annotate the PrimFunc, if the
   // kernel is ever called from the host.
   Array<String> launch_params;
@@ -63,15 +75,34 @@ struct KernelInfo {
 /*!
  * \brief Visitor class to collect device-side program information.
  */
-class DeviceInfoCollector : public StmtVisitor {
+class DeviceInfoCollector : public StmtExprVisitor {
 public:
-  static KernelInfo Collect(const GlobalVar &gvar, const PrimFunc &func) {
+  static KernelInfo Collect(const GlobalVar &gvar, const PrimFunc &func,
+                            bool prune_unused_scalar_params) {
     DeviceInfoCollector collector;
     collector.info_.target =
         func->GetAttr<Target>(tvm::attr::kTarget).value().WithoutHost();
     collector.info_.params = func->params;
+    // Host functions retain Var-keyed descriptor metadata and do not need
+    // device-use analysis. Source kernels also keep their opaque signature.
+    collector.info_.prune_unused_scalar_params =
+        prune_unused_scalar_params &&
+        collector.info_.target->GetTargetDeviceType() != kDLCPU &&
+        !func->GetAttr<String>(tl::attr::kCodeBlockSource);
 
     collector(func->body);
+
+    // Device codegen also emits descriptor initialization from these attrs.
+    if (collector.info_.prune_unused_scalar_params) {
+      if (auto descriptors = func->GetAttr<Map<String, Array<PrimExpr>>>(
+              "tma_descriptor_args")) {
+        for (const auto &[name, args] : descriptors.value()) {
+          for (const auto &arg : args) {
+            collector.VisitExpr(arg);
+          }
+        }
+      }
+    }
 
     // Cluster dims are promoted to a PrimFunc attr by LowerOpaqueBlock.
     if (auto opt = func->GetAttr<Array<Integer>>("cluster_dims")) {
@@ -117,6 +148,34 @@ public:
   }
 
 private:
+  void VisitExpr(const PrimExpr &expr) final {
+    // Preserve the original statement-only walk when pruning is disabled.
+    if (info_.prune_unused_scalar_params) {
+      StmtExprVisitor::VisitExpr(expr);
+    }
+  }
+
+  void VisitExpr_(const VarNode *op) final { info_.device_vars.insert(op); }
+
+  void VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(builtin::tvm_access_ptr())) {
+      ICHECK_EQ(op->args.size(), 5U);
+      // LowerIntrin emits data + offset; extent and mask are metadata.
+      VisitExpr(op->args[1]);
+      VisitExpr(op->args[2]);
+      return;
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitBufferDef(const Buffer &buffer, bool alloc_data) final {
+    // FlattenBuffer has already moved external shape/stride dependencies into
+    // address expressions. Actual allocation sizes still generate device code.
+    if (alloc_data) {
+      StmtExprVisitor::VisitBufferDef(buffer, alloc_data);
+    }
+  }
+
   PrimExpr GetArgument(const String &launch_param) const {
     if (launch_param ==
         tvm::runtime::launch_param::kUseDynamicSharedMemoryTag) {
@@ -153,6 +212,13 @@ private:
             thread_tag.rfind("blockIdx.", 0) == 0) {
           info_.launch_params.push_back(iv->thread_tag);
         }
+      }
+      if (info_.prune_unused_scalar_params &&
+          (iv->thread_tag == "blockIdx.x" || iv->thread_tag == "blockIdx.y" ||
+           iv->thread_tag == "blockIdx.z")) {
+        // Launch extents are host expressions, not device uses.
+        VisitStmt(op->body);
+        return;
       }
     }
 
@@ -267,6 +333,15 @@ public:
         auto write_ptr = func.CopyOnWrite();
         write_ptr->ret_type = VoidType();
         write_ptr->body = ReturnRemover::Apply(write_ptr->body);
+        if (info.prune_unused_scalar_params) {
+          Array<Var> params;
+          for (size_t index = 0; index < info.params.size(); ++index) {
+            if (info.KeepParam(index)) {
+              params.push_back(info.params[index]);
+            }
+          }
+          write_ptr->params = params;
+        }
       }
 
       func =
@@ -384,8 +459,10 @@ private:
 
     Array<PrimExpr> call_args;
     call_args.push_back(StringImm(dev_info.global_symbol));
-    for (PrimExpr arg : node->args) {
-      call_args.push_back(arg);
+    for (size_t index = 0; index < node->args.size(); ++index) {
+      if (dev_info.KeepParam(index)) {
+        call_args.push_back(node->args[index]);
+      }
     }
     for (const auto &launch_arg : dev_info.launch_args) {
       call_args.push_back(Substitute(launch_arg, param_map));
@@ -404,15 +481,16 @@ private:
 
 namespace transform {
 
-tvm::transform::Pass LowerDeviceKernelLaunch() {
-  auto pass_func = [](IRModule mod,
-                      const tirx::transform::PassContext &ctx) -> IRModule {
-    auto mutator = [&mod]() {
+tvm::transform::Pass LowerDeviceKernelLaunch(bool prune_unused_scalar_params) {
+  auto pass_func = [prune_unused_scalar_params](
+                       IRModule mod,
+                       const tirx::transform::PassContext &ctx) -> IRModule {
+    auto mutator = [&mod, prune_unused_scalar_params]() {
       std::unordered_map<const GlobalVarNode *, KernelInfo> device_info_map;
       for (const auto &[gvar, base_func] : mod->functions) {
         if (auto prim_func = base_func.as<PrimFunc>()) {
-          device_info_map[gvar.get()] =
-              DeviceInfoCollector::Collect(gvar, prim_func.value());
+          device_info_map[gvar.get()] = DeviceInfoCollector::Collect(
+              gvar, prim_func.value(), prune_unused_scalar_params);
         }
       }
       return DeviceKernelMutator(std::move(device_info_map));
@@ -457,10 +535,14 @@ tvm::transform::Pass LowerDeviceKernelLaunch() {
                                           "tl.LowerDeviceKernelLaunch", {});
 }
 
+tvm::transform::Pass LowerDeviceKernelLaunch() {
+  return LowerDeviceKernelLaunch(false);
+}
+
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = reflection;
   refl::GlobalDef().def("tl.transform.LowerDeviceKernelLaunch",
-                        LowerDeviceKernelLaunch);
+                        []() { return LowerDeviceKernelLaunch(); });
 }
 
 } // namespace transform

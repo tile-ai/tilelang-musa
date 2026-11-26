@@ -16,6 +16,7 @@ import tilelang.testing
 import tilelang
 import tilelang.language as T
 from tilelang import tvm
+from tvm import tirx
 from tilelang.jit.adapter import TVMFFIKernelAdapter
 from tilelang.backend.runtime_device import resolve_runtime_device
 
@@ -869,3 +870,212 @@ def test_musa_runtime_priority_autotuner(musa_cuda_alias, target, kind):
     if kind == "musa":
         multi, devices = tuner._resolve_benchmark_devices(False, None, kind)
         assert not multi and devices == [torch.musa.current_device()]
+
+
+def _pruned_params(kernel):
+    return [{param.name for param in func.params} for func in kernel.artifact.device_mod.functions.values()]
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("backend", ["cython", "tvm_ffi"])
+@pytest.mark.parametrize("use_grid_in_body", [False, True])
+def test_pruned_dynamic_grid(backend, use_grid_in_body):
+    @T.prim_func
+    def main(A: T.Tensor((1024,), T.int32), grid: T.int32, value: T.int32):
+        with T.Kernel(grid, threads=32) as bx:
+            tx = T.get_thread_binding()
+            A[bx * 32 + tx] = value + (grid if use_grid_in_body else 0)
+
+    kernel = tilelang.compile(main, target="musa", execution_backend=backend)
+    params = _pruned_params(kernel)[0]
+    assert ("grid" in params) == use_grid_in_body
+    assert "value" in params
+    for grid in [1, 3, 9]:
+        a = torch.full((1024,), -1, dtype=torch.int32, device="musa")
+        kernel(a, grid, 7)
+        expected = torch.full_like(a, -1)
+        expected[: grid * 32] = 7 + (grid if use_grid_in_body else 0)
+        torch.testing.assert_close(a, expected, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("backend", ["cython", "tvm_ffi"])
+def test_pruned_shape_stride_and_body_scalars(backend):
+    n, stride = T.dynamic("n, stride")
+
+    @T.prim_func
+    def main(A: T.StridedTensor((n, 32), (stride, 1), T.int32), B: T.Tensor((n, 32), T.int32), bias: T.int32):
+        with T.Kernel(n, threads=32) as bx:
+            tx = T.get_thread_binding()
+            B[bx, tx] = A[bx, tx] + n + bias
+
+    kernel = tilelang.compile(main, target="musa", execution_backend=backend)
+    assert {"n", "stride", "bias"} <= _pruned_params(kernel)[0]
+    for rows in [1, 5]:
+        a = torch.arange(rows * 48, dtype=torch.int32, device="musa").reshape(rows, 48)[:, :32]
+        b = torch.empty((rows, 32), dtype=torch.int32, device="musa")
+        kernel(a, b, 11)
+        torch.testing.assert_close(b, a + rows + 11, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("backend", ["cython", "tvm_ffi"])
+def test_pruned_inferred_shape_and_three_dimensional_grid(backend):
+    batch = T.dynamic("batch")
+
+    @T.prim_func
+    def main(A: T.Tensor((batch, 512), T.int32), tile_count: T.int32):
+        with T.Kernel(T.ceildiv(tile_count, 2), 1, batch, threads=32) as (bx, by, bz):
+            tx = T.get_thread_binding()
+            A[bz, bx * 32 + tx] = bz + 1
+
+    kernel = tilelang.compile(main, target="musa", execution_backend=backend)
+    assert {"batch", "tile_count"}.isdisjoint(_pruned_params(kernel)[0])
+    for rows, tiles in [(1, 1), (3, 5)]:
+        a = torch.full((rows, 512), -1, dtype=torch.int32, device="musa")
+        kernel(a, tiles)
+        expected = torch.full_like(a, -1)
+        expected[:, : ((tiles + 1) // 2) * 32] = torch.arange(1, rows + 1, device="musa")[:, None]
+        torch.testing.assert_close(a, expected, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("backend", ["cython", "tvm_ffi"])
+def test_pruned_multiple_kernels(backend):
+    @T.prim_func
+    def main(A: T.Tensor((1024,), T.int32), first_grid: T.int32, second_grid: T.int32):
+        with T.Kernel(first_grid, threads=32) as bx:
+            tx = T.get_thread_binding()
+            A[bx * 32 + tx] = 3
+        with T.Kernel(second_grid, threads=32) as bx:
+            tx = T.get_thread_binding()
+            A[bx * 32 + tx] = A[bx * 32 + tx] + second_grid
+
+    kernel = tilelang.compile(main, target="musa", execution_backend=backend)
+    params = _pruned_params(kernel)
+    assert len(params) == 2
+    assert all("first_grid" not in values for values in params)
+    assert sum("second_grid" in values for values in params) == 1
+    for first, second in [(5, 2), (3, 7)]:
+        a = torch.zeros((1024,), dtype=torch.int32, device="musa")
+        kernel(a, first, second)
+        expected = torch.zeros_like(a)
+        expected[: first * 32] = 3
+        expected[: second * 32] += second
+        torch.testing.assert_close(a, expected, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa
+def test_pruned_source_kernel_signature_is_opaque():
+    """Source-only scalars must survive the launch-lowering integration."""
+    from tilelang.musa.transform import LowerDeviceKernelLaunch
+
+    a = tirx.Var("a", "handle")
+    n = tirx.Var("n", "int32")
+    bx = tirx.IterVar(tvm.ir.Range(0, n), "bx", tirx.IterVar.ThreadIndex, "blockIdx.x")
+    func = tirx.PrimFunc([a, n], tirx.AttrStmt(bx, "thread_extent", n, tirx.Evaluate(0))).with_attrs(
+        {
+            "target": tvm.target.Target("musa"),
+            "global_symbol": "source_kernel",
+            "code_block_source": 'extern "C" __global__ void source_kernel(int* a, int n) { a[0] = n; }',
+        }
+    )
+    kernel_var = tvm.ir.GlobalVar("source_kernel")
+    host = tirx.PrimFunc([a, n], tirx.Evaluate(tirx.Call("int32", kernel_var, [a, n]))).with_attr("target", tvm.target.Target("llvm"))
+    mod = LowerDeviceKernelLaunch()(tvm.IRModule({kernel_var: func, "host": host}))
+    assert [param.name for param in mod["source_kernel"].params] == ["a", "n"]
+    expected_call = tirx.call_packed("source_kernel", a, n, n)
+    tvm.ir.assert_structural_equal(mod["host"].body.value, expected_call)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("prune", [False, True])
+def test_pruned_launch_tail_and_repeated_calls(prune):
+    """Substitute launch expressions using the full old ABI before pruning."""
+    from tilelang.musa.transform import LowerDeviceKernelLaunch
+
+    a = tirx.Var("a", tvm.ir.PointerType(tvm.ir.PrimType("int32"), "global"))
+    grid = tirx.Var("grid", "int32")
+    value = tirx.Var("value", "int32")
+    threads = tirx.Var("threads", "int32")
+    smem = tirx.Var("smem", "int32")
+    buffer = tirx.decl_buffer((1024,), "int32", data=a)
+    shared = tirx.decl_buffer((smem,), "uint8", scope="shared.dyn")
+    bx = tirx.IterVar(tvm.ir.Range(0, grid), "bx", tirx.IterVar.ThreadIndex, "blockIdx.x")
+    tx = tirx.IterVar(tvm.ir.Range(0, threads), "tx", tirx.IterVar.ThreadIndex, "threadIdx.x")
+    pointer = tirx.call_intrin("handle", "tirx.tvm_access_ptr", tirx.type_annotation("int32"), a, bx.var, grid, 2)
+    body = tirx.AttrStmt(
+        bx,
+        "thread_extent",
+        grid,
+        tirx.AttrStmt(
+            tx,
+            "thread_extent",
+            threads,
+            tirx.SeqStmt(
+                [
+                    tirx.AllocBuffer(shared),
+                    tirx.Evaluate(tirx.call_extern("int32", "use_ptr", pointer)),
+                    tirx.BufferStore(buffer, value, [bx.var]),
+                ]
+            ),
+        ),
+    )
+    func = tirx.PrimFunc([a, grid, value, threads, smem], body).with_attrs({"target": tvm.target.Target("musa"), "global_symbol": "kernel"})
+    kernel_var = tvm.ir.GlobalVar("kernel")
+    calls = [
+        tirx.Evaluate(tirx.Call("int32", kernel_var, [a, grid, value, 32, 128])),
+        tirx.Evaluate(tirx.Call("int32", kernel_var, [a, grid + 1, value + 1, 64, 256])),
+    ]
+    host = tirx.PrimFunc([a, grid, value], tirx.SeqStmt(calls)).with_attr("target", tvm.target.Target("llvm"))
+    lower = LowerDeviceKernelLaunch() if prune else tilelang.transform.LowerDeviceKernelLaunch()
+    mod = lower(tvm.IRModule({kernel_var: func, "host": host}))
+    expected_params = ["a", "value", "threads", "smem"] if prune else ["a", "grid", "value", "threads", "smem"]
+    assert [param.name for param in mod["kernel"].params] == expected_params
+    expected_calls = []
+    for launch_grid, launch_value, block, shared_bytes in [(grid, value, 32, 128), (grid + 1, value + 1, 64, 256)]:
+        kernel_args = [a, launch_value, block, shared_bytes] if prune else [a, launch_grid, launch_value, block, shared_bytes]
+        expected_calls.append(tirx.Evaluate(tirx.call_packed("kernel", *kernel_args, launch_grid, block, shared_bytes)))
+    tvm.ir.assert_structural_equal(mod["host"].body, tirx.SeqStmt(expected_calls))
+
+
+@tilelang.testing.requires_musa
+def test_pruned_descriptor_attribute_keeps_scalar():
+    from tilelang.musa.transform import LowerDeviceKernelLaunch
+
+    grid = tirx.Var("grid", "int32")
+    descriptor_size = tirx.Var("descriptor_size", "int32")
+    bx = tirx.IterVar(tvm.ir.Range(0, grid), "bx", tirx.IterVar.ThreadIndex, "blockIdx.x")
+    func = tirx.PrimFunc([grid, descriptor_size], tirx.AttrStmt(bx, "thread_extent", grid, tirx.Evaluate(0))).with_attrs(
+        {"target": tvm.target.Target("musa"), "tma_descriptor_args": {"desc": [descriptor_size]}}
+    )
+    kernel_var = tvm.ir.GlobalVar("kernel")
+    host = tirx.PrimFunc([grid, descriptor_size], tirx.Evaluate(tirx.Call("int32", kernel_var, [grid, descriptor_size]))).with_attr(
+        "target", tvm.target.Target("llvm")
+    )
+    mod = LowerDeviceKernelLaunch()(tvm.IRModule({kernel_var: func, "host": host}))
+    assert [param.name for param in mod["kernel"].params] == ["descriptor_size"]
+    tvm.ir.assert_structural_equal(mod["host"].body.value, tirx.call_packed("kernel", descriptor_size, grid))
+
+
+@tilelang.testing.requires_musa
+def test_pruned_host_descriptor_metadata_is_preserved():
+    """Host descriptor maps retain Var keys after device maps use strings."""
+    from tilelang.musa.transform import LowerDeviceKernelLaunch
+
+    grid = tirx.Var("grid", "int32")
+    size = tirx.Var("size", "int32")
+    descriptor = tirx.Var("descriptor", "handle")
+    bx = tirx.IterVar(tvm.ir.Range(0, grid), "bx", tirx.IterVar.ThreadIndex, "blockIdx.x")
+    kernel = tirx.PrimFunc([grid, size], tirx.AttrStmt(bx, "thread_extent", grid, tirx.Evaluate(0))).with_attrs(
+        {"target": tvm.target.Target("musa"), "tma_descriptor_args": {"descriptor": [size]}}
+    )
+    kernel_var = tvm.ir.GlobalVar("kernel")
+    host = tirx.PrimFunc([grid, size, descriptor], tirx.Evaluate(tirx.Call("int32", kernel_var, [grid, size]))).with_attrs(
+        {"target": tvm.target.Target("llvm"), "tma_descriptor_args": {descriptor: [size]}}
+    )
+    mod = LowerDeviceKernelLaunch()(tvm.IRModule({kernel_var: kernel, "host": host}))
+    assert [param.name for param in mod["kernel"].params] == ["size"]
+    assert [param.name for param in mod["host"].params] == ["grid", "size", "descriptor"]
+    tvm.ir.assert_structural_equal(mod["host"].attrs["tma_descriptor_args"], host.attrs["tma_descriptor_args"])
+    tvm.ir.assert_structural_equal(mod["host"].body.value, tirx.call_packed("kernel", size, grid))

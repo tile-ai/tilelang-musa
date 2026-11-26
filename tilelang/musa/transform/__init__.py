@@ -123,6 +123,11 @@ def LowerLSUCacheHint():
     return _ffi_api.LowerLSUCacheHint()
 
 
+def LowerDeviceKernelLaunch():
+    """Lower launches while omitting unused device scalar parameters."""
+    return _ffi_api.LowerDeviceKernelLaunch()
+
+
 def LowerIEEEReciprocal():
     """Keep explicit FP32 RN reciprocals vectorizable without changing rounding."""
     return _ffi_api.LowerIEEEReciprocal()
