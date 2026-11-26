@@ -1773,6 +1773,14 @@ bool CodeGenMUSA::PrintIEEEMath(const CallNode *op, std::ostream &os) {
 }
 
 void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
+  if (op->op.same_as(tl::max_nan()) || op->op.same_as(tl::min_nan())) {
+    ICHECK_EQ(op->args.size(), 2U);
+    PrintCallExtern(GetType(ffi::GetRef<PrimExpr>(op)),
+                    op->op.same_as(tl::max_nan()) ? "tl::max_nan"
+                                                  : "tl::min_nan",
+                    op->args, false, os);
+    return;
+  }
   if (PrintIEEEMath(op, os))
     return;
   if (auto opt_call_opt = op->op.as<Op>()) {

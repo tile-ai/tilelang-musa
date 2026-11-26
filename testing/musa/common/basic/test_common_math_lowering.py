@@ -8,6 +8,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang import tvm
 
 
 _DTYPES = ("float16", "bfloat16", "float32", "float64")
@@ -34,6 +35,27 @@ _STANDARD_OPS = (
     "nearbyint",
 )
 _FAST_OPS = ("__exp", "__exp10", "__log", "__log2", "__log10", "__tan", "__cos", "__sin")
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("name", ["max_nan", "min_nan"])
+def test_nan_intrinsic_preserves_nan(dtype, name):
+    operation = tvm.ir.Op.get("tl." + name)
+
+    @T.prim_func
+    def kernel(A: T.Tensor((256,), dtype), B: T.Tensor((256,), dtype), C: T.Tensor((256,), dtype)):
+        with T.Kernel(1, threads=32):
+            for i in T.Parallel(256):
+                C[i] = T.call_intrin(dtype, operation, A[i], B[i])
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[2])
+    assert "tl::" + name in compiled.get_kernel_source()
+    a = torch.tensor([-0.0, 0.0, -0.0, 0.0, float("nan"), 3, float("nan"), float("inf")], dtype=getattr(torch, dtype)).repeat(32)
+    b = torch.tensor([0.0, -0.0, -0.0, 0.0, 3, float("nan"), float("nan"), -float("inf")], dtype=a.dtype).repeat(32)
+    expected = (torch.maximum if name == "max_nan" else torch.minimum)(a, b).reshape(-1, 8)
+    actual = compiled(a.to("musa"), b.to("musa")).cpu().reshape(-1, 8)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
 
 
 def _check_math_selection(source, name, fast):

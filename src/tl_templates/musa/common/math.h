@@ -368,6 +368,18 @@ TL_DEVICE float2 abs2(float2 a) {
       __builtin_elementwise_abs(detail::to_packed_float2(a)));
 }
 
+TL_DEVICE float max_nan(float a, float b) { return ::fmax_nan(a, b); }
+
+TL_DEVICE float min_nan(float a, float b) { return ::fmin_nan(a, b); }
+
+TL_DEVICE double max_nan(double a, double b) {
+  return ::isnan(a) || ::isnan(b) ? ::nan("") : ::fmax(a, b);
+}
+
+TL_DEVICE double min_nan(double a, double b) {
+  return ::isnan(a) || ::isnan(b) ? ::nan("") : ::fmin(a, b);
+}
+
 #if defined(TL_MUSA_ENABLE_FP16) || defined(TL_MUSA_ENABLE_BF16)
 // Scalar NaN-propagating comparisons used by MUSA reductions. The lowerer
 // restricts these calls to half/bfloat16; preserve the public SDK semantics.
