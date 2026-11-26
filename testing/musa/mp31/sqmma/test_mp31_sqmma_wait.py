@@ -553,3 +553,103 @@ def test_legacy_warpgroup_scope_builds_thread_condition_and_annotation():
     for tid in (0, 127, 128, 255, 256, 383, 384, 511):
         actual = analyzer.simplify(tirx.stmt_functor.substitute(condition, {thread: tirx.IntImm("int32", tid)}))
         assert bool(int(actual)) == (tid // 128 in (1, 3))
+
+@tilelang.jit
+def crossbb_matmul(A, B):
+    rounds = T.dynamic("rounds")
+    A: T.Tensor((rounds, 64, 64), "float16")
+    B: T.Tensor((64, 64), "float16")
+    C0 = T.empty((64, 64), "float32")
+    C1 = T.empty((64, 64), "float32")
+    trace = T.empty((rounds,), "int32")
+
+    with T.Kernel(1, threads=128):
+        a = T.alloc_shared((64, 64), "float16")
+        b = T.alloc_shared((64, 64), "float16")
+        c0 = T.alloc_fragment((64, 64), "float32")
+        c1 = T.alloc_fragment((64, 64), "float32")
+        T.clear(c0)
+        T.clear(c1)
+        for r in T.serial(rounds):
+            T.copy(A[r, 0:64, 0:64], a)
+            T.copy(B, b)
+            if rounds > 1:
+                T.gemm(a, b, c0, wg_wait=-1)
+                T.tce_commit_group(7)
+            # Keep observable control flow between the two commits and waits.
+            if T.get_thread_binding() == 0:
+                trace[r] = r + 1
+            if rounds > 1:
+                T.gemm(a, b, c1, wg_wait=-1)
+                T.tce_commit_group(11)
+            T.tce_wait_group(7)
+            T.tce_wait_group(11)
+            T.sync_threads()
+        T.copy(c0, C0)
+        T.copy(c1, C1)
+    return C0, C1, trace
+
+
+@tilelang.jit
+def fifo_matmul(A, B, pending=0):
+    A: T.Tensor((64, 64), "float16")
+    B: T.Tensor((64, 64), "float16")
+    C = T.empty((64, 64), "float32")
+    with T.Kernel(1, threads=128):
+        a = T.alloc_shared((64, 64), "float16")
+        b = T.alloc_shared((64, 64), "float16")
+        c = T.alloc_fragment((64, 64), "float32")
+        T.copy(A, a)
+        T.copy(B, b)
+        T.clear(c)
+        for _ in T.unroll(pending + 1):
+            T.gemm(a, b, c, wg_wait=-1)
+            T.warpgroup_commit_batch()
+        T.warpgroup_wait(pending)
+        if pending > 0:
+            T.warpgroup_wait(0)
+        T.copy(c, C)
+    return C
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("rounds", [1, 2, 3])
+def test_tce_crossbb_dynamic_groups(rounds):
+    torch.manual_seed(0)
+    a_cpu = torch.randn((rounds, 64, 64), dtype=torch.float16)
+    b_cpu = torch.randn((64, 64), dtype=torch.float16)
+    kernel = crossbb_matmul.compile()
+    source = kernel.get_kernel_source()
+    for group in (7, 11):
+        assert f"tl::tce_commit_group<{group}>();" in source
+        assert f"tl::tce_wait_group<{group}>();" in source
+    assert "__musa_tce_commit_group();" not in source
+    assert "__musa_tce_wait_group(" not in source
+    c0, c1, trace = kernel(a_cpu.to("musa"), b_cpu.to("musa"))
+    expected = (a_cpu.float() @ b_cpu.float()).sum(dim=0) if rounds > 1 else torch.zeros((64, 64))
+    for actual in (c0, c1):
+        torch.testing.assert_close(actual.cpu(), expected, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(trace.cpu(), torch.arange(1, rounds + 1, dtype=torch.int32))
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("pending", [0, 1, 2])
+def test_tce_legacy_fifo_compatibility(pending):
+    torch.manual_seed(0)
+    a_cpu = torch.randn((64, 64), dtype=torch.float16)
+    b_cpu = torch.randn((64, 64), dtype=torch.float16)
+    kernel = fifo_matmul.compile(pending=pending)
+    source = kernel.get_kernel_source()
+    assert "__musa_tce_commit_group();" in source
+    assert f"__musa_tce_wait_group({pending});" in source
+    actual = kernel(a_cpu.to("musa"), b_cpu.to("musa"))
+    expected = (pending + 1) * (a_cpu.float() @ b_cpu.float())
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-2, atol=1e-2)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("operation", [T.tce_commit_group, T.tce_wait_group])
+@pytest.mark.parametrize("group_id", [-1, 2**31, True, 1.5, T.Var("group_id", "int32")])
+def test_tce_crossbb_rejects_invalid_id(operation, group_id):
+    with pytest.raises((TypeError, ValueError), match="group_id"):
+        operation(group_id)

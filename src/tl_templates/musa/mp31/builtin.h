@@ -58,4 +58,14 @@ TL_DEVICE void barrier_arrive_noret(uint32_t barrier_id) {
   (void)__musa_async_arrive(barrier_id);
 }
 
+template <int LogicalID> TL_DEVICE void tce_commit_group() {
+  static_assert(LogicalID >= 0, "TCE group id must be non-negative");
+  __tce_crossbb_commit_group<LogicalID>();
+}
+
+template <int LogicalID> TL_DEVICE void tce_wait_group() {
+  static_assert(LogicalID >= 0, "TCE group id must be non-negative");
+  __tce_crossbb_wait_group<LogicalID>();
+}
+
 } // namespace tl

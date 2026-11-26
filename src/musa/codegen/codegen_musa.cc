@@ -1800,6 +1800,18 @@ bool CodeGenMUSA::PrintIEEEMath(const CallNode *op, std::ostream &os) {
 }
 
 void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
+  if (op->op.same_as(Op::Get("tl.musa.tce_commit_group")) ||
+      op->op.same_as(Op::Get("tl.musa.tce_wait_group"))) {
+    ICHECK_EQ(op->args.size(), 1U);
+    const auto *id = op->args[0].as<IntImmNode>();
+    ICHECK(id && id->value >= 0 && id->value <= INT32_MAX)
+        << "TCE group id must be a non-negative int32 immediate";
+    need_mp31_builtin_h_ = true;
+    os << (op->op.same_as(Op::Get("tl.musa.tce_commit_group"))
+               ? "tl::tce_commit_group<" : "tl::tce_wait_group<")
+       << id->value << ">()";
+    return;
+  }
   if (op->op.same_as(Op::Get("tl.musa.local_load"))) {
     ICHECK_EQ(op->args.size(), 2U);
     need_builtin_h_ = true;

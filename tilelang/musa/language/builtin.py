@@ -306,6 +306,34 @@ def reduce_registers(src, dst, *, count, batch=1, op="sum", group_size=1, leaf_p
     return _musa_call("void", "reduce_registers", source, destination, count, batch, group_size, int(op == "max"), *permutation)
 
 
+def tce_commit_group(group_id: int):
+    """Commit a MUSA SQMMA/CONV batch under a logical ID across basic blocks.
+
+    Requires MP31 or later and MTCC tagged TCE support. ``group_id`` is a
+    non-negative compile-time int32 value. Pair it with
+    ``T.tce_wait_group(group_id)`` before reusing that ID on the same
+    path. The ID does not count outstanding batches; TCE and LDLMS IDs are
+    independent. All participating lanes must follow a consistent protocol.
+    Do not mix this API with legacy TCE commit/wait or SQMMA waits in one kernel.
+    For ``T.gemm``, use ``wg_wait=-1`` and wait explicitly with the tagged API.
+    """
+    group_id = _async_copy_group_id(group_id)
+    return tirx.call_intrin("void", tirx.op.Op.get("tl.musa.tce_commit_group"), group_id)
+
+
+def tce_wait_group(group_id: int):
+    """Wait for the tagged MUSA TCE batch with this logical ID across the CFG.
+
+    ``group_id`` follows ``T.tce_commit_group``'s rules. This waits for
+    the named batch, not for all but N batches. Place waits at branch joins as
+    needed to close groups before reuse in a loop. Each wait must have a
+    matching commit on a reachable path; a path without pending work may join
+    that wait. No CTA barrier is inserted.
+    """
+    group_id = _async_copy_group_id(group_id)
+    return tirx.call_intrin("void", tirx.op.Op.get("tl.musa.tce_wait_group"), group_id)
+
+
 def __ffs(value: int | tirx.PrimExpr) -> tirx.PrimExpr:
     """Return the one-based lowest set bit, or zero for an all-zero input.
 
@@ -490,6 +518,8 @@ def lsu_ld_cache_hint(
 
 
 __all__ = [
+    "tce_commit_group",
+    "tce_wait_group",
     "local_load",
     "local_store",
     "reduce_registers",
