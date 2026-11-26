@@ -33,7 +33,8 @@ def fma4(x: tirx.PrimExpr, y: tirx.PrimExpr, z: tirx.PrimExpr, rounding_mode=Non
     """Compute an explicit fused x4 multiply-add.
 
     Accept three matching float16x4, bfloat16x4 or float32x4 operands, or
-    float32 scalar / float32x4 vector / float32 scalar. FP32 defaults to RN
+    FP32 SVS/VSV/SVV operands. SVV is normalized to VSV by swapping the
+    multiplicands, preserving scalar operands. FP32 defaults to RN
     and accepts rounding_mode='rn'/'rz'. FP16/BF16 keep their native SDK
     rounding and must leave rounding_mode unset. Scalar operands remain
     scalar in the IR; ordinary multiply/add expressions are not contracted.
@@ -42,15 +43,21 @@ def fma4(x: tirx.PrimExpr, y: tirx.PrimExpr, z: tirx.PrimExpr, rounding_mode=Non
     if not all(isinstance(arg, tirx.PrimExpr) for arg in args):
         raise TypeError("MUSA T.fma4 expects PrimExpr operands")
     signature = tuple(str(arg.dtype) for arg in args)
+    if signature == ("float32", "float32x4", "float32x4"):
+        # Preserve the native VSV operand layout without broadcasting.
+        args[0], args[1] = args[1], args[0]
+        signature = ("float32x4", "float32", "float32x4")
     if signature not in (
         ("float16x4",) * 3,
         ("bfloat16x4",) * 3,
         ("float32x4",) * 3,
         ("float32", "float32x4", "float32"),
+        ("float32x4", "float32", "float32x4"),
     ):
-        raise ValueError(f"MUSA T.fma4 supports matching FP16/BF16/FP32 x4 VVV or FP32 SVS operands, got {signature}")
+        raise ValueError(f"MUSA T.fma4 supports matching FP16/BF16/FP32 x4 VVV or FP32 SVS/VSV/SVV operands, got {signature}")
+    vector_dtype = next(arg.dtype for arg in args if DataType(arg.dtype).lanes == 4)
     return tirx.call_intrin(
-        args[1].dtype, tirx.op.Op.get("tl.musa.fma4"), *args, annotations=_fma_rounding(args[1].dtype, rounding_mode)
+        vector_dtype, tirx.op.Op.get("tl.musa.fma4"), *args, annotations=_fma_rounding(vector_dtype, rounding_mode)
     )
 
 

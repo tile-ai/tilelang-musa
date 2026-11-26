@@ -109,14 +109,15 @@ def test_fma4_dialect_and_ir():
 def test_fma4_signature_matrix():
     dtypes = ["float32", "float16", "bfloat16", "float32x4", "float16x4", "bfloat16x4", "int32x4", "float32x2"]
     supported = {(dtype,) * 3 for dtype in ("float32x4", "float16x4", "bfloat16x4")}
-    supported.add(("float32", "float32x4", "float32"))
+    supported.update({("float32", "float32x4", "float32"), ("float32x4", "float32", "float32x4"), ("float32", "float32x4", "float32x4")})
     for signature in itertools.product(dtypes, repeat=3):
         arguments = [tirx.Var(name, dtype) for name, dtype in zip("abc", signature)]
         if signature in supported:
             result = T.fma4(*arguments)
             assert result.op.name == "tl.musa.fma4"
-            assert str(result.dtype) == signature[1]
-            assert tuple(str(arg.dtype) for arg in result.args) == signature
+            expected = (signature[1], signature[0], signature[2]) if signature == ("float32", "float32x4", "float32x4") else signature
+            assert str(result.dtype) == next(dtype for dtype in signature if dtype.endswith("x4"))
+            assert tuple(str(arg.dtype) for arg in result.args) == expected
         else:
             with pytest.raises(ValueError):
                 T.fma4(*arguments)
@@ -132,9 +133,7 @@ def test_fma4_signature_matrix():
         ("float32x8",) * 3,
         ("int32x4",) * 3,
         ("float32",) * 3,
-        ("float32", "float32x4", "float32x4"),
         ("float32x4", "float32x4", "float32"),
-        ("float32x4", "float32", "float32x4"),
         ("float32x4", "float64x4", "float32x4"),
         ("float64", "float32x4", "float32"),
         ("float32", "float32x4", "float64"),
@@ -380,7 +379,8 @@ def test_fma4_raw_ir_validation(kind):
             elif kind == "first":
                 out[idx] = T.call_intrin("float32x4", raw_op, a[0], a[idx], a[idx])
             elif kind == "middle":
-                out[idx] = T.call_intrin("float32x4", raw_op, a[idx], a[0], a[idx])
+                # FP32 VSV is valid; a low-precision middle scalar is not.
+                out[idx] = T.call_intrin("float32x4", raw_op, a[idx], T.cast(a[0], T.float16), a[idx])
             elif kind == "third":
                 out[idx] = T.call_intrin("float32x4", raw_op, a[idx], a[idx], a[0])
             else:

@@ -172,3 +172,62 @@ def test_packed_fma_rounding_validation(operation):
     args = [tirx.Var(name, f"float16x{width}") for name in "abc"]
     with pytest.raises(ValueError, match="only supported for packed fp32"):
         getattr(T, operation)(*args, rounding_mode="rn")
+
+@tilelang.jit
+def vector_fma_vsv(A, B, C, rounding_mode="rn"):
+    A: T.Tensor[(128, 4), "float32"]
+    B: T.Tensor[(128,), "float32"]
+    C: T.Tensor[(128, 4), "float32"]
+    D = T.empty((128, 4), "float32")
+    with T.Kernel(1, threads=128):
+        tid = T.get_thread_binding()
+        lanes = T.Ramp(0, 1, 4)
+        D[tid, lanes] = T.fma4(
+            A[tid, lanes], B[tid], C[tid, lanes], rounding_mode=rounding_mode
+        )
+    return D
+
+
+@tilelang.jit
+def vector_fma_svv(A, B, C, rounding_mode="rn"):
+    A: T.Tensor[(128,), "float32"]
+    B: T.Tensor[(128, 4), "float32"]
+    C: T.Tensor[(128, 4), "float32"]
+    D = T.empty((128, 4), "float32")
+    with T.Kernel(1, threads=128):
+        tid = T.get_thread_binding()
+        lanes = T.Ramp(0, 1, 4)
+        # SVV is normalized to VSV by T.fma4; without normalization the
+        # generated tl::fma4(scalar, vector, vector) would not compile.
+        D[tid, lanes] = T.fma4(
+            A[tid], B[tid, lanes], C[tid, lanes], rounding_mode=rounding_mode
+        )
+    return D
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("mode", ["rn", "rz"])
+def test_vector_fma_vsv_rounding(mode):
+    kernel = vector_fma_vsv.compile(rounding_mode=mode)
+    src = kernel.get_kernel_source()
+    assert ("tl::fma4_rz(" in src) == (mode == "rz"), src
+
+    a = torch.full((128, 4), _A, dtype=torch.float32).to("musa")
+    b = torch.full((128,), _B, dtype=torch.float32).to("musa")
+    c = torch.full((128, 4), _C, dtype=torch.float32).to("musa")
+    result = kernel(a, b, c)
+    _check_fma_rounding(result, mode)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("mode", ["rn", "rz"])
+def test_vector_fma_svv_rounding(mode):
+    kernel = vector_fma_svv.compile(rounding_mode=mode)
+    src = kernel.get_kernel_source()
+    assert ("tl::fma4_rz(" in src) == (mode == "rz"), src
+
+    a = torch.full((128,), _A, dtype=torch.float32).to("musa")
+    b = torch.full((128, 4), _B, dtype=torch.float32).to("musa")
+    c = torch.full((128, 4), _C, dtype=torch.float32).to("musa")
+    result = kernel(a, b, c)
+    _check_fma_rounding(result, mode)

@@ -148,6 +148,29 @@ TL_DEVICE float4 fma4_rz(float a, float4 b, float c) {
 #endif
 }
 
+TL_DEVICE float4 fma4(float4 a, float b, float4 c) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310 && \
+    __has_builtin(__musa_fma_rn_f_bst4_vsv)
+  // The public burst wrapper has no RN selector for this operand form.
+  using Packed = float __attribute__((ext_vector_type(4)));
+  const auto value = __musa_fma_rn_f_bst4_vsv(
+      vector_get<Packed>(a, 0), b, vector_get<Packed>(c, 0));
+  return vector_get<float4>(value, 0);
+#else
+  return float4{fmaf(a.x, b, c.x), fmaf(a.y, b, c.y),
+                fmaf(a.z, b, c.z), fmaf(a.w, b, c.w)};
+#endif
+}
+
+TL_DEVICE float4 fma4_rz(float4 a, float b, float4 c) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return ::fma(a, b, c);
+#else
+  return float4{__fmaf_rz(a.x, b, c.x), __fmaf_rz(a.y, b, c.y),
+                __fmaf_rz(a.z, b, c.z), __fmaf_rz(a.w, b, c.w)};
+#endif
+}
+
 TL_DEVICE float2 vec_exp2_f2(float2 a) {
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
   return __exp2f(a);

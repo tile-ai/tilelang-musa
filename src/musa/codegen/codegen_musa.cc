@@ -2054,15 +2054,16 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
     const DataType vector = op->dtype;
     const DataType scalar = DataType::Float(32);
     const bool is_fp32 = vector == DataType::Float(32, 4);
+    const bool vvv = op->args[0].dtype() == vector &&
+                     op->args[1].dtype() == vector && op->args[2].dtype() == vector;
+    const bool svs = is_fp32 && op->args[0].dtype() == scalar &&
+                     op->args[1].dtype() == vector && op->args[2].dtype() == scalar;
+    const bool vsv = is_fp32 && op->args[0].dtype() == vector &&
+                     op->args[1].dtype() == scalar && op->args[2].dtype() == vector;
     ICHECK(vector.lanes() == 4 &&
            (vector.is_float16() || vector.is_bfloat16() || is_fp32) &&
-           op->args[1].dtype() == vector &&
-           ((op->args[0].dtype() == vector &&
-             op->args[2].dtype() == vector) ||
-            (is_fp32 && op->args[0].dtype() == scalar &&
-             op->args[2].dtype() == scalar)))
-        << "MUSA fma4 requires matching FP16/BF16/FP32 x4 VVV or FP32 SVS "
-           "operands";
+           (vvv || svs || vsv))
+        << "MUSA fma4 requires matching FP16/BF16/FP32 x4 VVV or FP32 SVS/VSV operands";
     need_math_h_ = true;
     os << (PackedFmaRoundsTowardZero(op) ? "tl::fma4_rz" : "tl::fma4");
     if (vector.is_float16()) {
