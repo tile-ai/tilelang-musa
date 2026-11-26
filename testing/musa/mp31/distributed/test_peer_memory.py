@@ -231,3 +231,133 @@ _peer_worker(int(sys.argv[1]), sys.argv[2], sys.argv[3])
             if worker.poll() is None:
                 worker.kill()
             worker.communicate()
+
+
+@tilelang.jit(
+    target="musa",
+    execution_backend="cython",
+    pass_configs={"tl.disable_thread_storage_sync": True},
+)
+def grid_subset_sync(state, output, first_thread, participants, rounds):
+    state: T.Tensor((3,), "int32")
+    output: T.Tensor((rounds,), "int32")
+    with T.Kernel(2, threads=256) as block:
+        barriers = T.alloc_barrier([participants, participants])
+        thread = T.get_thread_binding()
+        if thread >= first_thread and thread < first_thread + participants:
+            for step in T.serial(rounds):
+                if thread == first_thread:
+                    if block == 0:
+                        T.wait_ge(T.address_of(state[1]), step + 1)
+                        start = T.call_extern("uint64", "clock64")
+                        while T.call_extern("uint64", "clock64") - start < T.uint64(2000000):
+                            T.evaluate(0)
+                        state[0] = 41 + step
+                    else:
+                        T.atomic_add(state[1], 1)
+                T.sync_grid_mbarrier(T.address_of(state[2]), 2, barriers)
+                if block == 1 and thread == first_thread:
+                    output[step] = state[0] + 1
+                T.sync_grid_mbarrier(T.address_of(state[2]), 2, barriers[0], barriers[1])
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("first_thread,participants", [(0, 32), (32, 32), (64, 64), (128, 128)])
+def test_grid_sync_participating_subset(first_thread, participants):
+    rounds = 4
+    kernel = grid_subset_sync.compile(first_thread=first_thread, participants=participants, rounds=rounds)
+    state = torch.zeros(3, dtype=torch.int32, device="musa")
+    output = torch.full((rounds,), -1, dtype=torch.int32, device="musa")
+    kernel(state, output)
+    torch.testing.assert_close(output.cpu(), torch.arange(42, 42 + rounds, dtype=torch.int32), rtol=0, atol=0)
+    assert state[2].item() == 0
+
+
+
+@tilelang.jit(
+    target="musa",
+    execution_backend="cython",
+    pass_configs={"tl.disable_thread_storage_sync": True},
+)
+def rank_subset_sync(state, output, first_thread, participants, rounds):
+    state: T.Tensor((3,), "int32")
+    output: T.Tensor((rounds,), "int32")
+    with T.Kernel(1, threads=256):
+        barriers = T.alloc_barrier([participants, participants])
+        thread = T.get_thread_binding()
+        if thread >= first_thread and thread < first_thread + participants:
+            for step in T.serial(rounds):
+                if thread == first_thread:
+                    if T.get_rank() == 0:
+                        start = T.call_extern("uint64", "clock64")
+                        while T.call_extern("uint64", "clock64") - start < T.uint64(2000000):
+                            T.evaluate(0)
+                    state[2] = 41 + step + T.Cast("int32", T.get_rank())
+                T.fence_sys_noflush()
+                T.mbarrier_arrive(barriers[1])
+                T.mbarrier_wait_parity(barriers[1], step % 2)
+                T.multirank_sync(T.address_of(state[0]), 2, barriers[0], 0)
+                if thread == first_thread:
+                    output[step] = (
+                        T.call_extern(
+                            "int32",
+                            "atomicAdd_system",
+                            T.call_extern("handle", "tl::remote_ptr", T.address_of(state[2]), 1 - T.get_rank()),
+                            0,
+                        )
+                        + 1
+                    )
+                T.multirank_sync(T.address_of(state[1]), 2, barriers[0], 1)
+
+
+def _rank_rendezvous_worker(rank, rendezvous, first_thread, participants):
+    from datetime import timedelta
+    import torch.distributed as dist
+    from tilelang.musa.distributed import get_allocator, tensor
+
+    torch.musa.set_device(rank)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    try:
+        rounds = 4
+        compiled = rank_subset_sync.compile(first_thread=first_thread, participants=participants, rounds=rounds)
+        with get_allocator(4096, device=f"musa:{rank}", local_rank=rank, num_local_ranks=2, group=dist.group.WORLD) as arena:
+            state = tensor((3,), torch.int32, allocator=arena)
+            output = torch.full((rounds,), -1, dtype=torch.int32, device=f"musa:{rank}")
+            state.zero_()
+            compiled.initialize(arena)
+            torch.musa.synchronize()
+            dist.barrier()
+            compiled(state, output)
+            torch.musa.synchronize()
+            expected = torch.arange(43 - rank, 43 - rank + rounds, dtype=torch.int32)
+            torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+            torch.testing.assert_close(state[:2].cpu(), torch.zeros(2, dtype=torch.int32), rtol=0, atol=0)
+            dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("first_thread,participants", [(0, 32), (32, 32), (128, 128)])
+def test_multirank_sync_participating_subset(first_thread, participants, tmp_path):
+    if torch.musa.device_count() < 2:
+        pytest.skip("requires two visible MUSA devices")
+    repo = Path(__file__).resolve().parents[4]
+    script = """
+import sys
+from testing.musa.mp31.distributed.test_peer_memory import _rank_rendezvous_worker
+_rank_rendezvous_worker(int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
+"""
+    workers = [subprocess.Popen(
+        [sys.executable, "-c", script, str(rank), "file://" + str(tmp_path / "group"), str(first_thread), str(participants)],
+        cwd=repo, env={**os.environ, "PYTHONPATH": str(repo)}, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) for rank in (0, 1)]
+    try:
+        for rank, worker in enumerate(workers):
+            output, error = worker.communicate(timeout=120)
+            assert worker.returncode == 0, f"rank {rank}: {output}\n{error}"
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.kill()
+            worker.communicate()

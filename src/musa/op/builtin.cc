@@ -257,3 +257,12 @@ TVM_REGISTER_OP("tl.musa.lsu_st_cache_hint")
 TVM_REGISTER_OP("tl.musa.ldmatrix")
     .set_num_inputs(4)
     .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque));
+
+TVM_REGISTER_OP("tl.musa.sync_grid_mbarrier")
+    .set_num_inputs(4)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque))
+    .set_attr<TGlobalSymbol>("TGlobalSymbol", "tl::grid_sync_mbarrier");
+TVM_REGISTER_OP("tl.musa.multirank_sync")
+    .set_num_inputs(4)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque))
+    .set_attr<TGlobalSymbol>("TGlobalSymbol", "tl::multirank_sync");

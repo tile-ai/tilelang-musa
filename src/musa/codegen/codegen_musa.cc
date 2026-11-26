@@ -1775,6 +1775,12 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
       global_symbol.find("tl::detail::mma_fma<") == 0) {
     need_ptx_mma_h_ = true;
   }
+  if (global_symbol == "tl::grid_sync_mbarrier" ||
+      global_symbol == "tl::multirank_sync") {
+    need_mp31_distributed_h_ = true;
+    if (global_symbol == "tl::multirank_sync")
+      need_distributed_h_ = true;
+  }
   if (global_symbol == "tl::fence_sys_noflush" ||
       global_symbol == "tl::wait_ge" || global_symbol == "tl::remote_ptr" ||
       global_symbol == "tl::remote_store" || global_symbol == "tl::remote_add") {

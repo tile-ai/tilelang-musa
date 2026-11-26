@@ -72,7 +72,7 @@ class MUSACythonKernelAdapter(CythonKernelAdapter):
         forward = super()._convert_torch_func()
         source = self.get_kernel_source(kernel_only=True)
         requires_metadata = any(name in source for name in (
-            "tl::get_rank(", "tl::remote_ptr(", "tl::remote_store(", "tl::remote_add(",
+            "tl::get_rank(", "tl::remote_ptr(", "tl::remote_store(", "tl::remote_add(", "tl::multirank_sync(",
         ))
 
         def call(*args, stream=-1, skip_tensor_validation=False):

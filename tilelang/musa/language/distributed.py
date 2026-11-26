@@ -2,10 +2,11 @@
 
 from tvm import tirx
 
+from tilelang.language.builtin import _mbar_to_buffer_load
 from tilelang._typing import BufferLikeTypeTuple
 from tilelang.utils.language import retrieve_ptr
 
-__all__ = ["ldg128_peer", "stg128_peer", "peer_warp_reduce128", "peer_release_fence", "get_rank", "wait_eq", "fence_sys_noflush", "wait_ge", "remote_store", "remote_add"]
+__all__ = ["ldg128_peer", "stg128_peer", "peer_warp_reduce128", "peer_release_fence", "get_rank", "wait_eq", "fence_sys_noflush", "wait_ge", "remote_store", "remote_add", "sync_grid_mbarrier", "multirank_sync"]
 
 
 def get_rank():
@@ -110,3 +111,79 @@ def remote_store(local_ptr, value, dst_rank):
 def remote_add(local_ptr, value, dst_rank):
     """Atomically add to a peer-relative 32- or 64-bit integer."""
     return tirx.call_extern("void", "tl::remote_add", local_ptr, value, dst_rank)
+
+
+def sync_grid_mbarrier(counter, expected_blocks, barrier, exit_barrier=None):
+    """Grid-wide rendezvous reached by a warp-specialized thread subset.
+
+    The device helper arrives and waits on both barriers.  Completion phases
+    come back from MUSA, so the caller does not pass a phase.  A two-slot
+    buffer supplies both barriers; two independently allocated barriers are
+    passed as ``barrier`` and ``exit_barrier``. Participating threads elect
+    their leader and do not need to include physical thread zero. All
+    ``expected_blocks`` CTAs must be able to run concurrently.
+
+        T.sync_grid_mbarrier(counter, num_mps, sync_pair)
+        T.sync_grid_mbarrier(counter, num_mps, sync0, sync1)
+    """
+    if exit_barrier is None:
+        if isinstance(barrier, tirx.BufferLoad):
+            buffer = barrier.buffer
+            base = barrier.indices[0]
+        elif isinstance(barrier, tirx.Buffer):
+            buffer = barrier
+            base = 0
+        else:
+            raise TypeError(f"barrier must be a Buffer or BufferLoad, but got {type(barrier)}")
+        enter_barrier = buffer[base]
+        leave_barrier = buffer[base + 1]
+    else:
+        enter_barrier = _mbar_to_buffer_load(barrier)
+        leave_barrier = _mbar_to_buffer_load(exit_barrier)
+    return tirx.call_intrin(
+        "handle",
+        tirx.op.Op.get("tl.musa.sync_grid_mbarrier"),
+        counter,
+        expected_blocks,
+        enter_barrier,
+        leave_barrier,
+    )
+
+
+def multirank_sync(global_ptr, num_ranks, barrier, phase):
+    """Cross-rank (MTLink) rendezvous of an expert-parallel rank group.
+
+    ``sync_grid``/``sync_grid_mbarrier`` only cover the CTAs of one rank.  This
+    entry point adds the inter-rank handshake of the MegaMoE dispatch: every
+    rank signals the others through a ping-pong pair of peer-visible counters
+    and waits for its own counter to be completed::
+
+        signal = ...                        # selected zeroed uint32 slot
+        sync_pair = T.alloc_barrier([128, 128])
+        with T.ws(0):
+            if bid == 0:
+                T.multirank_sync(
+                    T.address_of(signal[5, 0]),
+                    num_ranks, sync_pair[0], phase,
+                )
+
+    The caller must have made its payloads visible first (a system fence plus
+    one grid rendezvous per rank) and must advance ``phase`` identically on
+    every rank, exactly as for ``sync_grid_mbarrier``.
+
+    Args:
+        global_ptr: Address of the caller-selected peer-visible signal slot.
+        num_ranks: Ranks in the group. An elected participating warp signals
+            every rank; physical thread zero need not participate.
+        barrier: Caller-selected CTA barrier sized to the participating
+            threads.
+        phase: Phase to wait on after arriving at ``barrier``.
+    """
+    return tirx.call_intrin(
+        "handle",
+        tirx.op.Op.get("tl.musa.multirank_sync"),
+        global_ptr,
+        num_ranks,
+        _mbar_to_buffer_load(barrier),
+        phase,
+    )
