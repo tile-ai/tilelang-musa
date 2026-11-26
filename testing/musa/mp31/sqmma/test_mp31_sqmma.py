@@ -11,6 +11,78 @@ from tilelang.env import CacheState
 from tvm import tirx
 
 
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_persistent_sqmma_dynamic_group_addresses(dtype):
+    # Runtime prefix sums and binary search retain the dynamic control flow of
+    # persistent grouped GEMM. A single statically indexed tile misses the bug.
+    @T.prim_func
+    def program(
+        A: T.Tensor((4096, 128), dtype),
+        B: T.Tensor((384, 256, 128), dtype),
+        Ends: T.Tensor((384,), T.int32),
+        C: T.Tensor((4096, 256), dtype),
+    ):
+        with T.Kernel(60, threads=128) as bx:
+            a = T.alloc_shared((1, 64, 64), dtype)
+            b = T.alloc_shared((1, 256, 64), dtype)
+            shared_out = T.alloc_shared((64, 256), dtype)
+            cumulative = T.alloc_shared((385,), T.int32)
+            total = T.alloc_shared((1,), T.int32)
+            previous = T.alloc_local((1,), T.int32)
+            low = T.alloc_local((1,), T.int32)
+            high = T.alloc_local((1,), T.int32)
+            group = T.alloc_local((1,), T.int32)
+            start = T.alloc_local((1,), T.int32)
+            rows = T.alloc_local((1,), T.int32)
+            acc = T.alloc_fragment((64, 256), T.float32)
+            if T.get_thread_binding() == 0:
+                cumulative[0] = 0
+                previous[0] = 0
+                for g in T.serial(384):
+                    cumulative[g + 1] = cumulative[g] + T.ceildiv(T.max(Ends[g] - previous[0], 0), 64)
+                    previous[0] = Ends[g]
+                total[0] = cumulative[384]
+            T.sync_threads()
+            num_tiles = total[0]
+            for wave in T.serial(T.ceildiv(num_tiles, 60)):
+                tile = wave * 60 + bx
+                if tile < num_tiles:
+                    low[0] = 0
+                    high[0] = 383
+                    for _ in T.serial(9):
+                        middle = (low[0] + high[0]) // 2
+                        if cumulative[middle + 1] <= tile:
+                            low[0] = middle + 1
+                        else:
+                            high[0] = middle
+                    group[0] = low[0]
+                    start[0] = T.if_then_else(group[0] > 0, Ends[T.max(group[0] - 1, 0)], 0) + (tile - cumulative[group[0]]) * 64
+                    rows[0] = T.min(64, Ends[group[0]] - start[0])
+                    T.clear(acc)
+                    for ki in T.serial(2):
+                        for i, k in T.Parallel(64, 64):
+                            a[0, i, k] = T.if_then_else(i < rows[0], A[start[0] + i, ki * 64 + k], T.cast(0, dtype))
+                        for j, k in T.Parallel(256, 64):
+                            b[0, j, k] = B[group[0], j, ki * 64 + k]
+                        T.gemm(a[0, :, :], b[0, :, :], acc, transpose_B=True)
+                    T.copy(acc, shared_out)
+                    for i, j in T.Parallel(64, 256):
+                        if i < rows[0]:
+                            C[start[0] + i, j] = shared_out[i, j]
+                    T.sync_threads()
+
+    compiled = tilelang.compile(
+        program, target="musa", out_idx=[3], pass_configs={"tl.disable_warp_specialized": True, "tl.disable_shared_memory_reuse": True}
+    )
+    torch.manual_seed(2026)
+    a = torch.randn((4096, 128), dtype=getattr(torch, dtype), device="musa") * 0.1
+    b = torch.randn((384, 256, 128), dtype=a.dtype, device="musa") * 0.1
+    ends = [(g + 1) * 4096 // 384 for g in range(384)]
+    expected = torch.cat([(a[begin:end].float() @ b[g].float().T).to(a.dtype) for g, (begin, end) in enumerate(zip([0] + ends[:-1], ends))])
+    torch.testing.assert_close(compiled(a, b, torch.tensor(ends, dtype=torch.int32, device="musa")), expected, rtol=2e-2, atol=2e-2)
+
+
 @pytest.fixture(autouse=True)
 def _restore_sqmma_cache_state():
     enabled = CacheState.is_enabled()

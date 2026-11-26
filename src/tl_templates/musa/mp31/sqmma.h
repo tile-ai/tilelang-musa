@@ -129,6 +129,24 @@ get_swizzle_granularity(bool k_major) {
                               : mtmusa::sqmma::sg_16_byte;
 }
 
+template <typename Desc, typename Tag>
+TL_DEVICE void make_descriptor(
+    mtmusa::sqmma::sqmmadesc<Desc, typename type_traits<Tag>::element_type>
+        &desc,
+    const void *base, int element_offset, unsigned leading_stride_bytes,
+    mtmusa::sqmma::swizzle_granularity granularity) {
+  // MP31 uses byte addresses in bits [0,18), log2(stride)-2 in [18,21),
+  // and the swizzle granularity in [21,23). Keep descriptor construction in
+  // integer arithmetic: MCC 5.3's make_sqmma_desc lowering can corrupt
+  // descriptors in persistent grouped GEMMs with dynamic shared addresses.
+  // The public SDK descriptor type and mma_sync interface remain unchanged.
+  const unsigned address =
+      __cvta_generic_to_shared(offset_pointer<Tag>(base, element_offset));
+  desc.desc_ = (address & 0x3ffffu) |
+               ((__builtin_ctz(leading_stride_bytes) - 2) << 18) |
+               (static_cast<unsigned>(granularity) << 21);
+}
+
 } // namespace sqmma
 
 template <int WGWait = 0> TL_DEVICE void wait_sqmma() {
@@ -249,12 +267,10 @@ sqmma_ss(const void *a, const void *b, void *c, unsigned stride_a,
 
         mt::sqmmadesc<mt::desc_a, AElement> a_desc;
         mt::sqmmadesc<mt::desc_b, BElement> b_desc;
-        mt::make_sqmma_desc(a_desc,
-                            sqmma::offset_pointer<ATag>(a_base, a_offset),
-                            stride_a_bytes, a_swizzle, mt::ss_256_byte);
-        mt::make_sqmma_desc(b_desc,
-                            sqmma::offset_pointer<BTag>(b_base, b_offset),
-                            stride_b_bytes, b_swizzle, mt::ss_256_byte);
+        sqmma::make_descriptor<mt::desc_a, ATag>(a_desc, a_base, a_offset,
+                                                 stride_a_bytes, a_swizzle);
+        sqmma::make_descriptor<mt::desc_b, BTag>(b_desc, b_base, b_offset,
+                                                 stride_b_bytes, b_swizzle);
         // MTCC maps init_none to scale_d=0 (clear) and init_zero to
         // scale_d=1 (accumulate the input C fragment).
         const auto scale_out =
