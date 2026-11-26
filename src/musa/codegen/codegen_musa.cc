@@ -34,6 +34,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -628,6 +629,10 @@ std::string CodeGenMUSA::Finish() {
 
   if (need_mp31_mixed_math_h_) {
     decl_stream << "#include <tl_templates/musa/mp31/mixed_math.h>\n";
+  }
+
+  if (need_ptx_mma_h_) {
+    decl_stream << "#include <tl_templates/musa/common/ptx_mma.h>\n";
   }
 
   if (need_matrix_memory_h_) {
@@ -1766,6 +1771,10 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
     os << ")";
     return;
   }
+  if (global_symbol.find("tl::mma_sync<") == 0 ||
+      global_symbol.find("tl::detail::mma_fma<") == 0) {
+    need_ptx_mma_h_ = true;
+  }
   if (global_symbol == "tl::fence_sys" || global_symbol == "tl::sync_warp" ||
       global_symbol == "tl::sched_boundary") {
     need_builtin_h_ = true;
@@ -2563,41 +2572,43 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
       os << "]" << ((i < 3) ? ", " : ")");
     }
   } else if (op->op.same_as(builtin::ptx_mma())) {
-    // arg 0: shape: mXnXkX
-    // arg 1: A layout: row/col
-    // arg 2: B layout: row/col
-    // arg 3: A precision: fp16, fp64, ...
-    // arg 4: B precision: fp16, fp64, ...
-    // arg 5: C precision: fp32, fp64, ...
-    // arg 6: A multiplicand
-    // arg 7: A multiplicand index
-    // arg 8: B multiplicand
-    // arg 9: B multiplicand index
-    // arg 10: C accumulator
-    // arg 11: C accumulator index
-    // arg 12: saturate
-    // arg 13: (optional) 1-bit operator (xor or and)
     ICHECK(op->args.size() == 13U || op->args.size() == 14U);
-    std::string shape = Downcast<StringImm>(op->args[0])->value;
-    std::string A_layout = Downcast<StringImm>(op->args[1])->value;
-    std::string B_layout = Downcast<StringImm>(op->args[2])->value;
-    std::string A_dtype = Downcast<StringImm>(op->args[3])->value;
-    std::string B_dtype = Downcast<StringImm>(op->args[4])->value;
-    std::string C_dtype = Downcast<StringImm>(op->args[5])->value;
-    std::string a_ref = this->PrintExpr(op->args[6]);
-    std::string a_bias = this->PrintExpr(op->args[7]);
-    std::string b_ref = this->PrintExpr(op->args[8]);
-    std::string b_bias = this->PrintExpr(op->args[9]);
-    std::string c_ref = this->PrintExpr(op->args[10]);
-    std::string c_bias = this->PrintExpr(op->args[11]);
-    bool saturate = Downcast<Bool>(op->args[12])->value;
-    std::string bit_op =
-        op->args.size() > 13 ? Downcast<StringImm>(op->args[13])->value : "";
-    std::string asm_code = PrintMMAAssembly(
-        shape, A_layout, B_layout, A_dtype, B_dtype, C_dtype, a_ref, a_bias,
-        b_ref, b_bias, c_ref, c_bias, "", "", "", bit_op, false, saturate);
-
-    this->stream << asm_code;
+    const std::string shape = Downcast<StringImm>(op->args[0])->value;
+    int m = 0, n = 0, k = 0, consumed = 0;
+    ICHECK_EQ(std::sscanf(shape.c_str(), "m%dn%dk%d%n", &m, &n, &k, &consumed), 3)
+        << "Invalid MUSA register MMA shape: " << shape;
+    ICHECK(consumed == static_cast<int>(shape.size()) && m > 0 && n > 0 && k > 0);
+    const std::string a_layout = Downcast<StringImm>(op->args[1])->value;
+    const std::string b_layout = Downcast<StringImm>(op->args[2])->value;
+    ICHECK(a_layout == "row" || a_layout == "col");
+    ICHECK(b_layout == "row" || b_layout == "col");
+    static const std::unordered_map<std::string, const char *> types{
+        {"fp16", "kFloat16"}, {"bf16", "kBFloat16"},
+        {"fp32", "kFloat32"}, {"tf32", "kTensorFloat32"},
+        {"e4m3", "kFloat8_e4m3"}, {"e5m2", "kFloat8_e5m2"},
+        {"int8", "kInt8"}, {"int32", "kInt32"}};
+    const std::string c_type = Downcast<StringImm>(op->args[5])->value;
+    ICHECK(c_type == "fp32" || c_type == "fp16" || c_type == "int32");
+    if (op->args.size() == 14U)
+      ICHECK(Downcast<StringImm>(op->args[13])->value.empty())
+          << "MUSA register MMA does not support bit operations";
+    need_ptx_mma_h_ = true;
+    os << "tl::mma_sync<";
+    for (size_t i = 3; i < 6; ++i) {
+      const std::string name = Downcast<StringImm>(op->args[i])->value;
+      auto tag = types.find(name);
+      ICHECK(tag != types.end()) << "Unsupported MUSA register MMA type: " << name;
+      os << "tl::MmaDataType::" << tag->second << ", ";
+    }
+    os << m << ", " << n << ", " << k << ", "
+       << (a_layout == "col" ? "true" : "false") << ", "
+       << (b_layout == "col" ? "true" : "false") << ", "
+       << (Downcast<Bool>(op->args[12])->value ? "true" : "false") << ">(("
+       << (c_type == "fp32" ? "float" : "uint32_t") << "*)("
+       << PrintExpr(op->args[10]) << " + " << PrintExpr(op->args[11])
+       << "), (const uint32_t*)(" << PrintExpr(op->args[6]) << " + "
+       << PrintExpr(op->args[7]) << "), (const uint32_t*)("
+       << PrintExpr(op->args[8]) << " + " << PrintExpr(op->args[9]) << "))";
   } else if (op->op.same_as(builtin::ptx_mma_sp())) {
     // arg 0: shape: mXnXkX
     // arg 1: A layout: row/col

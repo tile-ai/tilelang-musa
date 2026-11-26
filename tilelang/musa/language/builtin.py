@@ -790,8 +790,28 @@ def ptx_ldmatrix(*args, **kwargs):
         raise ValueError("ptx_ldmatrix count must be 1, 2 or 4")
     return tirx.call_intrin("handle", tirx.op.Op.get("tl.musa.ldmatrix"), trans, count, shared, local)
 
+
+def ptx_mma(
+    dtype, shape, A_layout, B_layout, A_dtype, B_dtype, C_dtype,
+    multiplicand_a, a_index, multiplicand_b, b_index, accumulator, c_index,
+    saturate, operator=None,
+):
+    """Execute dense warp MMA with TVM's register ABI on MUSA.
+
+    Native MP31 forms use MUSA C WMMA; other supported forms use FMA and
+    shuffle exchanges. All 32 lanes participate. Pointer offsets are in
+    their original buffer element units. Saturating and bitwise MMA are
+    unsupported. Ordinary T.gemm selection and layouts are unaffected.
+    """
+    return tirx.ptx_mma(
+        dtype, shape, A_layout, B_layout, A_dtype, B_dtype, C_dtype,
+        multiplicand_a, a_index, multiplicand_b, b_index, accumulator, c_index,
+        saturate, operator,
+    )
+
 __all__ = [
     "ptx_ldmatrix",
+    "ptx_mma",
     "tce_commit_group",
     "tce_wait_group",
     "local_load",
