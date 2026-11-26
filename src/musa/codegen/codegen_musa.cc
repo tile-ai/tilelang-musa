@@ -1781,6 +1781,11 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
                     op->args, false, os);
     return;
   }
+  if (op->op.same_as(tl::loop_break())) {
+    ICHECK(op->args.empty());
+    os << "break";
+    return;
+  }
   if (PrintIEEEMath(op, os))
     return;
   if (auto opt_call_opt = op->op.as<Op>()) {
