@@ -5,6 +5,7 @@ from __future__ import annotations
 from tilelang import _ffi_api
 from tilelang import language as T
 from tilelang import tvm as tvm
+from tilelang.musa.wmma_layout import infer_wmma_permutation_layouts, validate_wmma_permutation_layouts
 from tilelang.musa.layout import make_mp31_wmma_fragment_a, make_mp31_wmma_fragment_b, make_mp31_wmma_fragment_c
 from tilelang.layout import make_linear_layout
 from tilelang.tileop.gemm.gemm_base import GemmBase
@@ -93,11 +94,13 @@ class GemmMP31WMMA(GemmBase):
                 self.B: make_linear_layout(self.B),
                 self.C: make_mp31_wmma_fragment_c(self.C, m_warp, n_warp, inst_shape),
             }
-        return {
+        layouts = {
             self.A: make_mp31_wmma_fragment_a(self.A, m_warp, n_warp, a_bits, bool(self.trans_A), inst_shape),
             self.B: make_mp31_wmma_fragment_b(self.B, m_warp, n_warp, b_bits, bool(self.trans_B), inst_shape),
             self.C: make_mp31_wmma_fragment_c(self.C, m_warp, n_warp, inst_shape),
         }
+        infer_wmma_permutation_layouts(self, layouts)
+        return layouts
 
     def lower(
         self,
@@ -107,7 +110,8 @@ class GemmMP31WMMA(GemmBase):
         thread_index: tirx.PrimExpr,
         mbar_phase_expr: tirx.PrimExpr | None = None,
     ):
-        del layout_map, mbar_phase_expr
+        del mbar_phase_expr
+        validate_wmma_permutation_layouts(self, layout_map, target, thread_bounds)
         if not (self.is_gemm_rr() or self.is_gemm_ss()) or not is_fragment(self.C):
             raise ValueError(f"Unsupported WMMA combination, A: {self.A.scope()}, B: {self.B.scope()}")
         block_size = _as_int(thread_bounds.extent, "thread_bounds.extent")

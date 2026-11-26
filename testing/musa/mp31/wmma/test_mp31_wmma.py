@@ -5,6 +5,8 @@ import tilelang.language as T
 import tilelang.testing
 from itertools import product
 from tilelang.env import CacheState
+from tilelang.backend.target import determine_target
+from tilelang.musa import make_wmma_a_permutation_layout, make_wmma_b_permutation_layout
 
 
 @pytest.fixture(autouse=True)
@@ -332,3 +334,190 @@ def test_mm_kernel(
         f"trans_A={trans_A}, trans_B={trans_B}"
     )
     print("Pass")
+
+
+def _interleave(index):
+    return index // 8 * 8 + index % 4 * 2 + index % 8 // 4
+
+
+def _packed(index):
+    return index // 8 * 8 + index % 2 * 4 + index % 8 // 2
+
+
+@tilelang.jit
+def permuted_gemm(
+    A,
+    B,
+    dtype="float16",
+    mode="ab",
+    transpose_A=False,
+    transpose_B=False,
+    columns="interleave",
+    clear_accum=True,
+):
+    A_shape = (16, 32) if transpose_A else (32, 16)
+    B_shape = (32, 16) if transpose_B else (16, 32)
+    A: T.Tensor[A_shape, dtype]
+    B: T.Tensor[B_shape, dtype]
+    C = T.empty((32, 32), "float32")
+
+    layouts = {}
+    if mode in ("native", "identity", "a", "ab"):
+        m_permutation = _interleave if mode in ("a", "ab") else (lambda m: m) if mode == "identity" else None
+        a_layout = make_wmma_a_permutation_layout(
+            32,
+            32,
+            16,
+            threads=128,
+            dtype=dtype,
+            transpose_A=transpose_A,
+            transpose_B=transpose_B,
+            policy=T.GemmWarpPolicy.FullRow,
+            m_permutation=m_permutation,
+        )
+    if mode in ("native", "identity", "b", "ab"):
+        n_permutation = (
+            (_packed if columns == "packed" else _interleave) if mode in ("b", "ab") else (lambda n: n) if mode == "identity" else None
+        )
+        b_layout = make_wmma_b_permutation_layout(
+            32,
+            32,
+            16,
+            threads=128,
+            dtype=dtype,
+            transpose_A=transpose_A,
+            transpose_B=transpose_B,
+            policy=T.GemmWarpPolicy.FullRow,
+            n_permutation=n_permutation,
+        )
+
+    with T.Kernel(1, threads=128):
+        A_shared = T.alloc_shared(A_shape, dtype)
+        B_shared = T.alloc_shared(B_shape, dtype)
+        A_fragment = T.alloc_fragment(A_shape, dtype)
+        B_fragment = T.alloc_fragment(B_shape, dtype)
+        C_fragment = T.alloc_fragment((32, 32), "float32")
+        if mode in ("native", "identity", "a", "ab"):
+            layouts[A_fragment] = a_layout
+        if mode in ("native", "identity", "b", "ab"):
+            layouts[B_fragment] = b_layout
+        if mode != "none":
+            T.annotate_layout(layouts)
+        T.copy(A, A_shared, disable_tma=True)
+        T.copy(B, B_shared, disable_tma=True)
+        T.sync_threads()
+        T.copy(A_shared, A_fragment)
+        T.copy(B_shared, B_fragment)
+        if not clear_accum:
+            T.fill(C_fragment, 1)
+        T.gemm(
+            A_fragment,
+            B_fragment,
+            C_fragment,
+            transpose_A=transpose_A,
+            transpose_B=transpose_B,
+            clear_accum=clear_accum,
+            policy=T.GemmWarpPolicy.FullRow,
+        )
+        T.copy(C_fragment, C)
+    return C
+
+
+CONFIG = {
+    "tl.disable_sqmma": True,
+    "tl.disable_warp_specialized": True,
+    "tl.disable_fragment_vectorize": True,
+}
+
+
+def _upload(value):
+    host = torch.empty_like(value, device="cpu", pin_memory=True)
+    host.copy_(value)
+    return host.to("musa")
+
+
+def _download(value):
+    host = torch.empty_like(value, device="cpu", pin_memory=True)
+    host.copy_(value, non_blocking=True)
+    torch.musa.synchronize()
+    return host
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("transpose_A,transpose_B", [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("mode", ["none", "native", "identity", "a", "b", "ab"])
+def test_wmma_ab_permutation(dtype, transpose_A, transpose_B, mode):
+    torch_dtype = getattr(torch, dtype)
+    # Every M/K and K/N coordinate has a distinct label; independently
+    # permuting M and N must not change logical matrix multiplication.
+    a = ((torch.arange(32 * 16).reshape(32, 16) * 7) % 37 - 18).to(torch_dtype) / 16
+    b = ((torch.arange(16 * 32).reshape(16, 32) * 11) % 41 - 20).to(torch_dtype) / 16
+    reference = a.float() @ b.float()
+    inputs = (_upload(a.T.contiguous() if transpose_A else a), _upload(b.T.contiguous() if transpose_B else b))
+    with determine_target("musa", return_object=True):
+        kernel = tilelang.compile(
+            permuted_gemm.get_tir(dtype=dtype, mode=mode, transpose_A=transpose_A, transpose_B=transpose_B),
+            pass_configs=CONFIG,
+        )
+    previous = None
+    for _ in range(2):
+        actual = _download(kernel(*inputs))
+        torch.testing.assert_close(actual, reference, rtol=0.005, atol=0.005)
+        if previous is not None:
+            assert torch.equal(actual, previous)
+        previous = actual
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("role", ["A", "B"])
+@pytest.mark.parametrize("kind", ["alias", "offset", "noncallable"])
+def test_wmma_permutation_rejects_invalid(role, kind):
+    permutation = {"alias": lambda x: x // 2, "offset": lambda x: x + 32, "noncallable": 1}[kind]
+    constructor = make_wmma_a_permutation_layout if role == "A" else make_wmma_b_permutation_layout
+    argument = "m_permutation" if role == "A" else "n_permutation"
+    with determine_target("musa", return_object=True), pytest.raises((ValueError, TypeError), match=f"WMMA {role}"):
+        constructor(32, 32, 16, threads=128, **{argument: permutation})
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_wmma_second_permutation(dtype):
+    a = torch.arange(32 * 16).reshape(32, 16).remainder(17).to(getattr(torch, dtype)) / 16
+    b = torch.arange(16 * 32).reshape(16, 32).remainder(23).to(getattr(torch, dtype)) / 16
+    with determine_target("musa", return_object=True):
+        kernel = tilelang.compile(
+            permuted_gemm.get_tir(dtype=dtype, mode="ab", columns="packed"),
+            pass_configs=CONFIG,
+        )
+    reference = a.float() @ b.float()
+    for _ in range(2):
+        torch.testing.assert_close(_download(kernel(_upload(a), _upload(b))), reference, rtol=0.005, atol=0.005)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_wmma_permutation_preserves_accumulation(dtype):
+    a = torch.arange(32 * 16).reshape(32, 16).remainder(17).to(getattr(torch, dtype)) / 16
+    b = torch.arange(16 * 32).reshape(16, 32).remainder(23).to(getattr(torch, dtype)) / 16
+    with determine_target("musa", return_object=True):
+        kernel = tilelang.compile(permuted_gemm.get_tir(dtype=dtype, mode="ab", clear_accum=False), target="musa", pass_configs=CONFIG)
+    torch.testing.assert_close(_download(kernel(_upload(a), _upload(b))), a.float() @ b.float() + 1, rtol=0.005, atol=0.005)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("mode", ["b", "ab"])
+def test_wmma_permutation_repeated_launches(mode):
+    a = torch.arange(32 * 16).reshape(32, 16).remainder(17).bfloat16() / 16
+    b = torch.arange(16 * 32).reshape(16, 32).remainder(23).bfloat16() / 16
+    with determine_target("musa", return_object=True):
+        kernel = tilelang.compile(permuted_gemm.get_tir(dtype="bfloat16", mode=mode), target="musa", pass_configs=CONFIG)
+    inputs = _upload(a), _upload(b)
+    reference = a.float() @ b.float()
+    previous = None
+    for _ in range(64):
+        actual = _download(kernel(*inputs))
+        torch.testing.assert_close(actual, reference, rtol=0.005, atol=0.005)
+        if previous is not None:
+            assert torch.equal(actual, previous)
+        previous = actual

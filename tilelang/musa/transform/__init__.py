@@ -1,6 +1,7 @@
 """MUSA-specific transformation frontends."""
 
 from .. import _ffi_api
+from .prepare_wmma_layouts import PrepareWmmaLayouts
 
 
 def LowerLDGSTG():
@@ -90,6 +91,7 @@ def MergeAsyncCopy():
 
 __all__ = [
     "LowerLDGSTG",
+    "PrepareWmmaLayouts",
     "LowerLSUCopyHints",
     "PrepareLSUCacheHint",
     "LowerLSUCacheHint",
