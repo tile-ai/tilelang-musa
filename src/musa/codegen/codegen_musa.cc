@@ -543,7 +543,7 @@ void CodeGenMUSA::PrintExtraAttrs(const PrimFunc &f, std::ostream &os) {
 }
 
 std::string CodeGenMUSA::Finish() {
-  decl_stream << "#include <musa.h>\n";
+  decl_stream << "#ifndef __MUSACC_RTC__\n#include <musa.h>\n#endif\n";
   decl_stream << "#include <tl_templates/musa/common/intrin.h>\n";
 
   if (enable_fp16_) {

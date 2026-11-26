@@ -1,6 +1,11 @@
 #pragma once
 
+#ifndef __MUSACC_RTC__
 #include <musa.h>
+#else
+// MTRTC supplies device intrinsics but omits host driver descriptor types.
+struct alignas(64) MUtensorDescriptor { unsigned long long opaque[8]; };
+#endif
 
 #ifndef TL_DEVICE
 #define TL_DEVICE __forceinline__ __device__

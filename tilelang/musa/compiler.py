@@ -95,3 +95,15 @@ def _run_compiler(command, code, target):
     output_index = command.index("-o") if "-o" in command else len(command)
     command[output_index:output_index] = flags
     run_compiler(command, code, target, verbose=env.get_default_verbose())
+
+
+def get_musa_home():
+    """Locate SDK headers/libraries for runtime compilation."""
+    import shutil
+
+    for key in ("MUSA_HOME", "MUSA_PATH"):
+        if value := os.environ.get(key):
+            return value
+    if compiler := shutil.which("mcc"):
+        return str(Path(compiler).resolve().parent.parent)
+    return "/usr/local/musa" if Path("/usr/local/musa").is_dir() else None

@@ -6,7 +6,9 @@
 // must not include this header. Use SDK wrappers where available; tile copies
 // use builtins because the SDK wrappers do not expose cache-policy arguments.
 
+#ifndef __MUSACC_RTC__
 #include <musa.h>
+#endif
 
 #include "tl_templates/musa/common/intrin.h"
 

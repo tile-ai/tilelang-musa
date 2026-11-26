@@ -394,3 +394,26 @@ def test_partial_columns_store_keeps_shared_row_stride():
     assert "tl::tme_store(" not in compiled.get_kernel_source()
     values = torch.arange(512, device="musa", dtype=torch.float32).reshape(4, 128).half()
     torch.testing.assert_close(compiled(values).cpu(), values[:, 0:64].cpu(), atol=0, rtol=0)
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
+def test_mtrtc_tme_descriptor_by_value(dtype):
+    @T.prim_func
+    def program(A: T.Tensor((32, 64), dtype), B: T.Tensor((16, 32), dtype)):
+        with T.Kernel(1, threads=128):
+            T.import_source('#include <tl_templates/musa/common/intrin.h>\nstatic_assert(sizeof(MUtensorDescriptor) == 64);\n')
+            shared = T.alloc_shared((16, 32), dtype)
+            barrier = T.alloc_barrier(128)
+            T.tma_copy(A[8:24, 16:48], shared, barrier=barrier)
+            T.barrier_arrive(barrier)
+            T.barrier_wait(barrier, 0)
+            T.copy(shared, B, prefer_instruction="sync")
+
+    kernel = tilelang.compile(program, target="musa", execution_backend="mtrtc", out_idx=-1)
+    source = kernel.get_kernel_source()
+    assert "MUtensorDescriptor" in source
+    host = kernel.get_host_source()
+    assert "encode_tensor_descriptor(" in host, host
+    assert ".address" in host, host
+    a = torch.randn(32, 64, device="musa", dtype=getattr(torch, dtype))
+    torch.testing.assert_close(kernel(a), a[8:24, 16:48], rtol=0, atol=0)

@@ -1043,3 +1043,24 @@ def test_half_accumulator_pipeline_ws_configuration(disable_ws):
         expected.addcmul_(a_cpu[:, k : k + 1], b_cpu[k : k + 1, :])
     # Frozen Profiler.assert_allclose defaults to a 1% mismatch allowance.
     tilelang.testing.torch_assert_close(kernel(a, b).cpu(), expected, atol=1e-2, rtol=1e-2, max_mismatched_ratio=0.01)
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_mtrtc_gemm_with_shared_pipeline(dtype):
+    @T.prim_func
+    def program(A: T.Tensor((64, 128), dtype), B: T.Tensor((128, 64), dtype), C: T.Tensor((64, 64), T.float32)):
+        with T.Kernel(1, threads=128):
+            a = T.alloc_shared((64, 64), dtype)
+            b = T.alloc_shared((64, 64), dtype)
+            c = T.alloc_fragment((64, 64), T.float32)
+            T.clear(c)
+            for k in T.Pipelined(2, num_stages=2):
+                T.copy(A[0:64, k * 64:(k + 1) * 64], a)
+                T.copy(B[k * 64:(k + 1) * 64, 0:64], b)
+                T.gemm(a, b, c)
+            T.copy(c, C)
+
+    kernel = tilelang.compile(program, target="musa", execution_backend="mtrtc", out_idx=-1)
+    a = torch.randn(64, 128, device="musa", dtype=getattr(torch, dtype))
+    b = torch.randn(128, 64, device="musa", dtype=getattr(torch, dtype))
+    torch.testing.assert_close(kernel(a, b), a.float() @ b.float(), rtol=1e-4, atol=1e-4)

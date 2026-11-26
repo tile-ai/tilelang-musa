@@ -1,6 +1,8 @@
 #pragma once
 
+#ifndef __MUSACC_RTC__
 #include <musa.h>
+#endif
 
 #include "../common/intrin.h"
 

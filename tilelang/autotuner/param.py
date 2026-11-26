@@ -234,6 +234,14 @@ class AutotuneResult:
         """
         os.makedirs(cache_path, exist_ok=True)  # Ensure directory exists.
 
+        if kernel.execution_backend_spec.cache_factory is not None:
+            cache = kernel.execution_backend_spec.cache_factory()
+            cache._save_kernel_source_code_to_disk(kernel, str(cache_path), verbose)
+            cache._save_wrapper_kernel_code_to_disk(kernel, str(cache_path), verbose)
+            cache._save_so_cubin_to_disk(kernel, str(cache_path), verbose)
+            self._safe_write_file(str(cache_path / PARAMS_PATH), "w", lambda f: f.write(dump_kernel_params(kernel.params)))
+            return
+
         # Save device kernel source code
         device_kernel_path = os.path.join(cache_path, DEVICE_KERNEL_PATH)
         if verbose:
@@ -349,6 +357,21 @@ class AutotuneResult:
         # Resolve backend to pick correct file names
         execution_backend = backend_context.execution_backend.name
         kernel_lib_file = self._get_kernel_lib_file(execution_backend)
+        cache_factory = backend_context.execution_backend.cache_factory
+        if cache_factory is not None:
+            cache = cache_factory()
+            required = [*cache._get_required_files(str(cache_path)), str(cache_path / DEVICE_KERNEL_PATH), str(cache_path / HOST_KERNEL_PATH)]
+            if not all(os.path.exists(file) for file in required):
+                return None
+            return cache._build_kernel(
+                func=func, host_kernel_source=CachedTextSource(path=str(cache_path / HOST_KERNEL_PATH)),
+                device_kernel_source=CachedTextSource(path=str(cache_path / DEVICE_KERNEL_PATH)),
+                kernel_lib_path=str(cache_path / cache.kernel_lib_path),
+                kernel_params=load_kernel_params((cache_path / PARAMS_PATH).read_text()),
+                backend_context=backend_context, out_idx=out_idx,
+                pass_configs=pass_configs, compile_flags=compile_flags,
+            )
+
 
         device_kernel_path = os.path.join(cache_path, DEVICE_KERNEL_PATH)
         host_kernel_path = os.path.join(cache_path, HOST_KERNEL_PATH)
@@ -472,7 +495,7 @@ class AutotuneResult:
             # save kernel
             self._save_kernel_to_disk(staging_path, self.kernel, verbose)
 
-            missing_files = self._get_missing_complete_result_files(staging_path, self.kernel.execution_backend)
+            missing_files = self._get_missing_complete_result_files(staging_path, self.kernel.execution_backend, self.kernel.execution_backend_spec)
             if missing_files:
                 missing_names = ", ".join(path.name for path in missing_files)
                 raise RuntimeError(f"Incomplete autotune staging directory is missing required file(s): {missing_names}")
@@ -577,15 +600,17 @@ class AutotuneResult:
         return KERNEL_LIB_PATH
 
     @classmethod
-    def _get_required_kernel_files(cls, path: Path, execution_backend: str) -> list[Path]:
+    def _get_required_kernel_files(cls, path: Path, execution_backend: str, backend_spec=None) -> list[Path]:
         """Return backend-specific files required to reload a kernel."""
+        if backend_spec is not None and backend_spec.cache_factory is not None:
+            return [Path(file) for file in backend_spec.cache_factory()._get_required_files(str(path))]
         files = [path / cls._get_kernel_lib_file(execution_backend)]
         if execution_backend == "nvrtc":
             files.append(path / KERNEL_PY_PATH)
         return files
 
     @classmethod
-    def _get_complete_result_files(cls, path: Path, execution_backend: str) -> list[Path]:
+    def _get_complete_result_files(cls, path: Path, execution_backend: str, backend_spec=None) -> list[Path]:
         """Return the full file set that marks an autotune result complete."""
         return list(
             dict.fromkeys(
@@ -595,16 +620,16 @@ class AutotuneResult:
                     path / LATENCY_PATH,
                     path / DEVICE_KERNEL_PATH,
                     path / HOST_KERNEL_PATH,
-                    *cls._get_required_kernel_files(path, execution_backend),
+                    *cls._get_required_kernel_files(path, execution_backend, backend_spec),
                     path / PARAMS_PATH,
                 ]
             )
         )
 
     @classmethod
-    def _get_missing_complete_result_files(cls, path: Path, execution_backend: str) -> list[Path]:
+    def _get_missing_complete_result_files(cls, path: Path, execution_backend: str, backend_spec=None) -> list[Path]:
         """Return complete-result files missing from a candidate cache path."""
-        return [file for file in cls._get_complete_result_files(path, execution_backend) if not file.exists()]
+        return [file for file in cls._get_complete_result_files(path, execution_backend, backend_spec) if not file.exists()]
 
     @staticmethod
     def _is_rename_collision(exc: OSError) -> bool:

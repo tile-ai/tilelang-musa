@@ -454,6 +454,14 @@ class JITKernel(Generic[_P, _T]):
                 pass_configs=pass_configs,
                 compile_flags=compile_flags,
             )
+        elif adapter_type is not None:
+            adapter = create_adapter(
+                adapter_type,
+                params=artifact.params, result_idx=out_idx, target=target,
+                func_or_mod=tilelang_func, host_mod=artifact.host_mod,
+                device_mod=artifact.device_mod, device_kernel_source=artifact.kernel_source,
+                verbose=self.verbose, pass_configs=pass_configs, compile_flags=compile_flags,
+            )
         else:
             # Handle invalid backend.
             raise ValueError(f"Invalid execution backend: {execution_backend}")
@@ -542,6 +550,13 @@ class JITKernel(Generic[_P, _T]):
                 pass_configs=pass_configs,
                 compile_flags=compile_flags,
             )
+        elif adapter_type is not None:
+            adapter = adapter_type.from_database(
+                params=params, result_idx=result_idx, target=target,
+                func_or_mod=func_or_mod, host_kernel_source=host_kernel_source,
+                device_kernel_source=device_kernel_source, kernel_lib_path=kernel_lib_path,
+                pass_configs=pass_configs, compile_flags=compile_flags,
+            )
         else:
             # Handle invalid backend.
             raise ValueError(f"Invalid execution backend: {execution_backend}")
@@ -597,7 +612,7 @@ class JITKernel(Generic[_P, _T]):
         str
             The source code of the compiled kernel function.
         """
-        if self.execution_backend in {"cython", "nvrtc", "tvm_ffi", "cutedsl", "pto"}:
+        if self.execution_backend_spec.adapter_factory is not None or self.execution_backend in {"cython", "nvrtc", "tvm_ffi", "cutedsl", "pto"}:
             return self.adapter.get_kernel_source(kernel_only=kernel_only)
         return self.artifact.kernel_source
 
@@ -605,7 +620,7 @@ class JITKernel(Generic[_P, _T]):
         """
         Returns the source code of the host function.
         """
-        if self.execution_backend in {"cython", "nvrtc", "tvm_ffi", "cutedsl", "pto"}:
+        if self.execution_backend_spec.adapter_factory is not None or self.execution_backend in {"cython", "nvrtc", "tvm_ffi", "cutedsl", "pto"}:
             return self.adapter.get_host_source()
         assert self.artifact.host_mod is not None, "host_mod is not available"
         return str(self.artifact.host_mod)

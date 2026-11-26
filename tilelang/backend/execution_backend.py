@@ -37,6 +37,8 @@ class ExecutionBackendSpec:
     # Optional lazy adapter-class provider. Constructor/cache-load arguments
     # retain the contract of the selected execution backend.
     adapter_factory: Callable[[], type] | None = None
+    # Optional backend-owned persistence format, shared by JIT and autotuning.
+    cache_factory: Callable[[], Any] | None = None
 
     def matches(self, target: Target) -> bool:
         return True if self.supports_target is None else self.supports_target(target)

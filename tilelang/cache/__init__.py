@@ -72,6 +72,8 @@ def _resolve_cache_dispatch(
                 context.target.kind.name,
                 ", ".join(sorted(allowed_now)),
             )
+    if context.execution_backend.cache_factory is not None:
+        return context.execution_backend.cache_factory(), context, verbose
     # Dispatch on the resolved backend module rather than on the target kind.
     if context.module.name == "ascend":
         dispatch_map = _ascend_dispatch_map

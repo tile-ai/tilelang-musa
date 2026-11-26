@@ -61,19 +61,24 @@ def test_tvm_ffi_l2_annotation_with_allocated_output():
 @pytest.mark.parametrize("dynamic", [False, True])
 @pytest.mark.parametrize("hit_ratio", [0.0, 0.5, 1.0])
 @tilelang.testing.requires_musa
-def test_l2_persistent_kernel(dtype, dynamic, hit_ratio):
+@pytest.mark.parametrize("backend", ["tvm_ffi", "mtrtc"])
+def test_l2_persistent_kernel(dtype, dynamic, hit_ratio, backend):
     a = torch.arange(256, dtype=torch.float32).to(getattr(torch, dtype)).to("musa")
     get_limit = tvm.ffi.get_global_func("__tvm_musa_l2_get_limit")
     previous = get_limit()
-    func = tilelang.compile(_kernel(dtype, hit_ratio, dynamic), out_idx=[1], target="musa")
+    func = tilelang.compile(_kernel(dtype, hit_ratio, dynamic), out_idx=[1], target="musa", execution_backend=backend)
     for _ in range(2):
         out = func(a)
         torch.musa.synchronize()
         torch.testing.assert_close(out.cpu(), (a.cpu() + 1), rtol=0, atol=0)
         assert get_limit() == previous
     source = func.get_host_source()
-    assert "__tvm_musa_l2_set_window" in source
-    assert "__tvm_musa_l2_scope_end" in source
+    if backend == "mtrtc":
+        assert "set_l2_persistent_window(stream," in source
+        assert "end_l2_persistent(stream," in source
+    else:
+        assert "__tvm_musa_l2_set_window" in source
+        assert "__tvm_musa_l2_scope_end" in source
     assert "__tvm_musa_l2_set_window" not in func.get_kernel_source()
 
 
