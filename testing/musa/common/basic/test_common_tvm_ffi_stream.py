@@ -48,7 +48,7 @@ def test_tvm_ffi_stream_values(explicit, dtype, dynamic, monkeypatch):
     observed = []
 
     def invoke(executable, args):
-        observed.append(_current_ffi_stream())
+        observed.append(_current_ffi_stream() if explicit else int(torch.musa.current_stream().musa_stream))
         return original(executable, args)
 
     monkeypatch.setattr(kernel.adapter, "_invoke_executable", invoke)
@@ -239,10 +239,67 @@ def test_torch_import_stream(import_order, tmp_path):
             # Preallocate so the test does not require graph-aware Torch allocation.
             output = torch.empty_like(x)
             torch.musa.synchronize()
-            # Explicit stream differs from Torch's current stream.
-            kernel(x, output, stream=int(streams[0].musa_stream))
-            torch.musa.synchronize()
-            torch.testing.assert_close(output, x + 1)
+            # Observe the stream at the FFI boundary with the same arguments
+            # passed to the compiled executable, including explicit overrides.
+            executable = kernel.adapter._get_executable(x.device)
+            original_executable = kernel.adapter.executable
+            original_function = kernel.torch_function
+            expected_stream = None
+            fail_launch = False
+
+            def checked_launch(*args):
+                assert mod.stream_entry(args[0]) == expected_stream
+                if fail_launch:
+                    raise RuntimeError("injected launch failure")
+                return executable(*args)
+
+            kernel.adapter.executable = checked_launch
+            kernel.torch_function = kernel.adapter._convert_torch_func()
+            original_from_dlpack = tvm_ffi.from_dlpack
+            conversions = []
+
+            def track_conversion(tensor):
+                conversions.append(tensor)
+                return original_from_dlpack(tensor)
+
+            tvm_ffi.from_dlpack = track_conversion
+            try:
+                for active_stream in streams:
+                    with torch.musa.stream(active_stream):
+                        expected_stream = int(active_stream.musa_stream)
+                        before = tvm_ffi.get_raw_stream(device)
+                        conversions.clear()
+                        kernel(x, output)
+                        assert not conversions, "implicit stream must use native FFI tensor conversion"
+                        assert tvm_ffi.get_raw_stream(device) == before
+                        torch.musa.synchronize()
+                        torch.testing.assert_close(output, x + 1)
+
+                # Both a distinct stream and the null stream remain explicit overrides.
+                for raw_stream in (int(streams[0].musa_stream), 0):
+                    expected_stream = raw_stream
+                    before = tvm_ffi.get_raw_stream(device)
+                    conversions.clear()
+                    kernel(x, output, stream=raw_stream)
+                    assert len(conversions) == 2
+                    assert tvm_ffi.get_raw_stream(device) == before
+                    torch.musa.synchronize()
+                    torch.testing.assert_close(output, x + 1)
+
+                expected_stream = int(streams[0].musa_stream)
+                before = tvm_ffi.get_raw_stream(device)
+                fail_launch = True
+                try:
+                    kernel(x, output, stream=expected_stream)
+                except RuntimeError as error:
+                    assert str(error) == "injected launch failure"
+                else:
+                    raise AssertionError("expected launch failure")
+                assert tvm_ffi.get_raw_stream(device) == before
+            finally:
+                tvm_ffi.from_dlpack = original_from_dlpack
+                kernel.adapter.executable = original_executable
+                kernel.torch_function = original_function
 
             with torch.musa.stream(streams[1]):
                 for _ in range(3):

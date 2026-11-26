@@ -1,15 +1,24 @@
 """MUSA stream scopes and DLPack argument exchange for TVM-FFI kernels."""
 
+from contextlib import nullcontext
+from contextvars import ContextVar
+
 import torch
 import tvm_ffi
 
 from tilelang.jit.adapter.tvm_ffi import TVMFFIKernelAdapter
 
 
+# Calls may be reentrant or concurrent. Keep the conversion policy call-local.
+_manual_dlpack = ContextVar("tilelang_musa_manual_dlpack", default=True)
+
+
 class MUSATVMFFIKernelAdapter(TVMFFIKernelAdapter):
     def _invoke_executable(self, executable, args):
-        # Convert inside the selected FFI stream scope, as in develop. This
-        # also supports Torch builds whose fast tensor exchange is CUDA-only.
+        if not _manual_dlpack.get():
+            return executable(*args)
+        # Explicit overrides need FFI tensors so native Torch exchange cannot
+        # replace the selected stream while unpacking the call arguments.
         return executable(*[tvm_ffi.from_dlpack(value) if isinstance(value, torch.Tensor) else value for value in args])
 
     def _convert_torch_func(self):
@@ -26,6 +35,7 @@ class MUSATVMFFIKernelAdapter(TVMFFIKernelAdapter):
                 raise ValueError(f"MUSA kernel expects MUSA tensors, got {device}")
             with torch.musa.device(device):
                 device_id = torch.musa.current_device()
+                implicit = stream is None and device is not None
                 if stream is None:
                     active = torch.musa.current_stream()
                 elif stream == 0:
@@ -34,11 +44,18 @@ class MUSATVMFFIKernelAdapter(TVMFFIKernelAdapter):
                     active = torch.musa.default_stream(device_id)
                 else:
                     active = torch.musa.ExternalStream(stream, device=device_id)
-                ffi_device = tvm_ffi.device("ext_dev", device_id)
-                with torch.musa.stream(active), tvm_ffi.use_raw_stream(ffi_device, int(active.musa_stream)):
+                # Native FFI obtains/restores the current Torch stream during
+                # tensor unpacking. No Python stream scope is needed there.
+                torch_scope = nullcontext() if implicit else torch.musa.stream(active)
+                ffi_scope = nullcontext() if implicit else tvm_ffi.use_raw_stream(
+                    tvm_ffi.device("ext_dev", device_id), int(active.musa_stream)
+                )
+                with torch_scope, ffi_scope:
+                    token = _manual_dlpack.set(not implicit)
                     try:
                         return forward(*inputs)
                     finally:
+                        _manual_dlpack.reset(token)
                         for value in inputs:
                             if isinstance(value, torch.Tensor) and value.device.type == "musa":
                                 value.record_stream(active)
