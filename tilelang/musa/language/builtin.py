@@ -771,7 +771,27 @@ def stg256(
 
 
 
+
+def ptx_ldmatrix(*args, **kwargs):
+    """Load raw 8x8 16-bit matrices through MUSA C warp exchanges.
+
+    Accepts develop's (transpose, count, shared_pointer, local_pointer), or
+    the standard TVM eight-argument form. Count is 1, 2 or 4; all 32 warp
+    lanes participate, and callers provide aligned rows and synchronization.
+    No asynchronous wait or block synchronization is inserted by this API.
+    """
+    if len(args) != 4 or kwargs:
+        return tirx.ptx_ldmatrix(*args, **kwargs)
+    trans, count, shared, local = args
+    trans, count = tirx.convert(trans), tirx.convert(count)
+    if not isinstance(trans, tirx.IntImm) or int(trans) not in (0, 1):
+        raise ValueError("ptx_ldmatrix transpose must be a constant boolean")
+    if not isinstance(count, tirx.IntImm) or int(count) not in (1, 2, 4):
+        raise ValueError("ptx_ldmatrix count must be 1, 2 or 4")
+    return tirx.call_intrin("handle", tirx.op.Op.get("tl.musa.ldmatrix"), trans, count, shared, local)
+
 __all__ = [
+    "ptx_ldmatrix",
     "tce_commit_group",
     "tce_wait_group",
     "local_load",

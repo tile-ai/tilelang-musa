@@ -630,6 +630,10 @@ std::string CodeGenMUSA::Finish() {
     decl_stream << "#include <tl_templates/musa/mp31/mixed_math.h>\n";
   }
 
+  if (need_matrix_memory_h_) {
+    decl_stream << "#include <tl_templates/musa/common/matrix_memory.h>\n";
+  }
+
   if (need_value_vector_h_) {
     decl_stream << "#include <tl_templates/musa/common/value_vector.h>\n";
   }
@@ -2008,6 +2012,27 @@ static bool PackedFmaRoundsTowardZero(const CallNode *op) {
 }
 
 void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
+  if (op->op.same_as(Op::Get("tl.musa.ldmatrix")) ||
+      op->op.same_as(tl::ptx_stmatrix())) {
+    const bool store = op->op.same_as(tl::ptx_stmatrix());
+    ICHECK_GE(op->args.size(), 2U);
+    const auto *trans = op->args[0].as<IntImmNode>();
+    const auto *count = op->args[1].as<IntImmNode>();
+    ICHECK(trans && (trans->value == 0 || trans->value == 1));
+    ICHECK(count && (count->value == 1 || count->value == 2 || count->value == 4));
+    ICHECK_EQ(op->args.size(), store ? 3U + count->value : 4U);
+    need_matrix_memory_h_ = true;
+    os << (store ? "tl::musa::stmatrix_x" : "tl::musa::ldmatrix_x")
+       << count->value << (trans->value ? "_trans(" : "(");
+    for (size_t i = 2; i < op->args.size(); ++i) {
+      if (i > 2)
+        os << ", ";
+      os << PrintExpr(op->args[i]);
+    }
+    os << ")";
+    return;
+  }
+
   if (op->op.same_as(Op::Get("tl.musa.fp8_to_fp16"))) {
     ICHECK_EQ(op->args.size(), 2U);
     ICHECK(op->dtype == DataType::Float(16, 4));
@@ -2642,10 +2667,14 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
       os << "}\n";
     } else {
       std::string smem_elem_offset = this->PrintExpr(op->args[6]);
-      need_cast_smem_ptr_to_int_ = true;
-      this->stream << PrintLoadMatrixAssembly(trans, num, type, local_ptr,
-                                              local_elem_offset, smem_ptr,
-                                              smem_elem_offset);
+      ICHECK(num == 1 || num == 2 || num == 4);
+      ICHECK(type == ".b16" || type == "b16")
+          << "MUSA matrix exchange requires raw 16-bit elements";
+      need_matrix_memory_h_ = true;
+      os << "tl::musa::ldmatrix_x" << num << (trans ? "_trans(" : "(")
+         << "(const void*)(" << smem_ptr << " + " << smem_elem_offset << "), "
+         << "(void*)(" << local_ptr << " + " << local_elem_offset << "))";
+
     }
   } else if (op->op.same_as(builtin::mma_store())) {
     int m = Downcast<Integer>(op->args[0])->value;

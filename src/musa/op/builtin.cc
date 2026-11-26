@@ -253,3 +253,7 @@ TVM_REGISTER_OP("tl.musa.fp8_to_fp16")
 TVM_REGISTER_OP("tl.musa.lsu_st_cache_hint")
     .set_num_inputs(-1)
     .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque));
+
+TVM_REGISTER_OP("tl.musa.ldmatrix")
+    .set_num_inputs(4)
+    .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque));
