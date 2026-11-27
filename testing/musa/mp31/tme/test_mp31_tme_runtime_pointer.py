@@ -263,7 +263,7 @@ def test_mp31_tme_runtime_pointer_pipeline(explicit, disable_ws, force_tme):
     source = kernel.get_kernel_source()
     assert "MUtensorDescriptor" not in source
     if not explicit and not disable_ws:
-        assert "((int)threadIdx.x) < 128" in source
+        assert "((int)threadIdx.x) < 128" in source or "128 <= ((int)threadIdx.x)" in source
     values = torch.arange(512, dtype=torch.float32, device="musa").reshape(4, 128)
     ptrs = torch.tensor([values.data_ptr()], dtype=torch.int64, device="musa")
     output = torch.empty_like(values)

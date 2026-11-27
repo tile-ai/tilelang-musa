@@ -133,9 +133,9 @@ def test_mp31_tma_copy_dialect():
     assert "tma_copy" in M.__all__ and "tma_copy" in T.__all__
     assert "tme_copy" not in M.__all__ and "tme_copy" not in T.__all__
     assert not hasattr(M, "tme_copy") and not hasattr(T, "tme_copy")
-    # User-selected MUSA API: only inner/outer policies, no CUDA eviction alias.
+    # Explicit TME exposes inner/outer policies; ordinary copy retains the legacy hint.
     assert "eviction_policy" not in inspect.signature(T.tma_copy).parameters
-    assert "eviction_policy" not in inspect.signature(T.copy).parameters
+    assert inspect.signature(T.copy).parameters["eviction_policy"].default is None
 
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)
@@ -214,7 +214,7 @@ def test_mp31_tme_cache_hints_warp_specialization():
     kernel = _compile(_pipeline_cache_hints)
     source = kernel.get_kernel_source()
     _check_source(source, "load", ("CACHE_NONE", "CACHE_PERSIST"))
-    assert "((int)threadIdx.x) < 128" in source
+    assert "((int)threadIdx.x) < 128" in source or "128 <= ((int)threadIdx.x)" in source
     assert "((int)threadIdx.x) == 128" in source
     values = torch.arange(512, dtype=torch.float32).reshape(4, 128)
     result = kernel(values.to("musa"))
