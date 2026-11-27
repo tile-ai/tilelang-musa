@@ -432,9 +432,31 @@ TL_DEVICE float2 abs2(float2 a) {
       __builtin_elementwise_abs(detail::to_packed_float2(a)));
 }
 
-TL_DEVICE float max_nan(float a, float b) { return ::fmax_nan(a, b); }
+namespace detail {
+// Keep the SDK instruction when available without requiring newer SDK names
+// merely to include this header. The dependent lookup falls back on older SDKs.
+template <typename T>
+TL_DEVICE auto max_nan(T a, T b, int) -> decltype(fmax_nan(a, b)) {
+  return fmax_nan(a, b);
+}
 
-TL_DEVICE float min_nan(float a, float b) { return ::fmin_nan(a, b); }
+TL_DEVICE float max_nan(float a, float b, long) {
+  return ::isnan(a) || ::isnan(b) ? ::nanf("") : ::fmaxf(a, b);
+}
+
+template <typename T>
+TL_DEVICE auto min_nan(T a, T b, int) -> decltype(fmin_nan(a, b)) {
+  return fmin_nan(a, b);
+}
+
+TL_DEVICE float min_nan(float a, float b, long) {
+  return ::isnan(a) || ::isnan(b) ? ::nanf("") : ::fminf(a, b);
+}
+} // namespace detail
+
+TL_DEVICE float max_nan(float a, float b) { return detail::max_nan(a, b, 0); }
+
+TL_DEVICE float min_nan(float a, float b) { return detail::min_nan(a, b, 0); }
 
 TL_DEVICE double max_nan(double a, double b) {
   return ::isnan(a) || ::isnan(b) ? ::nan("") : ::fmax(a, b);
@@ -491,12 +513,18 @@ TL_DEVICE float fast_rcp(float x) { return __frcp_rn(x); }
   TL_MUSA_IEEE_BINARY_MODE(name, sdk, type, rz)                               \
   TL_MUSA_IEEE_BINARY_MODE(name, sdk, type, ru)                               \
   TL_MUSA_IEEE_BINARY_MODE(name, sdk, type, rd)
-#define TL_MUSA_IEEE_UNARY_MODE(name, sdk, type, mode)                        \
-  TL_DEVICE type name##_##mode(type x) { return ::sdk##_##mode(x); }
-#define TL_MUSA_IEEE_UNARY(name, sdk, type)                                   \
-  TL_MUSA_IEEE_UNARY_MODE(name, sdk, type, rn)                                \
-  TL_MUSA_IEEE_UNARY_MODE(name, sdk, type, rz)                                \
-  TL_MUSA_IEEE_UNARY_MODE(name, sdk, type, ru)                                \
+// Resolve unary SDK names only when called. For example, older SDKs omit
+// __frcp_rz/__frcp_rd; unused helpers must not break unrelated kernels.
+#define TL_MUSA_IEEE_UNARY_MODE(name, sdk, type, mode)                         \
+  template <typename T>                                                        \
+  TL_DEVICE auto name##_##mode(T x)                                            \
+      ->std::enable_if_t<std::is_same<T, type>::value, T> {                    \
+    return sdk##_##mode(x);                                                    \
+  }
+#define TL_MUSA_IEEE_UNARY(name, sdk, type)                                    \
+  TL_MUSA_IEEE_UNARY_MODE(name, sdk, type, rn)                                 \
+  TL_MUSA_IEEE_UNARY_MODE(name, sdk, type, rz)                                 \
+  TL_MUSA_IEEE_UNARY_MODE(name, sdk, type, ru)                                 \
   TL_MUSA_IEEE_UNARY_MODE(name, sdk, type, rd)
 #define TL_MUSA_IEEE_FMA_MODE(sdk, type, mode)                                \
   TL_DEVICE type ieee_fmaf_##mode(type x, type y, type z) {                   \

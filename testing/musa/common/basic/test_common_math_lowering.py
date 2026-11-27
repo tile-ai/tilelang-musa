@@ -38,6 +38,48 @@ _FAST_OPS = ("__exp", "__exp10", "__log", "__log2", "__log10", "__tan", "__cos",
 
 
 @tilelang.testing.requires_musa
+@pytest.mark.parametrize("hide_optional_interfaces", [False, True])
+def test_math_header_optional_sdk_interfaces(hide_optional_interfaces):
+    # Model older SDK headers after importing their ordinary math declarations.
+    # No template in math.h should need an unused optional SDK interface.
+    hidden_names = ("fmax_nan", "fmin_nan", "__frcp_rz", "__frcp_rd")
+    defines = "\n".join(f"#define {name} tl_test_missing_{name}" for name in hidden_names) if hide_optional_interfaces else ""
+    undefs = "\n".join(f"#undef {name}" for name in hidden_names) if hide_optional_interfaces else ""
+    source = f"""
+#include <musa_runtime.h>
+{defines}
+#include <tl_templates/musa/common/math.h>
+{undefs}
+TL_DEVICE float header_max(float a, float b) {{ return tl::max_nan(a, b); }}
+TL_DEVICE float header_min(float a, float b) {{ return tl::min_nan(a, b); }}
+TL_DEVICE float header_sqrt(float a) {{ return tl::ieee_fsqrt_rn(a); }}
+"""
+
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((32,), T.float32),
+        B: T.Tensor((32,), T.float32),
+        C: T.Tensor((32,), T.float32),
+        D: T.Tensor((32,), T.float32),
+        E: T.Tensor((32,), T.float32),
+    ):
+        with T.Kernel(1, threads=32):
+            T.import_source(source)
+            tx = T.get_thread_binding()
+            C[tx] = T.call_extern("float32", "header_max", A[tx], B[tx])
+            D[tx] = T.call_extern("float32", "header_min", A[tx], B[tx])
+            E[tx] = T.call_extern("float32", "header_sqrt", B[tx])
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[2, 3, 4])
+    a = torch.tensor([-0.0, 0.0, -3, 4, float("nan"), 3, float("nan"), float("inf")]).repeat(4)
+    b = torch.tensor([0.0, -0.0, 2, 4, 3, float("nan"), float("nan"), float("inf")]).repeat(4)
+    actual = compiled(a.to("musa"), b.to("musa"))
+    expected = [torch.maximum(a, b), torch.minimum(a, b), b.sqrt()]
+    for output, reference in zip(actual, expected):
+        torch.testing.assert_close(output.cpu(), reference, rtol=0, atol=0, equal_nan=True)
+
+
+@tilelang.testing.requires_musa
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("name", ["max_nan", "min_nan"])
 def test_nan_intrinsic_preserves_nan(dtype, name):
