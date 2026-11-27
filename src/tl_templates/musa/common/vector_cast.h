@@ -233,6 +233,7 @@ TL_DEVICE fp8_bits4 cvt_float_to_fp8e5m2_x4(native_float4 in) {
 #endif
 }
 
+#if defined(TL_MUSA_ENABLE_FP8_E8M0)
 TL_DEVICE fp8_bits2 cvt_bfloat16_to_fp8e8m0_x2(native_bfloat162 in) {
   return bit_cast<fp8_bits2>(
       cvt_bfloat16_to_fp8e8m0_x2(bit_cast<__mt_bfloat162>(in)));
@@ -268,6 +269,7 @@ TL_DEVICE fp8_bits4 cvt_float_to_fp8e8m0_x4(native_float4 in) {
   return bit_cast<fp8_bits4>(
       cvt_float_to_fp8e8m0_x4(bit_cast<float4>(in)));
 }
+#endif
 
 } // namespace tl
 

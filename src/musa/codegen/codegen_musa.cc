@@ -596,6 +596,9 @@ std::string CodeGenMUSA::Finish() {
     decl_stream << _musa_bfloat16_util;
   }
 
+  if (enable_fp8_e8m0_) {
+    decl_stream << "#define TL_MUSA_ENABLE_FP8_E8M0\n";
+  }
   if (enable_fp8_) {
     decl_stream << "#if defined(__MUSA_ARCH_LIST__) && (__MUSA_ARCH_LIST__ >= 220)\n";
     decl_stream << "#include <musa_fp8.h>\n";
@@ -609,11 +612,13 @@ std::string CodeGenMUSA::Finish() {
     decl_stream << "using fp8_e5x4_t = __mt_fp8x4_e5m2;\n";
     decl_stream << "struct fp8_e5x8_t {\n fp8_e5_t data[8]; \n};\n";
     decl_stream << "struct fp8_e5x16_t {\n fp8_e5_t data[16]; \n};\n";
-    decl_stream << "using fp8_e8_t = __mt_fp8_e8m0;\n";
-    decl_stream << "using fp8_e8x2_t = __mt_fp8x2_e8m0;\n";
-    decl_stream << "using fp8_e8x4_t = __mt_fp8x4_e8m0;\n";
-    decl_stream << "struct fp8_e8x8_t {\n fp8_e8_t data[8]; \n};\n";
-    decl_stream << "struct fp8_e8x16_t {\n fp8_e8_t data[16]; \n};\n";
+    if (enable_fp8_e8m0_) {
+      decl_stream << "using fp8_e8_t = __mt_fp8_e8m0;\n";
+      decl_stream << "using fp8_e8x2_t = __mt_fp8x2_e8m0;\n";
+      decl_stream << "using fp8_e8x4_t = __mt_fp8x4_e8m0;\n";
+      decl_stream << "struct fp8_e8x8_t {\n fp8_e8_t data[8]; \n};\n";
+      decl_stream << "struct fp8_e8x16_t {\n fp8_e8_t data[16]; \n};\n";
+    }
     decl_stream << "#endif\n\n";
   }
 
@@ -970,6 +975,7 @@ void CodeGenMUSA::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
       return;
   } else if (t.is_float8()) {
     enable_fp8_ = true;
+    enable_fp8_e8m0_ |= t.code() == DataType::kFloat8_e8m0fnu;
     if (t.lanes() <= 4) {
       os << MUSAGetFP8Type(t);
     } else if (t.lanes() == 32) {
@@ -1684,7 +1690,9 @@ void CodeGenMUSA::VisitExpr_(const CastNode *op, std::ostream &os) {
     need_cvt_h_ = true;
     enable_fp16_ = true;
     enable_bf16_ = true;
-    enable_fp8_ = true;
+    enable_fp8_ |= from_ty.is_float8() || target_ty.is_float8();
+    enable_fp8_e8m0_ |= from_ty.code() == DataType::kFloat8_e8m0fnu ||
+                       target_ty.code() == DataType::kFloat8_e8m0fnu;
     if ((lanes == 2 || lanes == 4) &&
         !(from_name == "fp8e8m0" && target_name == "float")) {
       need_native_cvt_h_ = true;

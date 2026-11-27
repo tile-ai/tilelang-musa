@@ -461,6 +461,7 @@ struct __align__(8) half4_bfloat164 {
         (static_cast<__uint32_t>(lo_part.__x) | (static_cast<__uint32_t>(hi_part.__x) << 16));
     return result;
   }
+#if defined(TL_MUSA_ENABLE_FP8_E8M0)
   __host__ __device__ explicit half4_bfloat164(const __mt_fp8x4_e8m0& fp8x4) {
       __mt_fp8x2_e8m0 lo_part, hi_part;
       lo_part.__x = static_cast<__mt_fp8x2_storage_t>(fp8x4.__x & 0xFFFF);
@@ -481,6 +482,7 @@ struct __align__(8) half4_bfloat164 {
         (static_cast<__uint32_t>(lo_part.__x) | (static_cast<__uint32_t>(hi_part.__x) << 16));
     return result;
   }
+#endif
   )";
     }
     if (enable_fp4) {
@@ -554,6 +556,7 @@ __host__ __device__ mt_bfloat162 cast_to_mt_bfloat162(const __mt_fp8x2_e5m2& fp8
     mt_bfloat16 y = mt_bfloat16(elem1);
     return mt_bfloat162(x, y);
 }
+#if defined(TL_MUSA_ENABLE_FP8_E8M0)
 __host__ __device__ mt_bfloat162 cast_to_mt_bfloat162(const __mt_fp8x2_e8m0& fp8x2) {
     __mt_fp8_e8m0 elem0, elem1;
     elem0.__x = static_cast<__mt_fp8_storage_t>(fp8x2.__x & 0xFF);
@@ -562,6 +565,7 @@ __host__ __device__ mt_bfloat162 cast_to_mt_bfloat162(const __mt_fp8x2_e8m0& fp8
     mt_bfloat16 y = mt_bfloat16(elem1);
     return mt_bfloat162(x, y);
 }
+#endif
 )";
     }
   }
@@ -587,6 +591,7 @@ __device__ __mt_fp8x4_e4m3 make___mt_fp8x4_e4m3(__mt_fp8_e4m3 a, __mt_fp8_e4m3 b
     result.__x = (a.__x) | (b.__x << 8) | (c.__x << 16) | (d.__x << 24);
     return result;
 }
+#if defined(TL_MUSA_ENABLE_FP8_E8M0)
 __device__ __mt_fp8x2_e8m0 make___mt_fp8x2_e8m0(__mt_fp8_e8m0 x, __mt_fp8_e8m0 y) {
     __mt_fp8x2_e8m0 result;
     result.__x = (x.__x) | (y.__x << 8);
@@ -597,6 +602,7 @@ __device__ __mt_fp8x4_e8m0 make___mt_fp8x4_e8m0(__mt_fp8_e8m0 a, __mt_fp8_e8m0 b
     result.__x = (a.__x) | (b.__x << 8) | (c.__x << 16) | (d.__x << 24);
     return result;
 }
+#endif
 )";
   }
   if (enable_fp4) {

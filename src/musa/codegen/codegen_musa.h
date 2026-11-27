@@ -123,6 +123,7 @@ private:
   bool enable_bf16_{false};
   // whether enable fp8
   bool enable_fp8_{false};
+  bool enable_fp8_e8m0_{false};
   // whether enable fp6
   bool enable_fp6_{false};
   // whether enable fp4

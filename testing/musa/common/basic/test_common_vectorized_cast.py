@@ -11,6 +11,38 @@ from tilelang.backend.target import determine_target
 
 
 @tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "src_dtype,dst_dtype",
+    [
+        ("float16", "float32"),
+        ("bfloat16", "float32"),
+        ("float32", "float16"),
+        ("float32", "bfloat16"),
+        ("float8_e4m3fn", "float32"),
+        ("float8_e5m2", "float32"),
+        ("float32", "float8_e4m3fn"),
+        ("float32", "float8_e5m2"),
+    ],
+)
+def test_vectorized_cast_does_not_require_e8m0(src_dtype, dst_dtype):
+    @T.prim_func
+    def kernel(A: T.Tensor((128,), src_dtype), B: T.Tensor((128,), dst_dtype)):
+        with T.Kernel(1, threads=32):
+            for i in T.Parallel(128):
+                B[i] = T.cast(A[i], dst_dtype)
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1])
+    source = compiled.get_kernel_source()
+    assert "using fp8_e8_t" not in source
+    assert "#define TL_MUSA_ENABLE_FP8_E8M0" not in source
+    assert "cvt_" in source
+    values = ((torch.arange(128, dtype=torch.float32) % 7) / 4).to(getattr(torch, src_dtype))
+    expected = values.to(getattr(torch, dst_dtype))
+    actual = compiled(values.to("musa")).cpu()
+    torch.testing.assert_close(actual.float(), expected.float(), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
 @pytest.mark.parametrize("kind", ["local-to-memory", "memory-to-local", "fp8-store", "same-dtype"])
 def test_decoupled_cast_codegen(kind):
     dtype = T.float32 if kind == "same-dtype" else T.float8_e4m3fn if kind == "fp8-store" else T.float4_e2m1fn
