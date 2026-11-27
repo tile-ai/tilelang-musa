@@ -100,6 +100,8 @@ protected:
                        std::ostream &os) final; // NOLINT(*)
 
 private:
+  void RecordAllReduceHeaders(const ffi::String &global_symbol);
+
   // Exact shared-base requirements recorded by MUSA lowering, per function.
   std::unordered_map<std::string, int> shared_alignments_;
 

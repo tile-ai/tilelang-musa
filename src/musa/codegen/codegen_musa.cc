@@ -1784,6 +1784,15 @@ void CodeGenMUSA::VisitExpr_(const CastNode *op, std::ostream &os) {
   os << sret;
 }
 
+void CodeGenMUSA::RecordAllReduceHeaders(const ffi::String &global_symbol) {
+  if (static_cast<std::string>(global_symbol).rfind("tl::AllReduce<", 0) == 0) {
+    need_reduce_h_ = true;
+    if (global_symbol.find("tl::ReduceBarrier") != std::string::npos) {
+      need_mp31_reduce_h_ = true;
+    }
+  }
+}
+
 void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
                                   const ffi::Array<PrimExpr> &args,
                                   bool skip_first_arg,
@@ -1879,12 +1888,7 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
       global_symbol == "debug_print_msg") {
     need_debug_h_ = true;
   }
-  if (static_cast<std::string>(global_symbol).rfind("tl::AllReduce<", 0) == 0) {
-    need_reduce_h_ = true;
-    if (global_symbol.find("tl::ReduceBarrier") != std::string::npos) {
-      need_mp31_reduce_h_ = true;
-    }
-  }
+  RecordAllReduceHeaders(global_symbol);
   if (static_cast<std::string>(global_symbol).rfind("tl::CumSum", 0) == 0 ||
       static_cast<std::string>(global_symbol).rfind("tl::CumMax", 0) == 0) {
     need_scan_h_ = true;
@@ -2253,6 +2257,7 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
       op->dtype.is_fixed_length_vector()) {
     ICHECK_GE(op->args.size(), 1U);
     const auto symbol = Downcast<StringImm>(op->args[0]);
+    RecordAllReduceHeaders(symbol->value);
     // Explicit extern calls declare the callee's vector ABI. Execute once,
     // unlike elementwise math calls, and preserve the returned storage bits.
     need_bit_cast_h_ = true;

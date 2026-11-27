@@ -92,6 +92,8 @@ def _oracle(owned, seed, kind, clear, packed):
 
 
 def _check_source(source, kind, local, warp):
+    if local or warp:
+        assert "#include <tl_templates/musa/common/reduce.h>" in source
     assert ("tl::reduce_burst_" + kind + "4(" in source) is local
     assert ("tl::AllReduce<tl::ReduceBurst" in source) is warp
     assert "mute::" not in source and "mutlass::" not in source
