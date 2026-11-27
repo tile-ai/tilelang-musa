@@ -348,6 +348,78 @@ std::vector<ObjectPtr<CopyNode>> SplitPanelizedCopy(const CopyNode &op,
   return splits;
 }
 
+// Express a compact full-matrix alias as a region of its physical backing.
+// Alias layouts may have the backing rank and a nonzero leading coordinate;
+// matching that projected layout as an independent matrix loses its origin.
+ObjectPtr<CopyNode> ResolveTmeSharedAlias(const CopyNode &op,
+                                          const LowerArgs &args,
+                                          arith::Analyzer *analyzer) {
+  const bool load = IsSharedBuffer(op.dst);
+  const Buffer &alias = load ? op.dst : op.src;
+  if (!alias->is_explicit_alias || alias->shape.size() != 2)
+    return nullptr;
+  PrimExpr plane = alias->shape[0] * alias->shape[1];
+  if (!alias->strides.empty() &&
+      (alias->strides.size() != 2 ||
+       !analyzer->CanProveEqual(alias->strides[0], alias->shape[1]) ||
+       !analyzer->CanProveEqual(alias->strides[1], 1)))
+    return nullptr;
+  for (const auto &[backing, layout] : args.layout_map) {
+    if (!backing->data.same_as(alias->data) || backing->is_explicit_alias ||
+        backing->dtype != alias->dtype || backing->shape.size() < 2 ||
+        !backing->strides.empty())
+      continue;
+    const size_t rank = backing->shape.size();
+    if (!analyzer->CanProveEqual(backing->shape[rank - 2], alias->shape[0]) ||
+        !analyzer->CanProveEqual(backing->shape[rank - 1], alias->shape[1]))
+      continue;
+    PrimExpr offset = alias->elem_offset - backing->elem_offset;
+    PrimExpr total = plane;
+    for (size_t i = 0; i + 2 < rank; ++i)
+      total *= backing->shape[i];
+    if (!analyzer->CanProveEqual(FloorMod(offset, plane), 0) ||
+        !analyzer->CanProve(offset >= 0) ||
+        !analyzer->CanProve(offset + plane <= total))
+      continue;
+    const Array<Range> &tile = load ? op.dst_range : op.src_range;
+    Array<Range> region;
+    PrimExpr stride = total;
+    for (size_t i = 0; i + 2 < rank; ++i) {
+      stride = analyzer->Simplify(FloorDiv(stride, backing->shape[i]));
+      region.push_back(Range::FromMinExtent(
+          analyzer->Simplify(
+              FloorMod(FloorDiv(offset, stride), backing->shape[i])),
+          1));
+    }
+    region.push_back(tile[0]);
+    region.push_back(tile[1]);
+    // Preserve any independently annotated alias mapping. Only canonicalize
+    // a view that is exactly the projection of this backing layout.
+    auto alias_layout = args.layout_map.find(alias);
+    if (alias_layout == args.layout_map.end())
+      continue;
+    auto vars = MakeLayoutVars(2);
+    Array<PrimExpr> indices;
+    for (size_t i = 0; i + 2 < rank; ++i)
+      indices.push_back(region[i]->min);
+    indices.push_back(vars[0]);
+    indices.push_back(vars[1]);
+    Layout expected(alias->shape, vars, layout->Forward(indices));
+    if (!(*alias_layout).second->IsEqual(expected.get()))
+      continue;
+    auto resolved = make_object<CopyNode>(op);
+    if (load) {
+      resolved->dst = backing;
+      resolved->dst_range = region;
+    } else {
+      resolved->src = backing;
+      resolved->src_range = region;
+    }
+    return resolved;
+  }
+  return nullptr;
+}
+
 constexpr int kDescInt32 = 6;
 constexpr int kDescUInt32 = 7;
 constexpr int kDescFloat32 = 8;
@@ -1357,11 +1429,12 @@ struct Copy {
                  ? LowerAsyncCopy(op, lower_args, analyzer)
                  : WithCopyLoadHints(op, MakeSIMTCopyLoop(op, analyzer));
     }
-    if (CopyInstIsTMEStore(selection.inst)) {
-      return LowerTmaStore(op, lower_args, analyzer);
-    }
     if (CopyInstIsTME(selection.inst)) {
-      return LowerTmaLoad(op, lower_args, analyzer);
+      const auto resolved = ResolveTmeSharedAlias(op, lower_args, analyzer);
+      const CopyNode &transfer = resolved ? *resolved : op;
+      return CopyInstIsTMEStore(selection.inst)
+                 ? LowerTmaStore(transfer, lower_args, analyzer)
+                 : LowerTmaLoad(transfer, lower_args, analyzer);
     }
     const std::vector<ObjectPtr<CopyNode>> splits =
         SplitPanelizedCopy(op, lower_args, analyzer);
