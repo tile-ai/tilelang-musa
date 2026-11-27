@@ -807,6 +807,9 @@ def _native_cast_types(dtype, lanes):
 
 @tilelang.jit(target="musa")
 def _native_compare_cast(A, src_dtype: str, dst_dtype: str, name: str, lanes: int):
+    # Raw-byte parameters do not request E8M0 declarations from codegen.
+    # The imported oracle explicitly uses the guarded E8M0 conversion helpers.
+    T.annotate_compile_flags(["-DTL_MUSA_ENABLE_FP8_E8M0"] if "e8m0" in (src_dtype, dst_dtype) else [])
     rows = T.const("rows")
     native_src, sdk_src, src_bytes = _native_cast_types(src_dtype, lanes)
     _, _, dst_bytes = _native_cast_types(dst_dtype, lanes)
