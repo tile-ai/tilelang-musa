@@ -94,6 +94,7 @@ public:
   void VisitStmt_(const AttrStmtNode *op) final;
 
 protected:
+  void InitFuncState(const PrimFunc &f) final;
   void PrintCallExtern(Type ret_type, ffi::String global_symbol,
                        const ffi::Array<PrimExpr> &args, bool skip_first_arg,
                        std::ostream &os) final; // NOLINT(*)

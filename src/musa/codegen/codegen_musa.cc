@@ -378,6 +378,25 @@ CodeGenMUSA::CodeGenMUSA() { restrict_keyword_ = "__restrict__"; }
 
 void CodeGenMUSA::Init(bool output_ssa) { CodeGenC::Init(output_ssa); }
 
+void CodeGenMUSA::InitFuncState(const PrimFunc &f) {
+  CodeGenC::InitFuncState(f);
+  // User variables must not hide SDK types used by casts and vector accesses.
+  for (const char *type :
+       {"half", "mt_bfloat16", "char", "uchar", "short", "ushort", "int",
+        "uint", "long", "ulong", "longlong", "ulonglong", "float", "double"}) {
+    name_supply_->ReserveName(type);
+    for (int lanes : {2, 3, 4}) {
+      name_supply_->ReserveName(std::string(type) + std::to_string(lanes));
+    }
+  }
+  for (const char *type :
+       {"half8", "mt_bfloat168", "int8_t", "uint8_t", "int16_t", "uint16_t",
+        "int32_t", "uint32_t", "int64_t", "uint64_t", "dim3",
+        "MUtensorDescriptor"}) {
+    name_supply_->ReserveName(type);
+  }
+}
+
 void CodeGenMUSA::VisitStmt_(const BindNode *op) {
   if (const auto *value = op->value.as<FloatImmNode>()) {
     if (op->var.dtype() == DataType::Float(32) && value->value == 1.0)

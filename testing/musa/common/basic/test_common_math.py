@@ -14,6 +14,24 @@ _NUM_FAST_RESULTS = 8
 
 
 @tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_sdk_type_names_in_serial_loops(dtype):
+    @T.prim_func
+    def kernel(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), dtype)):
+        with T.Kernel(1, threads=32):
+            tx = T.get_thread_binding()
+            for half in T.serial(2):
+                for mt_bfloat16 in T.serial(2):
+                    index = (half * 2 + mt_bfloat16) * 32 + tx
+                    B[index] = T.cast(A[index], dtype)
+
+    compiled = tilelang.compile(kernel, out_idx=[1], target="musa")
+    values = torch.linspace(-4, 4, 128)
+    actual = compiled(values.to("musa")).cpu()
+    torch.testing.assert_close(actual, values.to(getattr(torch, dtype)), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
 @pytest.mark.parametrize("dtype", [T.float16, T.bfloat16, T.float32, T.float64])
 def test_infinity_fill_types(dtype):
     @T.prim_func
