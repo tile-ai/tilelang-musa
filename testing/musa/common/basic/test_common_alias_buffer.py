@@ -279,3 +279,38 @@ def test_annotated_dtype_changing_shared_view():
     kernel = tilelang.compile(program, target="musa", out_idx=[1])
     values = torch.randn((64, 64), dtype=torch.float16)
     assert torch.equal(kernel(values.to("musa")).cpu(), values.view(torch.int8))
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype,width", [("float16", 2), ("bfloat16", 2), ("float32", 4), ("int32", 4)])
+@pytest.mark.parametrize("backend", ["tvm_ffi", "cython"])
+def test_shared_alias_preserves_backing_allocation(dtype, width, backend):
+    rows, cols = 32, 512 // width
+
+    @T.prim_func
+    def program(A: T.Tensor((rows, cols), dtype), C: T.Tensor((3, rows, cols), dtype)):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared((3, rows, cols), dtype)
+            panel = T.alias_buffer(shared, (rows, cols), elem_offset=rows * cols)
+            T.annotate_layout({shared: Layout((3, rows, cols), lambda i, j, k: (i, j, k))})
+            T.fill(shared, 7)
+            T.copy(A, panel, prefer_instruction="sync")
+            T.copy(shared, C, prefer_instruction="sync")
+
+    # Allocation planning must keep the owner exactly once, even though
+    # buffer accesses and alias declarations carry distinct Buffer objects.
+    planned = tilelang.transform.PlanAndUpdateBufferAllocationLocation()(tvm.IRModule({"main": program}))
+    owners = []
+
+    def collect(node):
+        if isinstance(node, tvm.tirx.SBlock):
+            owners.extend(buffer for buffer in node.alloc_buffers if buffer.scope() in ("shared", "shared.dyn"))
+
+    tvm.tirx.stmt_functor.post_order_visit(planned["main"].body, collect)
+    assert len(owners) == 1
+    assert list(map(int, owners[0].shape)) == [3, rows, cols]
+    kernel = tilelang.compile(program, target="musa", out_idx=-1, execution_backend=backend)
+    host = ((torch.arange(rows * cols) * 17 + 3) % 97).reshape(rows, cols).to(getattr(torch, dtype))
+    expected = torch.full((3, rows, cols), 7, dtype=getattr(torch, dtype))
+    expected[1] = host
+    torch.testing.assert_close(kernel(host.to("musa")).cpu(), expected, rtol=0, atol=0)

@@ -110,6 +110,8 @@ public:
   void VisitStmt_(const SBlockNode *op) final {
     for (const auto &buf : op->alloc_buffers) {
       managed_allocations.insert(buf->data.get());
+      allocated_vars.insert(buf->data.get());
+      allocated_buffers.insert(buf.get());
     }
     for (const auto &buf : op->match_buffers) {
       managed_allocations.insert(buf->buffer->data.get());
@@ -120,6 +122,8 @@ public:
   /*! \brief Buffers that are allocated outside of the SBlockNode, and should
    * not be moved by BufferAllocationLocator. */
   std::unordered_set<const VarNode *> managed_allocations;
+  std::unordered_set<const VarNode *> allocated_vars;
+  std::unordered_set<const BufferNode *> allocated_buffers;
 };
 
 /*! \brief Collect the allocate buffer order. */
@@ -272,6 +276,13 @@ public:
     }
     // create buffers to be allocated at each stmts
     for (const auto &buffer : buffer_alloc_recorder) {
+      // A view participates in the data-var LCA, but does not own storage.
+      // Relocate only the original allocation; allocating each view again
+      // can shadow and shrink its backing buffer.
+      if (collector.allocated_vars.count(buffer->data.get()) &&
+          !collector.allocated_buffers.count(buffer.get())) {
+        continue;
+      }
       // Shared barriers must stay in their original block so the accompanying
       // barrier_init annotation remains attached to the block that owns the
       // initialization. Moving them into injected opaque blocks causes
