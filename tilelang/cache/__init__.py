@@ -60,18 +60,18 @@ def _resolve_cache_dispatch(
     requested_backend = execution_backend
     context = create_backend_context(target, target_host, requested_backend)
     resolved_backend = context.execution_backend.name
-    if verbose:
-        allowed_now = context.module.allowed_execution_backends(context.target, include_unavailable=False)
-        if requested_backend in (None, "auto") or requested_backend != resolved_backend:
-            logger = logging.getLogger(__name__)
-            logger.setLevel(logging.INFO)
-            logger.info(
-                "Execution backend resolved -> '%s' (requested='%s', target='%s', allowed: %s)",
-                resolved_backend,
-                requested_backend,
-                context.target.kind.name,
-                ", ".join(sorted(allowed_now)),
-            )
+    if verbose and (requested_backend in (None, "auto") or requested_backend != resolved_backend):
+        # Listing registered options must not initialize unselected backends.
+        registered = context.module.allowed_execution_backends(context.target, include_unavailable=True)
+        logger = logging.getLogger(__name__)
+        logger.setLevel(logging.INFO)
+        logger.info(
+            "Execution backend resolved -> '%s' (requested='%s', target='%s', registered: %s)",
+            resolved_backend,
+            requested_backend,
+            context.target.kind.name,
+            ", ".join(sorted(registered)),
+        )
     if context.execution_backend.cache_factory is not None:
         return context.execution_backend.cache_factory(), context, verbose
     # Dispatch on the resolved backend module rather than on the target kind.

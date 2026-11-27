@@ -193,13 +193,14 @@ class BackendModule:
         self._require_target(target)
         requested_name = None if requested is None else str(requested).lower()
         all_specs = [spec for spec in self.execution_backends if spec.matches(target)]
-        available_specs = [spec for spec in all_specs if spec.is_available()]
-
         if requested_name in (None, "auto"):
-            if not available_specs:
-                allowed = ", ".join(spec.name for spec in all_specs) or "<none>"
-                raise ValueError(f"No available execution backend for target {target.kind.name!r}. Allowed: {allowed}.")
-            return available_specs[0]
+            # A probe may initialize compiler or driver libraries. Stop once
+            # the preferred usable execution backend has been found.
+            for spec in all_specs:
+                if spec.is_available():
+                    return spec
+            allowed = ", ".join(spec.name for spec in all_specs) or "<none>"
+            raise ValueError(f"No available execution backend for target {target.kind.name!r}. Allowed: {allowed}.")
 
         spec = next((spec for spec in all_specs if spec.name == requested_name), None)
         if spec is None:
@@ -209,7 +210,9 @@ class BackendModule:
                 f"Allowed: {allowed}. Tip: use execution_backend='auto'."
             )
         if not spec.is_available():
-            available = ", ".join(spec.name for spec in available_specs) or "<none>"
+            available = (
+                ", ".join(candidate.name for candidate in all_specs if candidate is not spec and candidate.is_available()) or "<none>"
+            )
             raise ValueError(
                 f"Execution backend {requested!r} requires extra dependencies and is not available now. Try one of: {available}."
             )

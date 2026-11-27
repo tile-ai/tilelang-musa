@@ -289,8 +289,6 @@ def test_mtrtc_quoted_include_path(mtrtc_runtime, tmp_path, flag_source):
     assert kernel().cpu().item() == 7
 
 
-
-
 @tilelang.testing.requires_musa
 def test_mtrtc_autotune_cache_reload(mtrtc_runtime, tmp_path):
     from tilelang.autotuner.param import AutotuneResult, CompileArgs
@@ -331,19 +329,25 @@ def test_mtrtc_l2_exception_restores_limit(mtrtc_runtime, monkeypatch, failure_p
     with monkeypatch.context() as patch:
         if failure_point == "initialize":
             original = module.set_l2_persistent_window
+
             def fail(*args):
                 original(*args)
                 raise RuntimeError("injected initialization error")
+
             patch.setattr(module, "set_l2_persistent_window", fail)
         elif failure_point == "launch":
+
             def fail(*args):
                 raise RuntimeError("injected launch error")
+
             patch.setattr(module, "launch_kernel", fail)
         else:
             original = module.end_l2_persistent
+
             def fail(*args):
                 original(*args)
                 raise RuntimeError("injected cleanup error")
+
             patch.setattr(module, "end_l2_persistent", fail)
         with pytest.raises(RuntimeError, match="injected"):
             kernel(a)
@@ -360,8 +364,10 @@ def test_mtrtc_host_integer_expressions(mtrtc_runtime, kind):
     @T.prim_func
     def program(A: T.Tensor((128,), T.int32), grid: T.int32):
         count = (
-            3 + tvm.tirx.truncdiv(-grid, 2) * 2 if kind == "truncdiv"
-            else 3 + tvm.tirx.truncmod(-grid, 2) if kind == "truncmod"
+            3 + tvm.tirx.truncdiv(-grid, 2) * 2
+            if kind == "truncdiv"
+            else 3 + tvm.tirx.truncmod(-grid, 2)
+            if kind == "truncmod"
             else T.cast(T.cast(grid + 255, T.uint8), T.int32)
         )
         with T.Kernel(count, threads=32) as bx:
@@ -375,7 +381,7 @@ def test_mtrtc_host_integer_expressions(mtrtc_runtime, kind):
         kernel(actual, grid)
         expected = torch.full((128,), -1, dtype=torch.int32)
         for bx in range(count):
-            expected[bx * 32:(bx + 1) * 32] = bx + 1
+            expected[bx * 32 : (bx + 1) * 32] = bx + 1
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
@@ -387,3 +393,97 @@ def test_mtrtc_llvm_flag_pairs(mtrtc_runtime, flag_source):
     kernel = tilelang.compile(_scale_program(2.0), target="musa", execution_backend="mtrtc", out_idx=-1, **kwargs)
     values = torch.arange(256, dtype=torch.float32, device="musa")
     torch.testing.assert_close(kernel(values), values * 2, rtol=0, atol=0)
+
+
+@pytest.fixture
+def lazy_execution_backends(monkeypatch):
+    from dataclasses import replace
+    from tilelang import tvm
+    from tilelang.backend import module
+    from tilelang.backend.execution_backend import ExecutionBackendSpec
+    from tilelang.musa.backend import BACKEND
+
+    calls = []
+
+    def make_spec(name, available=True):
+        def probe():
+            calls.append(name)
+            return available
+
+        return ExecutionBackendSpec(name, is_available=probe)
+
+    def install(*specs):
+        backend = replace(BACKEND, supports_target=None, execution_backends=specs)
+        monkeypatch.setitem(module._BACKENDS, "musa", backend)
+        return backend
+
+    backend = install(*(make_spec(name) for name in ("tvm_ffi", "cython", "mtrtc")))
+    return calls, make_spec, install, backend, tvm.target.Target("musa")
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("requested", [None, "auto", "tvm_ffi", "TVM_FFI", "cython", "mtrtc"])
+def test_backend_selection_probes_only_needed_dependencies(lazy_execution_backends, requested):
+    calls, _, _, backend, target = lazy_execution_backends
+    selected = backend.resolve_execution_backend(requested, target)
+    expected = "tvm_ffi" if requested in (None, "auto") else requested.lower()
+    assert selected.name == expected
+    assert calls == [expected]
+
+
+@tilelang.testing.requires_musa
+def test_backend_auto_stops_after_first_available(lazy_execution_backends):
+    calls, make_spec, install, _, target = lazy_execution_backends
+    backend = install(make_spec("tvm_ffi", False), make_spec("cython"), make_spec("mtrtc"))
+    assert backend.resolve_execution_backend("auto", target).name == "cython"
+    assert calls == ["tvm_ffi", "cython"]
+
+
+@tilelang.testing.requires_musa
+def test_invalid_backend_does_not_probe_dependencies(lazy_execution_backends):
+    calls, _, _, backend, target = lazy_execution_backends
+    with pytest.raises(ValueError, match="Invalid execution backend"):
+        backend.resolve_execution_backend("not_registered", target)
+    assert calls == []
+
+
+@tilelang.testing.requires_musa
+def test_unavailable_backend_lists_alternatives(lazy_execution_backends):
+    calls, make_spec, install, _, target = lazy_execution_backends
+    backend = install(make_spec("tvm_ffi"), make_spec("cython"), make_spec("mtrtc", False))
+    with pytest.raises(ValueError, match="Try one of: tvm_ffi, cython"):
+        backend.resolve_execution_backend("mtrtc", target)
+    assert calls == ["mtrtc", "tvm_ffi", "cython"]
+
+
+@tilelang.testing.requires_musa
+def test_no_available_backend_probes_once(lazy_execution_backends):
+    calls, make_spec, install, _, target = lazy_execution_backends
+    backend = install(*(make_spec(name, False) for name in ("tvm_ffi", "cython", "mtrtc")))
+    with pytest.raises(ValueError, match="No available execution backend"):
+        backend.resolve_execution_backend("auto", target)
+    assert calls == ["tvm_ffi", "cython", "mtrtc"]
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("requested", ["auto", "tvm_ffi", "cython"])
+@pytest.mark.parametrize("verbose", [False, True])
+def test_verbose_backend_resolution_does_not_probe_others(lazy_execution_backends, requested, verbose, caplog):
+    import importlib
+    import logging
+
+    calls, _, _, _, target = lazy_execution_backends
+    cache_module = importlib.import_module("tilelang.cache")
+    logger = logging.getLogger(cache_module.__name__)
+    logger.handlers.append(caplog.handler)
+    try:
+        with caplog.at_level(logging.INFO, logger="tilelang.cache"):
+            _, context, resolved_verbose = cache_module._resolve_cache_dispatch(target, None, requested, verbose)
+    finally:
+        logger.handlers.remove(caplog.handler)
+    expected = "tvm_ffi" if requested == "auto" else requested
+    assert context.execution_backend.name == expected
+    assert resolved_verbose is verbose
+    assert calls == [expected]
+    if verbose and requested == "auto":
+        assert "registered:" in caplog.text and "mtrtc" in caplog.text
