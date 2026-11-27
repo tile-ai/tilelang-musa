@@ -144,6 +144,11 @@ __device__ __forceinline__ float clamp_counted1(void *address) {
   *counter += 1;
   return 0.5f;
 }
+__device__ __forceinline__ float4 clamp_counted4(void *address) {
+  int *counter = static_cast<int *>(address);
+  *counter += 1;
+  return make_float4(0.5f, 0.5f, 0.5f, 0.5f);
+}
 """
 
     @T.prim_func
@@ -154,9 +159,9 @@ __device__ __forceinline__ float clamp_counted1(void *address) {
             index = tx if width == 1 else T.Ramp(tx * width, 1, width)
             if form == "vector":
                 output[index] = T.clamp(
-                    T.call_extern("float32x4", "clamp_counted1", T.address_of(counter[tx])),
-                    T.call_extern("float32x4", "clamp_counted1", T.address_of(counter[tx])),
-                    T.call_extern("float32x4", "clamp_counted1", T.address_of(counter[tx])),
+                    T.call_extern("float32x4", "clamp_counted4", T.address_of(counter[tx])),
+                    T.call_extern("float32x4", "clamp_counted4", T.address_of(counter[tx])),
+                    T.call_extern("float32x4", "clamp_counted4", T.address_of(counter[tx])),
                 )
             elif form == "broadcast":
                 output[index] = T.clamp(
@@ -174,10 +179,9 @@ __device__ __forceinline__ float clamp_counted1(void *address) {
     compiled = tilelang.compile(kernel, target="musa", out_idx=[1])
     counter = torch.zeros(32, dtype=torch.int32, device="musa")
     actual = compiled(counter).cpu()
-    # Generic vector externs call the scalar ABI once per lane. A broadcast,
-    # by contrast, must evaluate its scalar once and reuse that value.
-    calls = 12 if form == "vector" else 3
-    torch.testing.assert_close(counter.cpu(), torch.full((32,), calls, dtype=torch.int32), rtol=0, atol=0)
+    # Match the declared extern return ABI and require each argument to run once.
+    # Broadcasting a scalar also reuses the result across all vector lanes.
+    torch.testing.assert_close(counter.cpu(), torch.full((32,), 3, dtype=torch.int32), rtol=0, atol=0)
     expected = torch.full((32 * width,), 0.5)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
 
