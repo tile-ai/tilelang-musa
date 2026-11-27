@@ -319,6 +319,9 @@ class _MusaDriver:
         if gx == 0 or gy == 0 or gz == 0:
             return
         shared_memory = int(shared_memory)
+        # A cached kernel may be launched on a thread that never loaded a
+        # module. Driver contexts are thread-local even when modules are shared.
+        self.ensure_context()
         self.ensure_max_dynamic_shared_memory(function, shared_memory)
         result = self.lib.muLaunchKernel(
             ctypes.c_void_p(function),

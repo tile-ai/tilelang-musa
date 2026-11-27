@@ -193,6 +193,11 @@ def test_mtrtc_compile_on_fresh_threads(mtrtc_runtime):
         kernel = tilelang.compile(_scale_program(factor), target="musa", out_idx=-1, execution_backend="mtrtc")
         torch.testing.assert_close(kernel(a), a * factor, rtol=0, atol=0)
 
+    # Force cache hits in both workers: module loading on the main thread
+    # must not substitute for establishing their current driver contexts.
+    for factor in (3.0, 4.0):
+        tilelang.compile(_scale_program(factor), target="musa", out_idx=-1, execution_backend="mtrtc")
+
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(compile_and_run, factor) for factor in (3.0, 4.0)]
         for future in futures:
