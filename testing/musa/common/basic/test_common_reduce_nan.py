@@ -348,3 +348,60 @@ def test_reduce_nan_bfloat16_nonfinite_literals(value):
     assert "inff" not in source and "nanf" not in source
     compiled = tilelang.compile(kernel, out_idx=[0], target=_TARGET, execution_backend="tvm_ffi")
     torch.testing.assert_close(compiled().cpu(), torch.full((128,), value, dtype=torch.bfloat16), atol=0, rtol=0, equal_nan=True)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("lanes", [1, 2])
+@pytest.mark.parametrize("operation", ["max", "min"])
+def test_nan_comparison_without_optional_sdk_interfaces(dtype, lanes, operation, monkeypatch, tmp_path):
+    from tilelang.musa import compiler
+
+    monkeypatch.setenv("TILELANG_DISABLE_CACHE", "1")
+    run_compiler = compiler.run_compiler
+    compilations = []
+    # Load ordinary SDK declarations before hiding optional NaN functions.
+    # Preinclude the mask so it also covers codegen's generated headers.
+    flag = "TL_MUSA_ENABLE_FP16" if dtype == "float16" else "TL_MUSA_ENABLE_BF16"
+    prefix = f"#define {flag} 1\n#include <musa_fp16.h>\n#include <musa_bf16.h>\n"
+    for name in ("__hmax_nan", "__hmin_nan", "__hmax2_nan", "__hmin2_nan"):
+        prefix += f"#define {name} tl_test_missing_{name}\n"
+    prefix += "#include <tl_templates/musa/common/math.h>\n"
+    header = tmp_path / "missing_nan_interfaces.h"
+    header.write_text(prefix)
+
+    def compile_without_optional_interfaces(command, code, target, **kwargs):
+        command = list(command)
+        command[1:1] = ["-include", str(header)]
+        compilations.append(code)
+        return run_compiler(command, code, target, **kwargs)
+
+    monkeypatch.setattr(compiler, "run_compiler", compile_without_optional_interfaces)
+    name = f"tl::{operation}{'2' if lanes == 2 else ''}_nan"
+    return_type = dtype if lanes == 1 else f"{dtype}x2"
+
+    @T.prim_func
+    def kernel(a: T.Tensor((256,), dtype), b: T.Tensor((256,), dtype), out: T.Tensor((256,), dtype)):
+        with T.Kernel(2 // lanes, threads=128) as block:
+            thread = block * 128 + T.get_thread_binding()
+            if lanes == 1:
+                out[thread] = tirx.call_pure_extern(return_type, name, a[thread], b[thread])
+            else:
+                indices = T.Ramp(thread * 2, 1, 2)
+                out[indices] = tirx.call_pure_extern(return_type, name, a[indices], b[indices])
+
+    patterns = (
+        [0, 0x8000, 0x7E11, 0xFE23, 0x7C00, 0xFC00, 1, 0x8001, 0x3FF, 0x400, 0x3C00, 0xBC00, 0x7D01, 0xFD01, 0x7BFF, 0xFBFF]
+        if dtype == "float16"
+        else [0, 0x8000, 0x7FC1, 0xFFC3, 0x7F80, 0xFF80, 1, 0x8001, 0x7F, 0x80, 0x3F80, 0xBF80, 0x7F81, 0xFF81, 0x7F7F, 0xFF7F]
+    )
+    bits = torch.tensor([value if value < 0x8000 else value - 0x10000 for value in patterns], dtype=torch.int16)
+    values = bits.view(getattr(torch, dtype))
+    # Shift the column values so packed pairs include one NaN and one number.
+    a, b = values.repeat_interleave(16), values.roll(1).repeat(16)
+    compiled = tilelang.compile(kernel, out_idx=[2], target="musa", execution_backend="tvm_ffi")
+    assert len(compilations) == 1
+    actual = compiled(a.to("musa"), b.to("musa")).cpu()
+    expected = torch.maximum(a, b) if operation == "max" else torch.minimum(a, b)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
+    assert torch.all(actual[a.isnan() | b.isnan()].view(torch.int16) == 0x7FFF)

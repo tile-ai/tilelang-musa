@@ -467,18 +467,39 @@ TL_DEVICE double min_nan(double a, double b) {
 }
 
 #if defined(TL_MUSA_ENABLE_FP16) || defined(TL_MUSA_ENABLE_BF16)
+namespace detail {
+#if defined(TL_MUSA_ENABLE_FP16)
+TL_DEVICE half comparison_nan(half) { return __ushort_as_half(0x7fff); }
+#endif
+
+#if defined(TL_MUSA_ENABLE_BF16)
+TL_DEVICE mt_bfloat16 comparison_nan(mt_bfloat16) {
+  return __ushort_as_bfloat16(0x7fff);
+}
+#endif
+} // namespace detail
+
 // Scalar NaN-propagating comparisons used by MUSA reductions. The lowerer
-// restricts these calls to half/bfloat16; preserve the public SDK semantics.
-template <typename T> TL_DEVICE T max_nan(T a, T b) { return __hmax_nan(a, b); }
+// restricts these calls to half/bfloat16. Older SDKs omit the FP16 NaN
+// overloads and use unsupported assembly for BF16, so compose ordinary
+// MUSA C operations while preserving the SDK's canonical NaN and zero rules.
+template <typename T> TL_DEVICE T max_nan(T a, T b) {
+  return (__hisnan(a) || __hisnan(b)) ? detail::comparison_nan(a)
+                                      : __hmax(a, b);
+}
 
-template <typename T> TL_DEVICE T min_nan(T a, T b) { return __hmin_nan(a, b); }
+template <typename T> TL_DEVICE T min_nan(T a, T b) {
+  return (__hisnan(a) || __hisnan(b)) ? detail::comparison_nan(a)
+                                      : __hmin(a, b);
+}
 
+// Match the SDK's two-lane implementation and retain compiler vectorization.
 template <typename T> TL_DEVICE T max2_nan(T a, T b) {
-  return __hmax2_nan(a, b);
+  return T{max_nan(a.x, b.x), max_nan(a.y, b.y)};
 }
 
 template <typename T> TL_DEVICE T min2_nan(T a, T b) {
-  return __hmin2_nan(a, b);
+  return T{min_nan(a.x, b.x), min_nan(a.y, b.y)};
 }
 
 // Codegen restricts T to the SDK's half2/mt_bfloat162 types. Preserve SDK
