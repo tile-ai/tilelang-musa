@@ -5,6 +5,7 @@
 #endif
 
 #include "../common/intrin.h"
+#include "barrier.h"
 
 namespace tl {
 
@@ -15,7 +16,7 @@ struct ReduceBarrier {
   template <int stage> static TL_DEVICE void sync(int base) {
     static_assert(stage == 1 || stage == 2, "invalid reduce barrier stage");
     __threadfence_block();
-    __musa::async_barrier barrier(base + stage - 1);
+    auto barrier = make_async_barrier_ref(base + stage - 1);
     const unsigned phase = barrier.arrive();
     barrier.wait(phase);
   }

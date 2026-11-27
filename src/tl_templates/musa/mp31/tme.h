@@ -11,6 +11,7 @@
 #endif
 
 #include "tl_templates/musa/common/intrin.h"
+#include "barrier.h"
 
 namespace tl {
 
@@ -92,24 +93,24 @@ TL_DEVICE void tme_barrier_record(int barrier_id) {
 
 TL_DEVICE void tme_barrier_init_arrival(int barrier_id, int arrive_count,
                                         int phase_id = 0) {
-  __musa::async_barrier barrier(barrier_id);
+  auto barrier = make_async_barrier_ref(barrier_id);
   barrier.init_arrival(arrive_count, phase_id);
 }
 
 TL_DEVICE void tme_barrier_add_trans(int barrier_id, int trans_count) {
-  __musa::async_barrier barrier(barrier_id);
+  auto barrier = make_async_barrier_ref(barrier_id);
   barrier.add_trans(trans_count);
 }
 
 TL_DEVICE void tme_barrier_arrive(int barrier_id) {
   // Complete shared-memory accesses before publishing the arrival.
   __threadfence_block();
-  __musa::async_barrier barrier(barrier_id);
+  auto barrier = make_async_barrier_ref(barrier_id);
   barrier.arrive();
 }
 
 TL_DEVICE void tme_barrier_wait(int barrier_id, int phase_id) {
-  __musa::async_barrier barrier(barrier_id);
+  auto barrier = make_async_barrier_ref(barrier_id);
   barrier.wait(phase_id);
   // Order shared-memory accesses after the completed producer/consumer phase.
   // This also protects buffer reuse when the consumer uses scalar FMA loads.
@@ -133,7 +134,7 @@ TL_DEVICE void tme_load_im2col(const MUtensorDescriptor &descriptor,
                                int32_t output_q, int32_t conv_padding,
                                int32_t conv_stride, int32_t conv_dilation,
                                SwizzleLayout swizzle = {0, 256, 256}) {
-  __musa::async_barrier barrier(barrier_id);
+  auto barrier = make_async_barrier_ref(barrier_id);
   __musa::memcpy_async(
       barrier, smem_ptr, &descriptor, __musa::i2{range_c, range_npq},
       __musa::i4{c, q, p, n}, 0, weight_pos, __musa::i2{output_q, output_p},

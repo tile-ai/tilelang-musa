@@ -61,16 +61,17 @@ def test_shared_barrier_lowered_ids(dynamic):
     assert all(not isinstance(call.args[0], tirx.BufferLoad) for call in arrivals)
     if dynamic:
         assert any(isinstance(call.args[0], tirx.Add) for call in arrivals)
+    tilelang.compile(kernel, target=_TARGET, execution_backend="tvm_ffi", pass_configs=_CONFIG)
 
 
-def _nested_kernel():
+def _nested_kernel(steps=5):
     @T.prim_func
     def kernel(A: T.Tensor((128,), T.int32), B: T.Tensor((128,), T.int32)):
         with T.Kernel(1, threads=128):
             shared = T.alloc_shared((128,), T.int32)
             barriers = T.alloc_barrier([64, 64])
             tx = T.get_thread_binding()
-            for step in T.serial(5):
+            for step in T.serial(steps):
                 shared[tx] = A[tx] + step
                 T.call_extern("void", "__threadfence_block")
                 # Runtime indexing selects one of two independent warp groups.
@@ -96,8 +97,9 @@ def _lower(func):
 
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)
-def test_shared_barrier_nested_dynamic_index():
-    func = _nested_kernel()
+@pytest.mark.parametrize("steps", [1, 5])
+def test_shared_barrier_nested_dynamic_index(steps):
+    func = _nested_kernel(steps)
     source = _lower(func)
     assert source.count("tl::tme_barrier_record(") == 1
     assert "tl::tme_barrier_record(3);" in source
@@ -110,7 +112,7 @@ def test_shared_barrier_nested_dynamic_index():
     for _ in range(3):
         dst = compiled(src)
         torch.musa.synchronize()
-        torch.testing.assert_close(dst.cpu(), src.cpu()[torch.arange(128, dtype=torch.int64) ^ 32] + 4, atol=0, rtol=0)
+        torch.testing.assert_close(dst.cpu(), src.cpu()[torch.arange(128, dtype=torch.int64) ^ 32] + steps - 1, atol=0, rtol=0)
 
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)
@@ -156,13 +158,10 @@ def test_shared_barrier_reject_static_oob(index):
     # The common negative-index pass rejects an unwrappable index before
     # MUSA barrier lowering validates the remaining positive indices.
     error_type = ValueError if index < 0 else Exception
-    message = (
-        "LegalizeNegativeIndex: negative index -3 is out of range for extent 2"
-        if index < 0
-        else "barrier index out of range"
-    )
+    message = "LegalizeNegativeIndex: negative index -3 is out of range for extent 2" if index < 0 else "barrier index out of range"
     with pytest.raises(error_type, match=message):
         _lower(kernel)
+
 
 @tilelang.jit(pass_configs=_CONFIG)
 def _noret_exchange(A, Out, no_phase: bool):
@@ -235,8 +234,13 @@ def test_noret_preserves_barrier_resources(dynamic, tmp_path, monkeypatch):
         args[args.index("-o") + 1] = str(llvm)
         args[1:1] = ["-S", "-emit-llvm"]
         subprocess.run(args, check=True, capture_output=True, text=True, timeout=60)
-        subprocess.run([str(opt), "-enable-new-pm=0", "-mtgpu-annotate-kernel-features", "-S", str(llvm), "-o", str(resources)],
-                       check=True, capture_output=True, text=True, timeout=30)
+        subprocess.run(
+            [str(opt), "-enable-new-pm=0", "-mtgpu-annotate-kernel-features", "-S", str(llvm), "-o", str(resources)],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
         recorded.extend(int(value) for value in re.findall(r'"MaximunBarID"="(\d+)"', resources.read_text()))
         return run(command, code, target, **kwargs)
 
