@@ -1,3 +1,5 @@
+import ctypes
+
 import tilelang
 import tilelang.language as T
 import tilelang.testing
@@ -417,3 +419,47 @@ def test_mtrtc_tme_descriptor_by_value(dtype):
     assert ".address" in host, host
     a = torch.randn(32, 64, device="musa", dtype=getattr(torch, dtype))
     torch.testing.assert_close(kernel(a), a[8:24, 16:48], rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype,address_alignment,stride_alignment", [(17, 16, 4), (18, 32, 32)])
+@pytest.mark.parametrize("misaligned", [False, True])
+def test_tme_host_rejects_invalid_packed_descriptor_arguments(dtype, address_alignment, stride_alignment, misaligned):
+    create = tvm.get_global_func("__tvm_musa_tensordesc_create_tiled")
+    # Establish a working driver context and a valid control descriptor first.
+    # SDK enum 4 denotes FP16; this does not require executing a TME transfer.
+    backing = torch.empty((32, 128), dtype=torch.float16, device="musa")
+    storage = ctypes.create_string_buffer(1024)
+    aligned_descriptor = (ctypes.addressof(storage) + 255) & ~255
+    assert create(
+        ctypes.c_void_p(aligned_descriptor), 4, 2, ctypes.c_void_p(backing.data_ptr()),
+        128, 32, 0, 256, 128, 16, 1, 1, 0, 0, 0, 0,
+    ) == 0
+
+    address = 0x1000 + (address_alignment // 2 if misaligned else 0)
+    stride = stride_alignment // 2 if misaligned else stride_alignment
+    # These inputs include a null output descriptor. The current callback
+    # delegates rejection to the SDK; its combined diagnostic text is not an
+    # API contract, nor does rejection demonstrate native FP4 support.
+    with pytest.raises(tvm.TVMError, match="Failed to initialize MP31 TME descriptor"):
+        create(ctypes.c_void_p(), dtype, 2, ctypes.c_void_p(address), 128, 4, 0, stride, 128, 4, 1, 1, 0, 0, 0, 0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("with_offset", [False, True])
+def test_tme_tensor_descriptor_rejects_fp4(with_offset):
+    row, column = (4, 64) if with_offset else (0, 0)
+
+    @T.prim_func
+    def program(src: T.Tensor((32, 256), T.float4_e2m1fn), dst: T.Tensor((16, 128), T.float4_e2m1fn)):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared((16, 128), T.float4_e2m1fn)
+            ready = T.alloc_barrier(128)
+            T.tma_copy(src[row : row + 16, column : column + 128], shared, barrier=ready)
+            T.barrier_arrive(ready)
+            T.barrier_wait(ready, 0)
+            T.copy(shared, dst, disable_tma=True)
+
+    # No kernel is launched. MP31 tensor TME does not implement this dtype.
+    with pytest.raises(tvm.TVMError, match="MP31 TME does not support descriptor dtype float4_e2m1fn"):
+        tilelang.lower(program, target="musa", enable_device_compile=False)

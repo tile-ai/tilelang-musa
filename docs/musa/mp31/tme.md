@@ -29,7 +29,7 @@ T.tma_copy(
 	* `outer_cache_policy`：外部缓存策略："cache_none"、"cache_once"、"cache_normal"、"cache_persist"，或对应的 0、1、2、3；None 使用默认策略。
 	* `annotations`：可选搬运注解；内外缓存策略的同名注解优先于关键字。
 * 返回值：TME 搬运操作表达式或语句。
-* 使用注意：global→shared 必须关联有效 barrier，并按正确计数 arrive/wait。shared→global 前先保证源 shared 数据就绪，接口会提交 store；复用源前调用 tma_store_wait(0)。使用 T.alias_buffer 时，搬运遵循 alias 的显式 stride 和 elem_offset；每个搬运区域必须在阶段内连续，阶段之间可以留有 padding。bulk 要求连续、对齐且有效的地址范围；不支持的显式布局会报错。
+* 使用注意：global→shared 必须关联有效 barrier，并按正确计数 arrive/wait。shared→global 前先保证源 shared 数据就绪，接口会提交 store；复用源前调用 tma_store_wait(0)。使用 T.alias_buffer 时，搬运遵循 alias 的显式 stride 和 elem_offset；每个搬运区域必须在阶段内连续，阶段之间可以留有 padding。bulk 要求连续、对齐且有效的地址范围；不支持的显式布局会报错。MP31 的 tensor 搬运不支持 `float4_e2m1fn`，会在编译时明确报错。
 * 使用示例：
 	```Python
 	@T.prim_func
