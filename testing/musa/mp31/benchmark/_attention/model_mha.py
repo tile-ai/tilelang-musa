@@ -191,7 +191,10 @@ def run_reference_check(
     if is_causal:
         total_flops *= 0.5
     assert not tune, "Only the frozen non-tuning CI case is migrated"
-    program = flashattn(batch, heads, seq_q, seq_kv, dim, is_causal, block_M=256, block_N=128, num_stages=1, threads=512)
+    # The 128-wide KV tile fills all 192 KiB of shared memory at dim=128.
+    # Leave room for additional static shared memory used by the SDK compiler.
+    block_M, block_N = 256, 64
+    program = flashattn(batch, heads, seq_q, seq_kv, dim, is_causal, block_M=block_M, block_N=block_N, num_stages=1, threads=512)
     dtype = "float16"
     pass_configs = {
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: False,
@@ -260,8 +263,8 @@ def run_reference_check(
             "D": dim,
             "dtype": dtype,
             "causal": is_causal,
-            "block_M": 256,
-            "block_N": 128,
+            "block_M": block_M,
+            "block_N": block_N,
             "threads": 512,
         },
         "time_us": time_us,
