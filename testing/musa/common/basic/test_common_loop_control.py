@@ -565,3 +565,169 @@ def test_no_hoist_thread_idx_predicate_even_when_enabled():
         before,
         config={PassConfigKey.TL_LOOP_UNSWITCHING_ALLOW_NON_TRIVIAL_ELSE: True},
     )
+
+
+def _run_if_stmt_binding(func, config=None):
+    mod = tvm.IRModule({"main": func})
+    with tvm.transform.PassContext(config=config or {}):
+        return tilelang.transform.IfStmtBinding()(mod)["main"]
+
+
+@tilelang.testing.requires_musa
+def test_if_stmt_binding_splits_plain_seq_stmt():
+    @T.prim_func
+    def before(A: T.Tensor((4,), "float32")):
+        if A[0] >= T.float32(0):
+            A[0] = T.float32(1)
+            A[1] = T.float32(2)
+
+    @T.prim_func
+    def expected(A: T.Tensor((4,), "float32")):
+        # Preserve the original condition before either branch mutates A[0].
+        if_condition: T.bool = A[0] >= T.float32(0)
+        if if_condition:
+            A[0] = T.float32(1)
+        if if_condition:
+            A[1] = T.float32(2)
+
+    after = _run_if_stmt_binding(before)
+    tvm.ir.assert_structural_equal(after.body, expected.body, True)
+
+
+@tilelang.testing.requires_musa
+def test_if_stmt_binding_keeps_direct_bind_scope():
+    @T.prim_func
+    def before(A: T.Tensor((4,), "float32"), B: T.Tensor((4,), "float32")):
+        if A[0] >= T.float32(0):
+            A[0] = T.float32(1)
+            bound = T.bind(A[1] + T.float32(2))
+            B[0] = bound
+            B[1] = bound + T.float32(1)
+
+    @T.prim_func
+    def expected(A: T.Tensor((4,), "float32"), B: T.Tensor((4,), "float32")):
+        # Preserve the original condition before either branch mutates A[0].
+        if_condition: T.bool = A[0] >= T.float32(0)
+        if if_condition:
+            A[0] = T.float32(1)
+        if if_condition:
+            bound = T.bind(A[1] + T.float32(2))
+            B[0] = bound
+            B[1] = bound + T.float32(1)
+
+    after = _run_if_stmt_binding(before)
+    tvm.ir.assert_structural_equal(after.body, expected.body, True)
+
+
+@tilelang.testing.requires_musa
+def test_if_stmt_binding_inlines_replayable_bind_by_default():
+    @T.prim_func
+    def before(A: T.Tensor((4,), "float32"), B: T.Tensor((4,), "float32")):
+        if A[0] >= T.float32(0):
+            bound = T.bind(A[1] + T.float32(2))
+            B[0] = bound
+            B[1] = bound + T.float32(1)
+
+    @T.prim_func
+    def expected(A: T.Tensor((4,), "float32"), B: T.Tensor((4,), "float32")):
+        if A[0] >= T.float32(0):
+            B[0] = A[1] + T.float32(2)
+        if A[0] >= T.float32(0):
+            B[1] = A[1] + T.float32(2) + T.float32(1)
+
+    after = _run_if_stmt_binding(before)
+    tvm.ir.assert_structural_equal(after.body, expected.body, True)
+
+
+@tilelang.testing.requires_musa
+def test_if_stmt_binding_can_disable_replayable_bind_inline():
+    @T.prim_func
+    def before(A: T.Tensor((4,), "float32"), B: T.Tensor((4,), "float32")):
+        if A[0] >= T.float32(0):
+            bound = T.bind(A[1] + T.float32(2))
+            B[0] = bound
+            B[1] = bound + T.float32(1)
+
+    @T.prim_func
+    def expected(A: T.Tensor((4,), "float32"), B: T.Tensor((4,), "float32")):
+        if A[0] >= T.float32(0):
+            bound = T.bind(A[1] + T.float32(2))
+            B[0] = bound
+            B[1] = bound + T.float32(1)
+
+    config_key = tilelang.PassConfigKey.TL_IF_STMT_BINDING_INLINE_REPLAYABLE_BINDS.value
+    after = _run_if_stmt_binding(before, config={config_key: False})
+    tvm.ir.assert_structural_equal(after.body, expected.body, True)
+
+
+def _check_let_inline(original, transformed):
+    func = original
+    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tilelang.transform.LetInline()(mod)
+    tvm.ir.assert_structural_equal(mod["main"], transformed.with_attr("global_symbol", "main"), True)
+
+
+@tilelang.testing.requires_musa
+def test_let_binding():
+    @T.prim_func
+    def before(A: T.Tensor((128, 128), T.float32), B: T.Tensor((128, 128), T.float32)):
+        for i in range(128):
+            for j in range(128):
+                with T.sblock("compute"):
+                    factor = T.float32(2.0)
+                    value = A[i, j] * factor
+                    B[i, j] = value
+
+    @T.prim_func
+    def expected(A: T.Tensor((128, 128), T.float32), B: T.Tensor((128, 128), T.float32)):
+        for i in range(128):
+            for j in range(128):
+                with T.sblock("compute"):
+                    B[i, j] = A[i, j] * T.float32(2.0)
+
+    _check_let_inline(before, expected)
+
+
+@tilelang.testing.requires_musa
+def test_parallel_scope():
+    @T.prim_func
+    def before(A: T.Tensor((128,), T.float32)):
+        for i in T.Parallel(128):
+            with T.sblock("parallel"):
+                value = T.float32(1.0)
+                A[i] = value
+
+    @T.prim_func
+    def expected(A: T.Tensor((128,), T.float32)):
+        for i in T.Parallel(128):
+            with T.sblock("parallel"):
+                A[i] = T.float32(1.0)
+
+    _check_let_inline(before, expected)
+
+
+def merge_if_test():
+    @T.prim_func
+    def main():
+        A = T.alloc_fragment((1,), T.float16)
+        B = T.alloc_fragment((1,), T.float16)
+        C = T.alloc_fragment((1,), T.float16)
+        D = T.alloc_fragment((1,), T.float16)
+        if A[0] == 0:
+            A[0] = 0
+        if B[0] == 0:
+            B[0] = 0
+        if C[0] == 0:
+            C[0] = 0
+        if D[0] == 0:
+            D[0] = 0
+
+    return main
+
+
+@tilelang.testing.requires_musa
+def test_merge_if():
+    func = merge_if_test()
+    original_module = tvm.IRModule.from_expr(func)
+    transformed = tilelang.transform.MergeIfStmt()(original_module)
+    tvm.ir.assert_structural_equal(original_module["main"], transformed["main"], True)
