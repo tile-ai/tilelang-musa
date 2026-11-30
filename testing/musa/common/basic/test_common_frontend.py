@@ -58,6 +58,43 @@ def test_local_variable_allocation_and_initialization(kind):
 
 
 @tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["int8", "int32", "int64", "float16", "bfloat16", "float32", "float64", "bool"])
+@pytest.mark.parametrize("init", [None, 1])
+def test_local_variable_default_and_explicit_initialization(dtype, init):
+    @T.prim_func
+    def program(output: T.Tensor((32,), dtype)):
+        with T.Kernel(1, threads=32):
+            value = T.alloc_var(dtype, init=init)
+            output[T.get_thread_binding()] = value
+
+    kernel = tilelang.compile(program, target="musa", out_idx=[0])
+    actual = kernel().cpu()
+    expected = torch.full_like(actual, 0 if init is None else init)
+    assert torch.equal(actual, expected)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("disable_index_promotion", [False, True])
+def test_while_loop_default_initialized_accumulator(disable_index_promotion):
+    @T.prim_func
+    def program(output: T.Tensor((32,), T.int32)):
+        with T.Kernel(1, threads=32):
+            index = T.alloc_var(T.int32, init=0)
+            total = T.alloc_var(T.int32)
+            while index < 10:
+                total += index
+                index += 1
+            output[T.get_thread_binding()] = total
+
+    kernel = tilelang.compile(
+        program, target="musa", out_idx=[0],
+        pass_configs={"tl.disable_index_type_promotion": disable_index_promotion},
+    )
+    for _ in range(3):
+        assert torch.equal(kernel().cpu(), torch.full((32,), 45, dtype=torch.int32))
+
+
+@tilelang.testing.requires_musa
 @pytest.mark.parametrize("eager", [False, True])
 def test_global_workspace_allocation(eager):
     @T.prim_func

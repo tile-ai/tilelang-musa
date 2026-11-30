@@ -106,12 +106,24 @@ T.alloc_var(
 	* `dtype`：元素数据类型，例如 "float32"、"float16" 或 "int32"。
 	* `args`：可按位置传初值、存储作用域，或 (初值, 作用域)；不要与 init 重复指定初值。
 	* `scope`：分配的存储作用域；通常保留接口默认值。
-	* `init`：可选初值；省略时不指定初始化值。
+	* `init`：可选初值；使用默认 `local.var` 作用域并省略时，初值为零。
 * 返回值：标量 Buffer。
-* 使用注意：未指定 init 时不保证初值；scope 和初值不能通过多个位置/关键字重复指定。变量属于当前线程，不是 block 共享标量。
+* 使用注意：默认零初始化仅适用于 `local.var` 标量，不表示 `T.alloc_local` 等数组也会初始化。scope 和初值不能通过多个位置/关键字重复指定。变量属于当前线程，不是 block 共享标量。
 * 使用示例：
 	```Python
-	acc = T.alloc_var("float32", init=0.0)
+	@tilelang.jit(target="musa")
+	def sum_indices():
+	    output = T.empty((32,), T.int32)
+	    with T.Kernel(1, threads=32):
+	        index = T.alloc_var(T.int32, init=0)
+	        total = T.alloc_var(T.int32)  # 默认初值为 0
+	        while index < 10:
+	            total += index
+	            index += 1
+	        output[T.get_thread_binding()] = total
+	    return output
+
+	result = sum_indices()  # 每个元素都是 0 + ... + 9，即 45
 	```
 
 ## `T.empty`

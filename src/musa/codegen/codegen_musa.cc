@@ -3860,7 +3860,19 @@ void CodeGenMUSA::VisitStmt_(const AllocBufferNode *op) {
         scope == "shared") {
       constant_size = constant_size / (32 / dtype.bits());
     }
-    stream << ' ' << vid << '[' << constant_size << "];\n";
+    stream << ' ' << vid << '[' << constant_size << ']';
+    if (scope == "local.var") {
+      ICHECK_EQ(constant_size, 1);
+      PrimExpr init = tirx::make_const(dtype, 0);
+      auto init_it = op->annotations.find(tl::attr::kLocalVarInit);
+      if (init_it != op->annotations.end()) {
+        init = Downcast<PrimExpr>((*init_it).second);
+        if (!init.dtype().is_void() && init.dtype() != dtype)
+          init = tirx::Cast(dtype, init);
+      }
+      stream << " = {" << PrintExpr(init) << '}';
+    }
+    stream << ";\n";
   }
 
   RegisterHandleType(op->buffer->data.get(), dtype);
