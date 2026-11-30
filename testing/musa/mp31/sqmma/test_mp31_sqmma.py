@@ -579,3 +579,94 @@ def test_mm_kernel(
         f"trans_A={trans_A}, trans_B={trans_B}"
     )
     print("Pass")
+
+
+
+
+
+@tilelang.jit(target="musa")
+def _sqmma_accumulator_layout_kernel(A, B, initial, dtype, threads, policy, transpose, clear_accum):
+    M, N, K = T.const("M N K")
+    a_shape = (K, M) if transpose else (M, K)
+    b_shape = (N, K) if transpose else (K, N)
+    A: T.Tensor[a_shape, dtype]
+    B: T.Tensor[b_shape, dtype]
+    initial: T.Tensor[(M, N), T.float32]
+    output = T.empty((M, N), T.float32)
+
+    with T.Kernel(1, threads=threads):
+        a_shared = T.alloc_shared(a_shape, dtype)
+        b_shared = T.alloc_shared(b_shape, dtype)
+        accumulator = T.alloc_fragment((M, N), T.float32)
+        T.copy(A, a_shared)
+        T.copy(B, b_shared)
+        if not clear_accum:
+            T.copy(initial, accumulator)
+        T.gemm(
+            a_shared,
+            b_shared,
+            accumulator,
+            transpose_A=transpose,
+            transpose_B=transpose,
+            policy=policy,
+            clear_accum=clear_accum,
+        )
+        T.copy(accumulator, output)
+
+    return output
+
+
+_ACCUMULATOR_LAYOUT_CASES = [
+    pytest.param(32, 512, 64, 128, T.GemmWarpPolicy.Square, id="single-squad"),
+    pytest.param(32, 256, 64, 256, T.GemmWarpPolicy.Square, id="single-n-tile"),
+    pytest.param(32, 512, 64, 256, T.GemmWarpPolicy.Square, id="n-repeat-2squads"),
+    pytest.param(32, 512, 64, 512, T.GemmWarpPolicy.Square, id="n-repeat-4squads"),
+    pytest.param(512, 32, 64, 256, T.GemmWarpPolicy.FullRow, id="m-repeat-2squads"),
+    pytest.param(256, 256, 32, 256, T.GemmWarpPolicy.FullCol, id="m-repeat-n-squads"),
+]
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("M,N,K,threads,policy", _ACCUMULATOR_LAYOUT_CASES)
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("transpose", [False, True], ids=["nn", "tt"])
+@pytest.mark.parametrize("clear_accum", [True, False], ids=["clear", "accumulate"])
+def test_sqmma_accumulator_layout(M, N, K, threads, policy, dtype, transpose, clear_accum):
+    tilelang.disable_cache()
+    torch.manual_seed(0)
+    kernel = _sqmma_accumulator_layout_kernel.compile(
+        M=M,
+        N=N,
+        K=K,
+        dtype=dtype,
+        threads=threads,
+        policy=policy,
+        transpose=transpose,
+        clear_accum=clear_accum,
+    )
+    assert "tl::sqmma_ss<" in kernel.get_kernel_source(), "Expected SQMMA lowering"
+
+    torch_dtype = getattr(torch, dtype)
+    initial = (torch.arange(M * N, device="musa").reshape(M, N) % 17).float() / 16
+
+    def check(a, b, *, exact):
+        physical_a = a.T.contiguous() if transpose else a
+        physical_b = b.T.contiguous() if transpose else b
+        actual = kernel(physical_a, physical_b, initial)
+        expected = a.float() @ b.float()
+        if not clear_accum:
+            expected = expected + initial
+        tolerance = 0 if exact else 1e-4
+        torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
+
+    # Distinct row/column panels expose permutations with an exact reference.
+    a = torch.zeros((M, K), dtype=torch_dtype, device="musa")
+    b = torch.zeros((K, N), dtype=torch_dtype, device="musa")
+    a[:, 0] = (torch.arange(M, device="musa") // 128 * 4 + 1).to(torch_dtype)
+    b[0, :] = (torch.arange(N, device="musa") // 128 + 1).to(torch_dtype)
+    check(a, b, exact=True)
+    check(
+        torch.randn((M, K), dtype=torch_dtype, device="musa"),
+        torch.randn((K, N), dtype=torch_dtype, device="musa"),
+        exact=False,
+    )
