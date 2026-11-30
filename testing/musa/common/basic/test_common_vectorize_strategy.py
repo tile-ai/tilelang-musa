@@ -784,3 +784,46 @@ def test_optional_vectorize_proof_preserves_values(disable, kind):
     else:
         expected[:640 * 8] = 1
     torch.testing.assert_close(values.cpu(), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "start,extent,operation",
+    [
+        (start, extent, operation)
+        for start in (0, 1, 4)
+        for extent in (4, 8)
+        for operation in ("mul", "exp2", "cast")
+        # The zero-based eight-element exp2/cast cases are exercised by
+        # test_late_vectorize_elementwise above.
+        if (start, extent, operation) not in ((0, 8, "exp2"), (0, 8, "cast"))
+    ],
+)
+def test_late_vectorize_loop_minimum(start, extent, operation):
+    dtype = "bfloat16" if operation == "cast" else "float32"
+
+    @T.prim_func
+    def program(src: T.Tensor((start + extent,), T.float32), output: T.Tensor((extent,), dtype)):
+        with T.Kernel(1, threads=1):
+            for index in T.serial(start, start + extent):
+                if operation == "mul":
+                    output[index - start] = src[index] * T.float32(2)
+                elif operation == "exp2":
+                    output[index - start] = T.exp2(src[index])
+                else:
+                    output[index - start] = T.cast(src[index], T.bfloat16)
+
+    kernel = tilelang.compile(
+        program, target="musa", out_idx=[1],
+        pass_configs={
+            "tl.enable_musa_burst": True,
+            "tl.disable_warp_specialized": True,
+            "tl.disable_tma_lower": True,
+            "tl.disable_thread_storage_sync": True,
+        },
+    )
+    values = torch.arange(start + extent, dtype=torch.float32, device="musa")
+    sliced = values[start:start + extent]
+    expected = sliced * 2 if operation == "mul" else torch.exp2(sliced) if operation == "exp2" else sliced.bfloat16()
+    tolerance = dict(rtol=1e-5, atol=1e-6) if operation == "exp2" else dict(rtol=0, atol=0)
+    torch.testing.assert_close(kernel(values), expected, **tolerance)
