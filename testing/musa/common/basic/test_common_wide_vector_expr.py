@@ -1,3 +1,4 @@
+import tilelang.language as T
 """Wide MUSA expressions tested without vector-width legalization masking gaps."""
 
 import ctypes
@@ -410,3 +411,57 @@ def test_eight_lane_64bit_index_expressions(dtype, operation):
         "broadcast": a[0].expand(8),
     }[operation]
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["uint32", "int8", "uint8"])
+@pytest.mark.parametrize("lanes", [2, 4])
+def test_integer_vector_select(dtype, lanes):
+    @T.prim_func
+    def kernel(
+        predicate: T.Tensor((128, lanes), T.int32),
+        lhs: T.Tensor((128, lanes), dtype),
+        rhs: T.Tensor((128, lanes), dtype),
+        output: T.Tensor((128, lanes), dtype),
+    ):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding()
+            index = T.Ramp(0, 1, lanes)
+            output[tx, index] = T.Select(predicate[tx, index] != 0, lhs[tx, index], rhs[tx, index])
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[3])
+    source = compiled.get_kernel_source()
+    widths = []
+
+    def collect_store(node):
+        if isinstance(node, tirx.BufferStore) and node.buffer.scope() == "global":
+            widths.append(tvm.DataType(node.value.dtype).lanes)
+
+    for func in compiled.artifact.device_mod.functions.values():
+        tirx.stmt_functor.post_order_visit(func.body, collect_store)
+    assert widths == [lanes]
+    assert source.count("?") >= lanes
+    indices = torch.arange(128 * lanes, dtype=torch.int64).reshape(128, lanes)
+    a = (indices * 7 - 97).to(getattr(torch, dtype))
+    b = (indices * -3 + 5).to(a.dtype)
+    predicate = (indices % 3 == 1).to(torch.int32)
+    # UInt32 comparisons/where are not provided by every Torch build. Its
+    # complete value range fits Int64, preserving all candidate result bits.
+    expected = torch.where(predicate != 0, a.to(torch.int64), b.to(torch.int64)).to(a.dtype)
+    actual = compiled(predicate.to("musa"), a.to("musa"), b.to("musa")).cpu()
+    torch.testing.assert_close(actual.view(torch.uint8), expected.view(torch.uint8), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
+def test_scalar_select_preserves_nested_lazy_expression():
+    @T.prim_func
+    def kernel(source: T.Tensor((128,), T.float32), output: T.Tensor((128,), T.float32)):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding()
+            output[tx] = T.Select(source[tx] > 0, T.if_then_else(source[tx] < 2, source[tx], 2.0), -1.0)
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1])
+    source = compiled.get_kernel_source()
+    assert "select_vec" not in source and " ? " in source
+    values = torch.tensor([-3.0, -0.0, 0.0, 0.5, 1.0, 2.0, 3.0, float("inf")]).repeat(16)
+    expected = torch.where(values > 0, values.clamp_max(2.0), -1.0)
+    torch.testing.assert_close(compiled(values.to("musa")).cpu(), expected, rtol=0, atol=0)
