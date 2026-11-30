@@ -257,3 +257,27 @@ def test_musa_unroll_codegen_rejects_invalid_raw_annotation(value):
 
     with pytest.raises(Exception, match="pragma_unroll_factor must be a positive integer constant"):
         _lower(kernel)
+
+
+@tilelang.testing.requires_musa
+def test_unrolled_buffer_definitions_have_fresh_identity():
+    from tvm.script import ir as UI, tirx as UT
+
+    @UI.ir_module
+    class Before:
+        @UT.prim_func
+        def main(A: UT.Buffer((16,), "float32")):
+            for i in UT.unroll(2):
+                view = UT.decl_buffer((16,), "float32", data=A.data)
+                view[0] = UT.float32(i)
+
+    # The current pass defaults to emitting a pragma; request IR expansion.
+    with tvm.transform.PassContext(config={"tl.UnrollLoop": {"explicit_unroll": True}}):
+        body = tilelang.transform.UnrollLoop()(Before)["main"].body
+    definitions = [stmt for stmt in body.seq if isinstance(stmt, tirx.DeclBuffer)]
+    stores = [stmt for stmt in body.seq if isinstance(stmt, tirx.BufferStore)]
+    assert len(definitions) == len(stores) == 2
+    assert not definitions[0].buffer.same_as(definitions[1].buffer)
+    assert definitions[0].buffer.data.same_as(definitions[1].buffer.data)
+    for definition, store in zip(definitions, stores):
+        assert store.buffer.same_as(definition.buffer)
