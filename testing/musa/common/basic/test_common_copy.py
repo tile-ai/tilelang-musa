@@ -375,3 +375,25 @@ def test_copy_from_masked_thread_range(use_copy, thread_base):
     )
     values = torch.randn((1024, 1024), dtype=torch.float16, device="musa")
     torch.testing.assert_close(compiled(values), values, rtol=1e-2, atol=1e-2)
+
+
+@tilelang.testing.requires_musa
+def test_symbolic_copy_region_builds_without_static_extent():
+    length = T.dynamic("length", dtype=T.int32)
+
+    @T.prim_func
+    def kernel(src: T.Tensor((length,), T.int32)):
+        with T.Kernel(1, threads=32):
+            shared = T.alloc_shared((1024,), T.int32)
+            T.copy(src[0:length], shared)
+
+    # This is a frontend construction contract, not an arbitrary-size launch.
+    assert isinstance(kernel, tvm.tirx.PrimFunc)
+    calls = []
+
+    def visit(node):
+        if isinstance(node, tvm.tirx.Call) and isinstance(node.op, tvm.ir.Op) and node.op.name == "tl.tileop.copy":
+            calls.append(node)
+
+    tvm.tirx.stmt_functor.post_order_visit(kernel.body, visit)
+    assert len(calls) == 1
