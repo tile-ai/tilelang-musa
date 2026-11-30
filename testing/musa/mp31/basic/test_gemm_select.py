@@ -998,9 +998,7 @@ def test_one_stage_mixed_copy_and_parallel_gemm(size):
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)
 @pytest.mark.parametrize("order,stage", [([0, 1, 2], [0, 0, 1]), ([0, 1, 2], [0, 0, 2]), ([1, 2, 0], [0, 0, 2]), ([1, 2, 0], [0, 0, 1])])
 def test_manual_pipeline_order_stage_contract(order, stage):
-    from testing.python.language.test_tilelang_language_pipeline import matmul
-
-    program = matmul(1024, 1024, 1024, 128, 128, 32, False, False, "float16", "float16", "float32", 128, order, stage)
+    program = _ordered_pipeline_gemm(1024, 1024, 1024, 128, 128, 32, False, False, "float16", "float16", "float32", 128, order, stage)
     kernel = tilelang.compile(program, target=_TARGET, out_idx=[2], pass_configs={"tl.disable_warp_specialized": True})
     a, b = [torch.randn((1024, 1024), dtype=torch.float16, device="musa") for _ in range(2)]
     expected = (a.float() @ b.float()).half()
@@ -1010,9 +1008,7 @@ def test_manual_pipeline_order_stage_contract(order, stage):
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)
 @pytest.mark.parametrize("stages", [1, 2, 3])
 def test_block_masked_pipeline_gemm_contract(stages):
-    from testing.python.language.test_tilelang_language_pipeline import blocksparse_matmul
-
-    kernel = blocksparse_matmul(256, 256, 256, 128, 128, 32, stages)
+    kernel = _masked_pipeline_gemm(256, 256, 256, 128, 128, 32, stages)
     a, b = [torch.randn((256, 256), dtype=torch.float16, device="musa") for _ in range(2)]
     mask = torch.rand((2, 2, 8)) > 0.5
     a_cpu, b_cpu = a.cpu().float(), b.cpu().float()
@@ -1100,3 +1096,87 @@ def test_sqmma_accumulator_scale(dtype, block_k, clear_accum, explicit):
     actual = compiled(a, b)
     expected = torch.full_like(actual, 2 * block_k + (0 if clear_accum else 7))
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _ordered_pipeline_gemm(
+    M,
+    N,
+    K,
+    block_M,
+    block_N,
+    block_K,
+    trans_A,
+    trans_B,
+    in_dtype,
+    out_dtype,
+    accum_dtype,
+    threads,
+    order,
+    stage,
+):
+    A_shape = (K, M) if trans_A else (M, K)
+    B_shape = (N, K) if trans_B else (K, N)
+    A_shared_shape = (block_K, block_M) if trans_A else (block_M, block_K)
+    B_shared_shape = (block_N, block_K) if trans_B else (block_K, block_N)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor(A_shape, in_dtype),
+        B: T.Tensor(B_shape, in_dtype),
+        C: T.Tensor((M, N), out_dtype),
+    ):
+        with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads) as (bx, by):
+            A_shared = T.alloc_shared(A_shared_shape, in_dtype)
+            B_shared = T.alloc_shared(B_shared_shape, in_dtype)
+            C_local = T.alloc_fragment((block_M, block_N), accum_dtype)
+            T.clear(C_local)
+            for k in T.Pipelined(T.ceildiv(K, block_K), order=order, stage=stage):
+                if trans_A:
+                    T.copy(A[k * block_K, by * block_M], A_shared)
+                else:
+                    T.copy(A[by * block_M, k * block_K], A_shared)
+                if trans_B:
+                    T.copy(B[bx * block_N, k * block_K], B_shared)
+                else:
+                    T.copy(B[k * block_K, bx * block_N], B_shared)
+                T.gemm(A_shared, B_shared, C_local, trans_A, trans_B)
+            T.copy(C_local, C[by * block_M, bx * block_N])
+
+    return main
+
+@tilelang.jit(
+    out_idx=[-1],
+    pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
+)
+def _masked_pipeline_gemm(M, N, K, block_M, block_N, block_K, num_stages, dtype=T.float16, accum_dtype=T.float32):
+    block_mask_shape = (M // block_M, N // block_N, K // block_K)
+
+    import tilelang.language as T
+
+    @T.prim_func
+    def block_sparse_matmul(
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((K, N), dtype),
+        BlockMask: T.Tensor(block_mask_shape, "bool"),
+        C: T.Tensor((M, N), dtype),
+    ):
+        with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=128) as (bx, by):
+            A_shared = T.alloc_shared((block_M, block_K), dtype)
+            B_shared = T.alloc_shared((block_K, block_N), dtype)
+            C_local = T.alloc_fragment((block_M, block_N), accum_dtype)
+            block_mask = T.alloc_local((1,), "bool")
+            C_shared = T.alloc_shared((block_M, block_N), dtype)
+
+            T.clear(C_local)
+
+            for k in T.Pipelined(T.ceildiv(K, block_K), num_stages=num_stages):
+                block_mask[0] = BlockMask[by, bx, k]
+                if block_mask[0]:
+                    T.copy(A[by * block_M, k * block_K], A_shared)
+                    T.copy(B[k * block_K, bx * block_N], B_shared)
+                    T.gemm(A_shared, B_shared, C_local)
+
+            T.copy(C_local, C_shared)
+            T.copy(C_shared, C[by * block_M, bx * block_N])
+
+    return block_sparse_matmul
