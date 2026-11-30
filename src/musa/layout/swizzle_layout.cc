@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/tirx/op.h>
@@ -15,6 +16,25 @@ using namespace tirx;
 namespace {
 
 constexpr int kSQMMAMaxLeadingStrideBytes = 256;
+
+// Alias propagation may express identical storage using a different output
+// rank. Hardware descriptors consume byte addresses, not those coordinates.
+bool HasSamePhysicalMapping(const Layout &layout, const Layout &candidate) {
+  if (layout->IsEqual(candidate.get()))
+    return true;
+  if (!StructuralEqual()(layout->InputShape(), candidate->InputShape()))
+    return false;
+  arith::Analyzer analyzer;
+  Array<PrimExpr> indices;
+  for (size_t i = 0; i < layout->InputDim(); ++i) {
+    Var index = layout->InputVar(i);
+    analyzer.Bind(index, Range::FromMinExtent(0, layout->InputShape()[i]));
+    indices.push_back(index);
+  }
+  return analyzer.CanProveEqual(layout->ForwardLinearized(indices),
+                                candidate->ForwardLinearized(indices));
+}
+
 
 PrimExpr MakeSwizzledLinearIndex(PrimExpr row, PrimExpr col, int rows, int cols,
                                  int element_size,
@@ -145,10 +165,12 @@ SwizzleLayout AnalyzeSwizzleLayout(const tirx::Buffer &buffer,
     for (SwizzleStride ss : {SwizzleStride::k256B, SwizzleStride::k128B,
                              SwizzleStride::k64B, SwizzleStride::k32B}) {
       for (SwizzleLine sl : {SwizzleLine::k256B, SwizzleLine::k128B}) {
-        if (static_cast<int>(ss) < static_cast<int>(sg))
+        // Equal stride/granularity is the identity permutation; linear
+        // storage must retain the no-swizzle encoding.
+        if (static_cast<int>(ss) <= static_cast<int>(sg))
           continue;
         SwizzleLayout swizzle{sg, ss, sl, max_panel};
-        if (layout->IsEqual(MakeSwizzleLayout(buffer, swizzle).get()))
+        if (HasSamePhysicalMapping(layout, MakeSwizzleLayout(buffer, swizzle)))
           return swizzle;
       }
     }
@@ -167,7 +189,7 @@ SwizzleLayout AnalyzeSwizzleLayout(const tirx::Buffer &buffer,
           SwizzleGranularity::k64B, SwizzleGranularity::k128B}) {
       SwizzleLayout swizzle{sg, SwizzleStride::k256B, SwizzleLine::k256B,
                             panel};
-      if (layout->IsEqual(MakeSwizzleLayout(buffer, swizzle).get()))
+      if (HasSamePhysicalMapping(layout, MakeSwizzleLayout(buffer, swizzle)))
         return swizzle;
     }
   }
@@ -220,7 +242,7 @@ SwizzleLayout AnalyzeSwizzleLayout(const tirx::Buffer &buffer,
       output.push_back(FloorDiv(linear, cols));
       output.push_back(FloorMod(linear, cols));
       Layout candidate(buffer->shape, input_vars, output);
-      if (layout->IsEqual(candidate.get()))
+      if (HasSamePhysicalMapping(layout, candidate))
         return {sg, SwizzleStride::k256B, SwizzleLine::k256B, panel};
     }
   }

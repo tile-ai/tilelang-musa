@@ -95,8 +95,17 @@ bool MatchSQMMAOperandRegion(const BufferRegion &region, int64_t rows,
   if (!region.defined())
     return false;
   const Buffer &buffer = region->buffer;
-  if (!buffer->is_explicit_alias)
-    return detail::MatchMatrixRegion(region, rows, cols, true);
+  if (!buffer->is_explicit_alias) {
+    if (!detail::MatchMatrixRegion(region, rows, cols, false))
+      return false;
+    // SQMMA descriptors retain the backing pitch, so an in-bounds row
+    // interval need not cover the whole allocation. Keep the full-column
+    // requirement; explicit aliases handle other physical pitches.
+    arith::Analyzer analyzer;
+    const auto &last = region->region.back();
+    return analyzer.CanProveEqual(last->min, 0) &&
+           analyzer.CanProveEqual(last->extent, buffer->shape.back());
+  }
   const auto &shape = buffer->shape;
   const auto &ranges = region->region;
   if (shape.size() < 2 || ranges.size() != shape.size() ||

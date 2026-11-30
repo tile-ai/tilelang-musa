@@ -6,6 +6,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang import tvm
 from tilelang.layout import Layout, make_sqmma_swizzled_layout
 from tilelang.musa.layout import make_mp31_sqmma_shared_ab
 
@@ -663,3 +664,127 @@ def test_tme_unencodable_store(dtype, instruction):
     assert "tl::tme_store(" not in kernel.get_kernel_source()
     host = make_input((32, 64), dtype)
     assert_same_bits(kernel(host.to("musa")).cpu(), host)
+
+
+_STRIDED_ALIAS_PASS_CONFIGS = {tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True}
+
+
+@tilelang.jit(target="musa", pass_configs=_STRIDED_ALIAS_PASS_CONFIGS)
+def staged_alias_copy(Input, Readback, Snapshot, Storeback, dtype="bfloat16", columns=128, offset=0, stage_rows=96, row_offset=0):
+    Input: T.Tensor((2, 64, columns), dtype)
+    Readback: T.Tensor((2, 64, 128), dtype)
+    Snapshot: T.Tensor((2, 2, stage_rows, 128), dtype)
+    Storeback: T.Tensor((2, 64, columns), dtype)
+    with T.Kernel(2, threads=128) as stage:
+        backing = T.alloc_shared((2, stage_rows, 128), dtype)
+        view = T.alias_buffer(backing, (2, 64 + row_offset, 128), (stage_rows * 128, 128, 1), elem_offset=offset)
+        if columns != 128:
+            T.annotate_layout(
+                {backing: tilelang.layout.Layout((2, stage_rows, 128), lambda s, r, c: (s, r, c))},
+                allow_reannotation=True,
+            )
+        barrier = T.alloc_barrier(128)
+        T.fill(backing, -7)
+        T.sync_threads()
+        T.tma_copy(Input[stage, :, 0:128], view[stage, row_offset : row_offset + 64, :], barrier=barrier)
+        T.barrier_arrive(barrier)
+        T.barrier_wait(barrier, 0)
+        for i, j in T.Parallel(64, 128):
+            Readback[stage, i, j] = view[stage, i + row_offset, j]
+        T.sync_threads()
+        if columns == 128:
+            T.tma_copy(view[stage, row_offset : row_offset + 64, :], Storeback[stage, :, 0:128])
+            T.tma_store_wait()
+        else:
+            T.copy(view[stage, row_offset : row_offset + 64, :], Storeback[stage, :, 0:128], disable_tma=True)
+        for s, i, j in T.Parallel(2, stage_rows, 128):
+            Snapshot[stage, s, i, j] = backing[s, i, j]
+
+
+def _strided_alias_source(dtype, columns, offset, stage_rows, row_offset):
+    target = tvm.target.Target("musa")
+    with target, tvm.transform.PassContext(opt_level=3, config=_STRIDED_ALIAS_PASS_CONFIGS):
+        result = tilelang.lower(
+            staged_alias_copy.get_tir(dtype=dtype, columns=columns, offset=offset, stage_rows=stage_rows, row_offset=row_offset),
+            target=target,
+            enable_device_compile=False,
+        )
+    return str(result.kernel_source)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+@pytest.mark.parametrize(
+    "columns,offset,row_offset",
+    [(192, 0, 0), (192, 0, 1)],
+    ids=["tensor", "tensor-region-offset"],
+)
+@pytest.mark.parametrize("stage_rows", [80, 96])
+def test_staged_alias_tma_bytes(dtype, columns, offset, row_offset, stage_rows):
+    torch.manual_seed(92376)
+    torch_dtype = getattr(torch, dtype)
+    source = _strided_alias_source(dtype, columns, offset, stage_rows, row_offset)
+    loads = [line for line in source.splitlines() if "tl::tme_load(" in line]
+    assert loads
+    assert all(f"* {stage_rows * 128}" in line for line in loads)
+    assert all(("tl::SwizzleLayout" in line) == (columns != 128) for line in loads)
+    if columns == 128:
+        stores = [line for line in source.splitlines() if "tl::tme_store(" in line]
+        assert stores
+        assert all(f"* {stage_rows * 128}" in line for line in stores)
+    kernel = staged_alias_copy.compile(dtype=dtype, columns=columns, offset=offset, stage_rows=stage_rows, row_offset=row_offset)
+    inputs = torch.randn((2, 64, columns), dtype=torch_dtype)
+    readback = torch.empty((2, 64, 128), device="musa", dtype=torch_dtype)
+    snapshot = torch.empty((2, 2, stage_rows, 128), device="musa", dtype=torch_dtype)
+    storeback = torch.full((2, 64, columns), -11, device="musa", dtype=torch_dtype)
+    kernel(inputs.to("musa"), readback, snapshot, storeback)
+    expected_store = torch.full_like(inputs, -11)
+    expected_store[:, :, :128] = inputs[:, :, :128]
+    torch.testing.assert_close(storeback.cpu(), expected_store, rtol=0, atol=0)
+    torch.testing.assert_close(readback.cpu(), inputs[:, :, :128], rtol=0, atol=0)
+    expected = torch.full((2, 2 * stage_rows * 128), -7, dtype=torch_dtype)
+    for stage in range(2):
+        begin = offset + stage * stage_rows * 128 + row_offset * 128
+        expected[stage, begin : begin + 8192] = inputs[stage, :, :128].flatten()
+    torch.testing.assert_close(snapshot.cpu().flatten(1), expected, rtol=0, atol=0)
+
+
+@tilelang.jit(target="musa", pass_configs=_STRIDED_ALIAS_PASS_CONFIGS)
+def alias_origin_snapshot(Input, Snapshot, dtype="bfloat16", tile_columns=128, offset=128):
+    Input: T.Tensor((2, 64, tile_columns + 64), dtype)
+    Snapshot: T.Tensor((2, 2, 96, 128), dtype)
+    with T.Kernel(2, threads=128) as stage:
+        backing = T.alloc_shared((2, 96, 128), dtype)
+        view = T.alias_buffer(backing, (2, 64, tile_columns), (12288, tile_columns, 1), elem_offset=offset)
+        T.annotate_layout(
+            {backing: tilelang.layout.Layout((2, 96, 128), lambda s, r, c: (s, r, c))},
+            allow_reannotation=True,
+        )
+        barrier = T.alloc_barrier(128)
+        T.fill(backing, -7)
+        T.sync_threads()
+        T.tma_copy(Input[stage, :, 0:tile_columns], view[stage, :, :], barrier=barrier)
+        T.barrier_arrive(barrier)
+        T.barrier_wait(barrier, 0)
+        # Inspect producer writes independently of alias consumer remapping.
+        for s, i, j in T.Parallel(2, 96, 128):
+            Snapshot[stage, s, i, j] = backing[s, i, j]
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+@pytest.mark.parametrize("tile_columns,offset", [(128, 128), (64, 8192)], ids=["offset", "d192-tail"])
+def test_descriptor_alias_origin_snapshot(dtype, tile_columns, offset):
+    torch.manual_seed(92376)
+    torch_dtype = getattr(torch, dtype)
+    inputs = torch.randn((2, 64, tile_columns + 64), dtype=torch_dtype)
+    snapshot = torch.empty((2, 2, 96, 128), device="musa", dtype=torch_dtype)
+    kernel = alias_origin_snapshot.compile(dtype=dtype, tile_columns=tile_columns, offset=offset)
+    assert "tl::tme_load(" in kernel.get_kernel_source()
+    assert "tl::SwizzleLayout{0, 256, 256}" in kernel.get_kernel_source()
+    kernel(inputs.to("musa"), snapshot)
+    expected = torch.full((2, 24576), -7, dtype=torch_dtype)
+    for stage in range(2):
+        begin = offset + stage * 12288
+        expected[stage, begin : begin + 64 * tile_columns] = inputs[stage, :, :tile_columns].flatten()
+    torch.testing.assert_close(snapshot.cpu().flatten(1), expected, rtol=0, atol=0)

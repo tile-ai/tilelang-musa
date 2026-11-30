@@ -29,7 +29,7 @@ T.gemm(
 	* `annotations`：可选操作注解字典；省略时使用默认行为。
 	* `wg_wait`：0 保持自动等待；-1 使用显式异步 SQMMA，用户须调用 wait_sqmma。仅支持 0 或 -1；-1 不与额外 annotations 混用。
 * 返回值：矩阵乘操作表达式；结果写入 C。
-* 使用注意：clear_accum=False 前须先初始化 C；transpose 改变逻辑参与矩阵形状。wg_wait=-1 仅用于可实现的显式 SQMMA，消费 C 或复用 A/B shared 前必须 wait_sqmma。
+* 使用注意：clear_accum=False 前须先初始化 C；transpose 改变逻辑参与矩阵形状。MP31 的 shared 输入也可使用覆盖完整列宽的合法行区域，无需为该行区域单独创建 alias。wg_wait=-1 仅用于可实现的显式 SQMMA，消费 C 或复用 A/B shared 前必须 wait_sqmma。
 * 使用示例：
 	```Python
 	@T.prim_func

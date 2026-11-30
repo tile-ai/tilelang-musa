@@ -409,3 +409,127 @@ def test_fp8_transposed_operand_uses_logical_mn_coordinates():
     values = [torch.randint(-2, 3, shape).to(torch.float8_e4m3fn) for shape in ((32, 256), (32, 64))]
     expected = values[0].float().T @ values[1].float()
     assert torch.equal(kernel(*(value.to("musa") for value in values)).cpu(), expected)
+_COMPACT_ALIAS_PASS_CONFIGS = {tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True}
+
+
+_COMPACT_ALIAS_RAW_HELPERS = r"""
+__device__ void compact_alias_fill(void *base) {
+  short *raw = static_cast<short *>(base);
+  for (int i = threadIdx.x; i < 24576; i += blockDim.x) raw[i] = 0x4f12;
+}
+__device__ void compact_alias_snapshot(const void *base, short *output) {
+  const short *raw = static_cast<const short *>(base);
+  for (int i = threadIdx.x; i < 24576; i += blockDim.x) output[i] = raw[i];
+}
+"""
+
+
+@tilelang.jit(target="musa", pass_configs=_COMPACT_ALIAS_PASS_CONFIGS)
+def compact_q_panels(Q, K, output, raw, guards, dtype="bfloat16", granularity=16):
+    Q: T.Tensor((128, 192), dtype)
+    K: T.Tensor((64, 192), dtype)
+    output: T.Tensor((2, 2, 64, 64), T.float32)
+    raw: T.Tensor((2, 24576), T.int16)
+    guards: T.Tensor((2, 2, 2048), T.int16)
+    with T.Kernel(2, threads=128) as stage:
+        T.import_source(_COMPACT_ALIAS_RAW_HELPERS)
+        guard_lo = T.alloc_shared((2048,), T.int16)
+        main = T.alloc_shared((2, 96, 128), dtype)
+        tail = T.alias_buffer(main, (2, 3, 64, 64))
+        guard_hi = T.alloc_shared((2048,), T.int16)
+        km = T.alloc_shared((64, 128), dtype)
+        kt = T.alloc_shared((64, 64), dtype)
+        a = T.alloc_fragment((64, 64), T.float32)
+        b = T.alloc_fragment((64, 64), T.float32)
+        barrier = T.alloc_barrier(128)
+        T.annotate_layout(
+            {
+                main[0, 0:64, :]: tilelang.layout.make_sqmma_swizzled_layout(
+                    main[0, 0:64, :], k_major=True, continuity=128, swizzle_granularity=granularity
+                )
+            },
+            allow_reannotation=True,
+            allow_buffer_region=True,
+        )
+        T.annotate_layout(
+            {
+                tail[0, 2, :, :]: tilelang.layout.make_sqmma_swizzled_layout(
+                    tail[0, 2, :, :], k_major=True, continuity=64, swizzle_granularity=granularity
+                )
+            },
+            allow_reannotation=True,
+            allow_buffer_region=True,
+        )
+        T.annotate_layout(
+            {
+                km: tilelang.layout.make_sqmma_swizzled_layout(km, k_major=True, swizzle_granularity=granularity),
+                kt: tilelang.layout.make_sqmma_swizzled_layout(kt, k_major=True, swizzle_granularity=granularity),
+            }
+        )
+        T.fill(guard_lo, -79)
+        T.fill(guard_hi, -113)
+        T.call_extern("void", "compact_alias_fill", T.access_ptr(main[0, 0, 0], "w", 24576))
+        T.sync_threads()
+        T.tma_copy(Q[stage * 64 : stage * 64 + 64, 0:128], main[stage, 0:64, :], barrier=barrier)
+        T.tma_copy(Q[stage * 64 : stage * 64 + 64, 128:192], tail[stage, 2, :, :], barrier=barrier)
+        T.tma_copy(K[:, 0:128], km, barrier=barrier)
+        T.tma_copy(K[:, 128:192], kt, barrier=barrier)
+        T.barrier_arrive(barrier)
+        T.barrier_wait(barrier, 0)
+        T.gemm(main[stage, 0:64, :], km, a, transpose_B=True, clear_accum=True)
+        T.gemm(tail[stage, 2, :, :], kt, b, transpose_B=True, clear_accum=True)
+        T.copy(a, output[stage, 0, :, :])
+        T.copy(b, output[stage, 1, :, :])
+        T.sync_threads()
+        T.call_extern("void", "compact_alias_snapshot", T.access_ptr(main[0, 0, 0], "r", 24576), T.access_ptr(raw[stage, 0], "w", 24576))
+        T.copy(guard_lo, guards[stage, 0, :])
+        T.copy(guard_hi, guards[stage, 1, :])
+
+
+def _lower_compact_alias(func):
+    target = tvm.target.Target("musa")
+    with target, tvm.transform.PassContext(opt_level=3, config=_COMPACT_ALIAS_PASS_CONFIGS):
+        return tilelang.lower(func, target=target, enable_device_compile=False)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+@pytest.mark.parametrize("granularity", [0, 16], ids=["default-sg", "explicit-sg16"])
+def test_compact_alias_tma_sqmma_descriptors(dtype, granularity):
+    source = str(_lower_compact_alias(compact_q_panels.get_tir(dtype=dtype, granularity=granularity)).kernel_source)
+    loads = [line for line in source.splitlines() if "tl::tme_load(" in line]
+    assert len(loads) == 4
+    assert all("tl::SwizzleLayout{16, 256, 256}" in line for line in loads)
+    assert source.count("tl::sqmma_ss<") == 2
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("operand", ["A", "AT", "B", "BT"])
+@pytest.mark.parametrize("row_offset", [0, 32])
+def test_ordinary_sqmma_uses_shared_row_interval(dtype, operand, row_offset):
+    is_a, transpose = operand.startswith("A"), operand.endswith("T")
+    k_major = (is_a and not transpose) or (not is_a and transpose)
+
+    @T.prim_func
+    def program(src: T.Tensor((64, 64), dtype), eye: T.Tensor((64, 64), dtype), output: T.Tensor((64, 64), T.float32)):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared((96, 64), dtype)
+            identity = T.alloc_shared((64, 64), dtype)
+            accumulator = T.alloc_fragment((64, 64), T.float32)
+            T.annotate_layout({shared: make_mp31_sqmma_shared_ab(shared, k_major=k_major)})
+            T.copy(src, shared[row_offset:row_offset + 64, :], prefer_instruction="sync")
+            T.copy(eye, identity, prefer_instruction="sync")
+            if is_a:
+                T.gemm(shared[row_offset:row_offset + 64, :], identity, accumulator, transpose_A=transpose, clear_accum=True)
+            else:
+                T.gemm(identity, shared[row_offset:row_offset + 64, :], accumulator, transpose_B=transpose, clear_accum=True)
+            T.copy(accumulator, output)
+
+    kernel = tilelang.compile(program, target="musa", out_idx=[2])
+    assert "tl::sqmma_ss<" in kernel.get_kernel_source()
+    values = (torch.arange(64 * 64).reshape(64, 64) % 31).to(getattr(torch, dtype))
+    identity = torch.eye(64, dtype=getattr(torch, dtype))
+    expected = values.float()
+    if transpose:
+        expected = expected.T
+    torch.testing.assert_close(kernel(values.to("musa"), identity.to("musa")).cpu(), expected, rtol=0, atol=0)

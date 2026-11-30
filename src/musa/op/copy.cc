@@ -203,6 +203,8 @@ bool IsRuntimePointerTMECopy(const CopyNode &op) {
 
 bool CanLowerTmeBlockCopy(const CopyNode &op, const LayoutMap *layout_map,
                           arith::Analyzer *analyzer, bool check_bounds = true);
+bool IsLinearTmeSharedLayout(const Buffer &buffer,
+                             const LayoutMap *layout_map);
 bool IsSupportedTmeSharedLayout(const Buffer &buffer,
                                 const LayoutMap *layout_map);
 
@@ -260,7 +262,8 @@ SwizzleLayout GetSwizzleParams(const Buffer &shared_buffer,
     return no_swizzle;
   }
   auto layout_it = args.layout_map.find(shared_buffer);
-  if (layout_it == args.layout_map.end()) {
+  if (layout_it == args.layout_map.end() ||
+      IsLinearTmeSharedLayout(shared_buffer, &args.layout_map)) {
     return no_swizzle;
   }
 
@@ -706,14 +709,40 @@ bool IsLinearTmeSharedLayout(const Buffer &buffer,
     return false;
   }
   arith::Analyzer analyzer;
-  PrimExpr logical_index = 0;
-  for (size_t i = 0; i < buffer->shape.size(); ++i) {
+  // A projected alias is linear in its physical storage, even when its
+  // leading stride and origin differ from its compact logical shape.
+  PrimExpr physical_index = buffer->elem_offset;
+  PrimExpr compact_stride = 1;
+  for (size_t i = buffer->shape.size(); i-- > 0;) {
     Var index = layout->InputVar(i);
     analyzer.Bind(index, Range::FromMinExtent(0, buffer->shape[i]));
-    logical_index = logical_index * buffer->shape[i] + index;
+    PrimExpr stride = buffer->strides.empty() ? compact_stride
+                                              : buffer->strides[i];
+    physical_index += index * stride;
+    compact_stride *= buffer->shape[i];
   }
-  return analyzer.CanProveEqual(layout->GetLinearizedForwardIndex(),
-                                logical_index);
+  auto matches = [&](const Array<PrimExpr> &physical_shape) {
+    const auto &forward = layout->GetForwardIndex();
+    if (forward.size() != physical_shape.size())
+      return false;
+    PrimExpr address = 0;
+    for (size_t i = 0; i < forward.size(); ++i)
+      address = address * physical_shape[i] + forward[i];
+    return analyzer.CanProveEqual(address, physical_index);
+  };
+  if (matches(layout->OutputShape()))
+    return true;
+  if (buffer->is_explicit_alias) {
+    // A subset view can have a smaller inferred coordinate range than the
+    // allocation. Its output coordinates still use the backing plane pitch.
+    for (const auto &[backing, backing_layout] : *layout_map) {
+      if (backing->data.same_as(buffer->data) &&
+          !backing->is_explicit_alias && backing->dtype == buffer->dtype &&
+          matches(backing_layout->OutputShape()))
+        return true;
+    }
+  }
+  return false;
 }
 
 bool IsSupportedTmeSharedLayout(const Buffer &buffer,
