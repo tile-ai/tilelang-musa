@@ -1633,6 +1633,16 @@ def test_expr(name):
         dtype()
     except TypeError:
         pass
+    if name in ("int32", "uint32", "int64", "uint64"):
+        bits = dtype.bits
+        signed = name.startswith("int")
+        lower = -(1 << (bits - 1)) if signed else 0
+        upper = (1 << (bits - int(signed))) - 1
+        # Large unsigned constants may be represented by a Call, not IntImm.
+        assert str(dtype(lower).dtype) == str(dtype)
+        assert str(dtype(upper).dtype) == str(dtype)
+        mask = dtype(upper) if name == "uint64" else upper
+        assert isinstance(dtype() & mask, tvm.tirx.PrimExpr)
 
 
 @tilelang.testing.requires_musa
