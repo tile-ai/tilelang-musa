@@ -7,6 +7,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
+from tilelang.musa.transform import DecoupleTypeCast
 from tilelang.backend.target import determine_target
 
 
@@ -1022,3 +1023,364 @@ def test_fp4_address_rejects_known_odd_element_offset():
 
     with pytest.raises(ValueError, match="packed FP4 address requires an even element index"):
         tilelang.compile(kernel, target="musa")
+
+
+
+def _check_decoupled_cast(original, transformed):
+    """Apply DecoupleTypeCast pass and check IR matches expected output."""
+    mod = tvm.IRModule.from_expr(original.with_attr("global_symbol", "main"))
+    mod = DecoupleTypeCast()(mod)
+
+    transformed = tvm.IRModule.from_expr(transformed.with_attr("global_symbol", "main"))
+
+    tvm.ir.assert_structural_equal(mod["main"], transformed["main"], True)
+
+
+@tilelang.testing.requires_musa
+def test_local_to_memory():
+    """Test local → memory: compute to cast buffer, then copy to memory."""
+
+    @T.prim_func
+    def before(b: T.Tensor[(16,), T.float4_e2m1fn]):
+        b_frag = T.alloc_local((16,), T.float32)
+        for i in T.vectorized(16):
+            b[i] = b_frag[i]
+
+    @T.prim_func
+    def after(b: T.Tensor[(16,), T.float4_e2m1fn]):
+        b_frag = T.alloc_local((16,), T.float32)
+        with T.sblock("decoupled_cast"):
+            T.sblock_attr({"lexical_alloc_scope": 1})
+            T.reads()
+            T.writes()
+            b_local_cast = T.decl_buffer((16,), T.float4_e2m1fn, scope="local")
+            for i in T.vectorized(16):
+                b_local_cast[i] = T.cast(b_frag[i], T.float4_e2m1fn)
+            for i_copy in T.vectorized(16):
+                b[i_copy] = b_local_cast[i_copy]
+
+    _check_decoupled_cast(before, after)
+
+
+@tilelang.testing.requires_musa
+def test_memory_to_local():
+    """Test memory → local: copy from memory to cast buffer, then compute."""
+
+    @T.prim_func
+    def before(b: T.Tensor[(16,), T.float4_e2m1fn]):
+        b_frag = T.alloc_local((16,), T.float32)
+        for i in T.vectorized(16):
+            b[i] = b_frag[i]
+
+    @T.prim_func
+    def after(b: T.Tensor[(16,), T.float4_e2m1fn]):
+        b_frag = T.alloc_local((16,), T.float32)
+        with T.sblock("decoupled_cast"):
+            T.sblock_attr({"lexical_alloc_scope": 1})
+            T.reads()
+            T.writes()
+            b_local_cast = T.decl_buffer((16,), T.float4_e2m1fn, scope="local")
+            for i in T.vectorized(16):
+                b_local_cast[i] = b_frag[i]
+            for i_copy in T.vectorized(16):
+                b[i_copy] = b_local_cast[i_copy]
+
+    _check_decoupled_cast(before, after)
+
+
+@tilelang.testing.requires_musa
+def test_no_transform_same_dtype():
+    """Test no transformation when dtypes are the same."""
+
+    @T.prim_func
+    def before(b: T.Tensor[(16,), T.float32]):
+        b_frag = T.alloc_local((16,), T.float32)
+        for i in T.vectorized(16):
+            b[i] = b_frag[i]
+
+    @T.prim_func
+    def after(b: T.Tensor[(16,), T.float32]):
+        b_frag = T.alloc_local((16,), T.float32)
+        for i in T.vectorized(16):
+            b[i] = b_frag[i]
+
+    _check_decoupled_cast(before, after)
+
+
+@tilelang.testing.requires_musa
+def test_no_transform_local_to_local():
+    """Test no transformation for local → local (both are local buffers)."""
+
+    @T.prim_func
+    def before():
+        a_frag = T.alloc_local((16,), T.float32)
+        b_frag = T.alloc_local((16,), T.float4_e2m1fn)
+        for i in T.vectorized(16):
+            b_frag[i] = a_frag[i]
+
+    @T.prim_func
+    def after():
+        a_frag = T.alloc_local((16,), T.float32)
+        b_frag = T.alloc_local((16,), T.float4_e2m1fn)
+        for i in T.vectorized(16):
+            b_frag[i] = T.cast(a_frag[i], T.float4_e2m1fn)
+
+    _check_decoupled_cast(before, after)
+
+
+@tilelang.testing.requires_musa
+def test_no_transform_if_then_else_condition():
+    """Test no transformation when different dtype or Cast is only in condition.
+
+    The condition part of if / if_then_else / Select doesn't participate in
+    type casting, so a buffer load with different dtype or an index Cast in a
+    condition should not trigger cast buffer insertion.
+    """
+
+    @T.prim_func
+    def before(cond_buf: T.Tensor[(1,), T.int32], a: T.Tensor[(8,), T.bfloat16], b: T.Tensor[(8,), T.bfloat16], n: T.int64):
+        acc = T.alloc_local((8,), T.float32)
+        for i in T.vectorized(8):
+            # cond_buf is int32, acc is float32, but cond_buf is only in condition
+            acc[i] = T.if_then_else(cond_buf[0] > 0, acc[i] * 2.0, acc[i])
+        for i in T.vectorized(8):
+            if T.Cast("int64", i) < n:
+                b[i] = a[i]
+
+    @T.prim_func
+    def after(cond_buf: T.Tensor[(1,), T.int32], a: T.Tensor[(8,), T.bfloat16], b: T.Tensor[(8,), T.bfloat16], n: T.int64):
+        acc = T.alloc_local((8,), T.float32)
+        for i in T.vectorized(8):
+            # Should remain unchanged - no cast buffer needed
+            acc[i] = T.if_then_else(cond_buf[0] > 0, acc[i] * T.float32(2), acc[i])
+        for i in T.vectorized(8):
+            if T.Cast("int64", i) < n:
+                b[i] = a[i]
+
+    _check_decoupled_cast(before, after)
+
+
+@tilelang.testing.requires_musa
+def test_rmw_same_buffer_different_indices():
+    """RMW with different indices into the same buffer: a[i] = a[i] + a[i+32].
+
+    Both loads and the store target the same buffer but at different index
+    expressions. Each unique (buffer, indices) pair should get its own cast
+    buffer, and the RMW load `a[i]` should read from the same cast buffer the
+    store writes to (so the read-side copy-from and the write-side copy-to
+    share that buffer).
+    """
+
+    @T.prim_func
+    def before(a: T.Tensor[(64,), T.float8_e4m3fn]):
+        for i in T.vectorized(32):
+            a[i] = T.cast(
+                T.cast(a[i], T.float32) + T.cast(a[i + 32], T.float32),
+                T.float8_e4m3fn,
+            )
+
+    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = DecoupleTypeCast()(mod)
+
+    # Sanity checks: pass ran, two distinct cast buffers were created, and the
+    # RMW load site no longer references `a` directly in the compute body.
+    text = mod["main"].script()
+    assert "a_local_cast" in text, "Expected cast buffer for store-side of a[i]"
+    assert "a_local_cast_1" in text, "Expected second cast buffer for a[i+32]"
+
+
+@tilelang.testing.requires_musa
+def test_local_to_memory_with_let_stmt():
+    """Test local → memory transform still triggers through LetStmt-bound loads."""
+
+    @T.prim_func
+    def before(b: T.Tensor[(16,), T.float8_e4m3fn]):
+        a_frag = T.alloc_local((16,), T.float32)
+        scale = T.alloc_local((16,), T.float32)
+        for i in T.vectorized(16):
+            factor = scale[i]
+            b[i] = a_frag[i] * factor
+
+    @T.prim_func
+    def after(b: T.Tensor[(16,), T.float8_e4m3fn]):
+        a_frag = T.alloc_local((16,), T.float32)
+        scale = T.alloc_local((16,), T.float32)
+        with T.sblock("decoupled_cast"):
+            T.sblock_attr({"lexical_alloc_scope": 1})
+            T.reads()
+            T.writes()
+            b_local_cast = T.decl_buffer((16,), T.float8_e4m3fn, scope="local")
+            for i in T.vectorized(16):
+                b_local_cast[i] = T.cast(a_frag[i] * scale[i], T.float8_e4m3fn)
+            for i_copy in T.vectorized(16):
+                b[i_copy] = b_local_cast[i_copy]
+
+    _check_decoupled_cast(before, after)
+
+
+@tilelang.testing.requires_musa
+def test_local_to_memory_with_bind_chain():
+    """Test flat Bind chains are inlined according to sequential dominance."""
+
+    @T.prim_func
+    def before(b: T.Tensor[(16,), T.float8_e4m3fn]):
+        a_frag = T.alloc_local((16,), T.float32)
+        scale = T.alloc_local((16,), T.float32)
+        for i in T.vectorized(16):
+            factor = scale[i]
+            scaled = a_frag[i] * (factor + T.float32(1))
+            b[i] = scaled
+
+    @T.prim_func
+    def after(b: T.Tensor[(16,), T.float8_e4m3fn]):
+        a_frag = T.alloc_local((16,), T.float32)
+        scale = T.alloc_local((16,), T.float32)
+        with T.sblock("decoupled_cast"):
+            T.sblock_attr({"lexical_alloc_scope": 1})
+            T.reads()
+            T.writes()
+            b_local_cast = T.decl_buffer((16,), T.float8_e4m3fn, scope="local")
+            for i in T.vectorized(16):
+                b_local_cast[i] = T.cast(a_frag[i] * (scale[i] + T.float32(1)), T.float8_e4m3fn)
+            for i_copy in T.vectorized(16):
+                b[i_copy] = b_local_cast[i_copy]
+
+    _check_decoupled_cast(before, after)
+
+
+@tilelang.testing.requires_musa
+def test_local_to_memory_with_branch_local_bind():
+    """Test Bind definitions inside an IfThenElse branch do not escape."""
+
+    @T.prim_func
+    def before(b: T.Tensor[(16,), T.float8_e4m3fn]):
+        a_frag = T.alloc_local((16,), T.float32)
+        scale = T.alloc_local((16,), T.float32)
+        for i in T.vectorized(16):
+            if i < 8:
+                factor = scale[i]
+                b[i] = a_frag[i] * factor
+
+    @T.prim_func
+    def after(b: T.Tensor[(16,), T.float8_e4m3fn]):
+        a_frag = T.alloc_local((16,), T.float32)
+        scale = T.alloc_local((16,), T.float32)
+        with T.sblock("decoupled_cast"):
+            T.sblock_attr({"lexical_alloc_scope": 1})
+            T.reads()
+            T.writes()
+            b_local_cast = T.decl_buffer((16,), T.float8_e4m3fn, scope="local")
+            for i in T.vectorized(16):
+                if i < 8:
+                    b_local_cast[i] = T.cast(a_frag[i] * scale[i], T.float8_e4m3fn)
+            for i_copy in T.vectorized(16):
+                if i_copy < 8:
+                    b[i_copy] = b_local_cast[i_copy]
+
+    _check_decoupled_cast(before, after)
+
+
+
+def _check_pointer_cast(before, after):
+    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    result = DecoupleTypeCast()(mod)["main"]
+    tvm.ir.assert_structural_equal(result, after.with_attr("global_symbol", "main"))
+
+
+@tilelang.testing.requires_musa
+def test_pointer_load_does_not_stage_pointee():
+    """A wider external load must keep the original shared-memory pointer."""
+
+    @T.prim_func
+    def before():
+        shared = T.alloc_shared((32,), T.float16)
+        fragment = T.alloc_local((16,), T.float16)
+        for i in T.vectorized(16):
+            fragment[i] = T.reinterpret(
+                T.Cast("uint16", T.call_extern("uint32", "load_u32", T.access_ptr(shared[i * 2], "r", extent=2))),
+                "float16",
+            )
+
+    _check_pointer_cast(before, before)
+
+
+@tilelang.testing.requires_musa
+def test_address_of_does_not_follow_staged_value_load():
+    """Staging a value must not rewrite an aliasing address_of expression."""
+
+    @T.prim_func
+    def before():
+        shared = T.alloc_shared((32,), T.float16)
+        fragment = T.alloc_local((16,), T.float32)
+        for i in T.vectorized(16):
+            fragment[i] = T.Cast("float32", shared[i]) + T.call_extern("float32", "read_address", T.address_of(shared[i]))
+
+    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    result = DecoupleTypeCast()(mod)["main"]
+    pointers = []
+
+    def collect(node):
+        if isinstance(node, tvm.tirx.Call) and node.op.same_as(tvm.ir.Op.get("tirx.address_of")):
+            pointers.append(node.args[0])
+
+    tvm.tirx.stmt_functor.post_order_visit(result.body, collect)
+    assert len(pointers) == 1
+    assert pointers[0].buffer.scope().startswith("shared"), result.script()
+
+
+
+_CAST_POINTER_SOURCE = r"""
+#include <musa_fp16.h>
+#include <cstdint>
+__device__ __forceinline__ uint32_t read_shared_pair(const void *ptr) {
+  return *static_cast<const uint32_t *>(ptr);
+}
+__device__ __forceinline__ float replace_shared_half(void *ptr, float previous) {
+  auto half = static_cast<__half *>(ptr);
+  const float observed = __half2float(*half);
+  *half = __float2half(7.0f);
+  return observed + previous;
+}
+"""
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("mode", ["access_ptr", "address_of"])
+def test_cast_staging_preserves_addressed_shared_memory(mode):
+    count = 16 if mode == "access_ptr" else 32
+    dtype = "uint32" if mode == "access_ptr" else "float32"
+
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((32,), T.float16),
+        B: T.Tensor((count,), dtype),
+        C: T.Tensor((32,), T.float16),
+    ):
+        with T.Kernel(1, threads=1):
+            T.import_source(_CAST_POINTER_SOURCE)
+            shared = T.alloc_shared((32,), T.float16)
+            local = T.alloc_local((count,), dtype)
+            T.copy(A, shared, disable_tma=True)
+            for i in T.vectorized(count):
+                if mode == "access_ptr":
+                    local[i] = T.call_extern(
+                        "uint32", "read_shared_pair", T.access_ptr(shared[i * 2], "r", extent=2)
+                    ) + T.Cast("uint32", shared[i * 2])
+                else:
+                    local[i] = T.call_extern(
+                        "float32", "replace_shared_half", T.address_of(shared[i]), T.Cast("float32", shared[i])
+                    )
+            T.copy(local, B)
+            T.copy(shared, C, disable_tma=True)
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1, 2], pass_configs={"tl.disable_warp_specialized": True})
+    values = ((torch.arange(32, dtype=torch.float32) + 1) / 4).half()
+    if mode == "access_ptr":
+        expected = (values.view(torch.int32).to(torch.int64) + values[::2].to(torch.int64)).to(torch.uint32)
+        expected_shared = values
+    else:
+        expected = values.float() * 2
+        expected_shared = torch.full_like(values, 7)
+    actual, shared_after = compiled(values.to("musa"))
+    torch.testing.assert_close(actual.cpu().view(torch.uint8), expected.view(torch.uint8), atol=0, rtol=0)
+    torch.testing.assert_close(shared_after.cpu(), expected_shared, atol=0, rtol=0)

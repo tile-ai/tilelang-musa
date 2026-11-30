@@ -86,7 +86,7 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.musa.transform.LowerL2Persistent()(mod)
 
     mod = GroupSharedUpdates()(mod)
-    mod = tilelang.transform.DecoupleTypeCast()(mod)
+    mod = tilelang.musa.transform.DecoupleTypeCast()(mod)
     mod = LegalizeFP4MemoryAccess()(mod)
     mod = tilelang.transform.LegalizeVectorizedLoop()(mod)
     mod = tilelang.transform.LegalizeSafeMemoryAccess()(mod)

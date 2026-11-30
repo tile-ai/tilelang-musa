@@ -2,6 +2,7 @@
 
 from .. import _ffi_api
 from .prepare_wmma_layouts import PrepareWmmaLayouts
+from .decouple_type_cast import DecoupleTypeCast
 
 
 def LowerLDGSTG():
@@ -90,6 +91,7 @@ def MergeAsyncCopy():
 
 
 __all__ = [
+    "DecoupleTypeCast",
     "LowerLDGSTG",
     "PrepareWmmaLayouts",
     "LowerLSUCopyHints",
