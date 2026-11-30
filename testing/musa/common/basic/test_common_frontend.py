@@ -11,6 +11,7 @@ from tilelang.transform import PassConfigKey
 from tvm.script.ir_builder.base import IRBuilderFrame
 from tvm.tirx.expr import IntImm, Var, Not, Or
 from tilelang import tvm
+from tilelang.language.eager.ast import BaseBuilder, mutate
 from tvm import tirx
 from tilelang.language.dtypes import _all_dtypes
 
@@ -1791,3 +1792,67 @@ def test_boolop():
         return Or(Not(tirx.all(a < b, b < c, a * d < b * d)), b * d < c * d)
 
     cond()
+
+
+@tilelang.testing.requires_musa
+def test_augassign_ast_no_placeholder_collision_for_value():
+    def demo(
+        A: T.Tensor[(1,), T.int32],
+        B: T.Tensor[(1,), T.int32],
+    ):
+        value = A[0]
+        value -= 1
+        B[0] = value
+
+    ir_gen = mutate(demo)
+    # Regression test: the AugAssign lowering previously used placeholder names
+    # that collided with common user variable names like `value`, producing:
+    #   value = __tb.aug_assign('Sub', 1, 1)
+    assert "__tb.aug_assign('Sub', value, 1, name='value')" in ir_gen.source
+    assert "__tb.aug_assign('Sub', 1, 1)" not in ir_gen.source
+
+
+@tilelang.testing.requires_musa
+def test_augassign_immutable_var_is_lowered_as_rebind():
+    @T.prim_func
+    def main(
+        A: T.Tensor[(1,), T.int32],
+        B: T.Tensor[(1,), T.int32],
+    ):
+        x = A[0]
+        x -= 1
+        B[0] = x
+
+    # Just building the PrimFunc is sufficient; pre-fix this raised because
+    # augmented assignment on immutable `Var` was rejected.
+    assert main is not None
+
+
+class _EagerSignatureBuilder(BaseBuilder):
+    def override(self, name: str):
+        if name == "range":
+            return range
+        return super().override(name)
+
+    def set_fileline(self, filename: str, lineno: int, name: str):
+        pass
+
+
+@tilelang.testing.requires_musa
+def test_mutate_accepts_varargs_parameter():
+    def first_arg(*args):
+        return args[0]
+
+    ir_gen = mutate(first_arg)
+
+    assert ir_gen.gen(_EagerSignatureBuilder())("sentinel", "ignored") == "sentinel"
+
+
+@tilelang.testing.requires_musa
+def test_mutate_preserves_kwargs_parameter():
+    def get_kwarg(**kwargs):
+        return kwargs["key"]
+
+    ir_gen = mutate(get_kwarg)
+
+    assert ir_gen.gen(_EagerSignatureBuilder())(key="value") == "value"
