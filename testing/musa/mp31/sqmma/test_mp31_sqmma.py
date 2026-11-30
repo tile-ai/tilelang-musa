@@ -670,3 +670,64 @@ def test_sqmma_accumulator_layout(M, N, K, threads, policy, dtype, transpose, cl
         torch.randn((K, N), dtype=torch_dtype, device="musa"),
         exact=False,
     )
+
+
+@tilelang.jit(
+    target="musa",
+    compile_flags=["-O2", "-mllvm", "-mtgpu-ls2d-max-collect-instrs=16"],
+    pass_configs={
+        tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+        tilelang.PassConfigKey.TL_ENABLE_MUSA_BURST: True,
+    },
+)
+def _scaled_fp8_epilogue(A, B, Scale, M: int, N: int):
+    A: T.Tensor((M, 128), T.float8_e4m3fn)
+    B: T.Tensor((N, 128), T.float8_e4m3fn)
+    Scale: T.Tensor((M,), T.float32)
+    Out = T.empty((M, N), T.bfloat16)
+
+    with T.Kernel(T.ceildiv(M, 256), T.ceildiv(N, 256), threads=512) as (bm, bn):
+        tid = T.get_thread_binding(0)
+        a_shared = T.alloc_shared((256, 128), T.float8_e4m3fn)
+        b_shared = T.alloc_shared((256, 128), T.float8_e4m3fn)
+        acc = T.alloc_fragment((256, 256), T.float32)
+        scale = T.alloc_local((8,), T.float32)
+        writeback = T.alloc_fragment((256, 256), T.bfloat16)
+        T.copy(A[bm * 256 : (bm + 1) * 256, :], a_shared, disable_tma=True)
+        T.copy(B[bn * 256 : (bn + 1) * 256, :], b_shared, disable_tma=True)
+        T.gemm(a_shared, b_shared, acc, transpose_B=True, clear_accum=True)
+        for r in T.unroll(8):
+            row = bm * 256 + (tid // 128 % 2) * 128 + r * 16 + tid % 128 // 8
+            scale[r] = T.if_then_else(row < M, Scale[row], T.float32(0))
+        # Keep private scale indices independent of Parallel variables. Each
+        # serial group visits its original two 16-row panels exactly once.
+        for group in T.serial(8):
+            for panel, row, col in T.Parallel(2, 16, 256):
+                logical_row = panel * 128 + group * 16 + row
+                acc[logical_row, col] *= scale[group]
+        for i, j in T.Parallel(256, 256):
+            writeback[i, j] = T.cast(acc[i, j], T.bfloat16)
+        for i, j in T.Parallel(256, 256):
+            Out[bm * 256 + i, bn * 256 + j] = writeback[i, j]
+
+    return Out
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("m,n", [(256, 256), (512, 768), (256, 576), (272, 288)])
+@pytest.mark.parametrize("seed", [89461, 19])
+def test_fp8_scaled_strided_epilogue(m, n, seed):
+    generator = torch.Generator().manual_seed(seed)
+    a = (torch.randint(-2, 3, (m, 128), generator=generator).float() / 2).to(
+        torch.float8_e4m3fn
+    )
+    b = (torch.randint(-2, 3, (n, 128), generator=generator).float() / 2).to(
+        torch.float8_e4m3fn
+    )
+    scale = torch.rand((m,), generator=generator) * 2 - 1
+    scale[::17] = 0
+    expected = ((a.float() @ b.float().T) * scale[:, None]).to(torch.bfloat16)
+    kernel = _scaled_fp8_epilogue.compile(M=m, N=n)
+    assert "tl::mul4(" in kernel.get_kernel_source()
+    actual = kernel(a.to("musa"), b.to("musa"), scale.to("musa"))
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0.008, atol=0.0001)
