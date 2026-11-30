@@ -187,3 +187,43 @@ def test_musa_sync_warp_does_not_wait_for_other_warps():
 
 if __name__ == "__main__":
     tilelang.testing.main()
+
+
+@tilelang.testing.requires_musa
+def test_single_warp_divergent_shared_access_has_no_block_barrier():
+    @T.prim_func
+    def kernel():
+        with T.Kernel(1, threads=32):
+            tx = T.get_thread_binding()
+            shared = T.alloc_shared((32,), T.float32, scope="shared")
+            if tx % 2 == 0:
+                value = shared[tx]
+                shared[tx ^ 1] = value
+
+    # Preserve the original compile-only, intentionally uninitialized graph.
+    compiled = tilelang.compile(kernel, target="musa")
+    assert "__syncthreads" not in compiled.get_kernel_source()
+
+
+@tilelang.testing.requires_musa
+def test_shared_producer_guard_keeps_block_barrier_outside_branch():
+    @T.prim_func
+    def kernel(out: T.Tensor((512,), T.float32)):
+        with T.Kernel(1, threads=512):
+            first = T.alloc_shared((32,), T.float32)
+            second = T.alloc_shared((32,), T.float32)
+            tid = T.get_thread_binding()
+            if tid < 32:
+                first[tid] = tid
+                second[tid] = tid
+            out[tid] = first[tid % 32]
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[0])
+    source = compiled.get_kernel_source()
+    body = source[source.rfind('extern "C" __global__'):]
+    assert "__syncthreads" in body
+    # No CTA barrier may execute only in the 32-thread producer branch.
+    import re
+
+    assert not re.search(r"if\s*\([^{}]*\)\s*\{[^{}]*__syncthreads", body)
+    torch.testing.assert_close(compiled().cpu(), torch.arange(512).remainder(32).float(), rtol=0, atol=0)
