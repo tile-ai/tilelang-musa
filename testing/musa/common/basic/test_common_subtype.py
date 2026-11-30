@@ -517,3 +517,54 @@ def test_eager_jit_binds_logical_stride_for_packed_fp4_tensor():
 
     assert list(buffer.shape) == [256, 512]
     assert list(buffer.strides) == [1024, 1]
+
+
+@tilelang.testing.requires_musa
+def test_float4_e2m1_unpacked_dtype_properties():
+    dt = T.float4_e2m1_unpacked
+    assert dt.bits == 8
+    assert int(dt.type_code) == 131
+    assert str(dt) == "custom[float4_e2m1_unpacked]8"
+    assert dt.lanes == 1
+
+
+@tilelang.testing.requires_musa
+def test_float4_e2m1_unpacked_tir_dtype_tag():
+    from tilelang import language as T_lang
+
+    @T_lang.prim_func
+    def main():
+        # IR-level tag only; runtime numeric conversion is intentionally absent.
+        T_lang.evaluate(T_lang.float4_e2m1_unpacked(0.0))
+
+    assert main.body.value.dtype.is_float4_e2m1_unpacked()
+
+
+@tilelang.testing.requires_musa
+def test_float4_e2m1_unpacked_distinct_from_packed():
+    packed = T.float4_e2m1fn
+    unpacked = T.float4_e2m1_unpacked
+    assert packed.bits == 4
+    assert unpacked.bits == 8
+    assert packed != unpacked
+
+
+@tilelang.testing.requires_musa
+def test_float4_e2m1_unpacked_dtype_helpers():
+    from tilelang.language.dtypes import is_float4, is_float4_e2m1fn, is_float4_e2m1_unpacked
+
+    packed = T.float4_e2m1fn
+    unpacked = T.float4_e2m1_unpacked
+    assert packed.is_float4_e2m1fn()
+    assert not packed.is_float4_e2m1_unpacked()
+    assert packed.is_float4()
+    assert unpacked.is_float4_e2m1_unpacked()
+    assert not unpacked.is_float4_e2m1fn()
+    assert unpacked.is_float4()
+    assert T.float4_e2m1fnx2.is_float4()
+    assert not hasattr(T, "float4_e2m1_unpackedx2")
+    assert is_float4_e2m1fn(packed)
+    assert is_float4_e2m1_unpacked(unpacked)
+    assert is_float4("float4_e2m1fn")
+    assert is_float4("custom[float4_e2m1_unpacked]8")
+    assert not is_float4(T.float16)
