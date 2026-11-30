@@ -1372,3 +1372,103 @@ def test_kernel_cache_miss_compile_logs_context(monkeypatch, tmp_path, caplog, _
     assert any("TileLang JIT phase start: cache.compile" in message for message in messages)
     assert any("TileLang JIT phase failed: cache.compile" in message for message in messages)
     assert any("cache_diag_kernel" in message and "musa" in message for message in messages)
+
+
+@pytest.fixture(scope="module")
+def _musa_visualizer_kernel(tmp_path_factory):
+    from tilelang.tools.pass_visualizer import build_module, kernel_to_tir, load_user_module
+    from tilelang.tools.pass_visualizer.viewer import build_pass_data
+
+    source = '''import tilelang
+import tilelang.language as T
+
+@tilelang.jit(out_idx=[-1])
+def gemm_relu(M, N, K, block_M, block_N, block_K):
+    @T.prim_func
+    def main(A: T.Tensor((M, K), T.float16),
+             B: T.Tensor((K, N), T.float16),
+             bias: T.Tensor((N,), T.float16),
+             C: T.Tensor((M, N), T.float16)):
+        with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=128) as (bx, by):
+            a = T.alloc_shared((block_M, block_K), T.float16)
+            b = T.alloc_shared((block_K, block_N), T.float16)
+            acc = T.alloc_fragment((block_M, block_N), T.float32)
+            T.clear(acc)
+            for k in T.Pipelined(T.ceildiv(K, block_K), num_stages=3):
+                T.copy(A[by * block_M, k * block_K], a)
+                T.copy(B[k * block_K, bx * block_N], b)
+                T.gemm(a, b, acc)
+            for i, j in T.Parallel(block_M, block_N):
+                acc[i, j] = T.max(acc[i, j] + bias[bx * block_N + j], 0)
+            T.copy(acc, C[by * block_M, bx * block_N])
+    return main
+'''
+    path = tmp_path_factory.mktemp("musa-visualizer") / "gemm_relu.py"
+    path.write_text(source)
+    kwargs = dict(M=128, N=128, K=128, block_M=64, block_N=64, block_K=32)
+    module = load_user_module(str(path))
+    func = kernel_to_tir(module.gemm_relu, **kwargs)
+    mod, target = build_module(func, target="musa")
+    name, stages = build_pass_data(str(path), None, "musa", kwargs, source)
+    return mod, target, name, stages
+
+
+@tilelang.testing.requires_musa
+def test_visualizer_observes_actual_musa_passes(_musa_visualizer_kernel):
+    _, target, _, stages = _musa_visualizer_kernel
+    assert target.kind.name == "musa"
+    # Current visualizer observes real passes instead of a duplicated pass list.
+    names = [stage["name"].split("] ", 1)[-1] for stage in stages[2:]]
+    assert "BindTarget" in names
+    assert "LowerFastDivmod" in names
+    assert "LayoutInference" in names
+    assert "LowerTileOp" in names
+    assert "LowerL2Persistent" in names
+    assert names.index("LayoutInference") < names.index("LowerTileOp")
+    assert names.index("LowerTileOp") < names.index("LowerL2Persistent")
+    assert "LowerBlackwell2SM" not in names
+
+
+@tilelang.testing.requires_musa
+def test_visualizer_renders_sblock_and_tileop_fields(_musa_visualizer_kernel, capsys):
+    from tilelang.tools.pass_visualizer import inspect_structure
+
+    mod, _, _, _ = _musa_visualizer_kernel
+    inspect_structure(mod)
+    output = capsys.readouterr().out
+    assert "PrimFunc" in output
+    assert "SBlock" in output
+    assert "T.gemm" in output
+    assert "a_region" in output
+
+
+@tilelang.testing.requires_musa
+def test_visualizer_capture_structure_returns_lines(_musa_visualizer_kernel):
+    from tilelang.tools.pass_visualizer import capture_structure
+
+    mod, _, _, _ = _musa_visualizer_kernel
+    lines = capture_structure(mod)
+    assert isinstance(lines, list) and lines
+    assert any("PrimFunc" in line for line in lines)
+
+
+@tilelang.testing.requires_musa
+def test_visualizer_emits_musa_html_and_text(_musa_visualizer_kernel):
+    from tilelang.tools.pass_visualizer.viewer import emit_html, emit_txt
+
+    _, _, name, stages = _musa_visualizer_kernel
+    assert name == "gemm_relu"
+    assert len(stages) >= 3
+    assert all({"name", "flag", "rows"} <= stage.keys() for stage in stages)
+    assert {"source", "input"} <= {stage["flag"] for stage in stages}
+    html = emit_html(name, stages)
+    assert "Pass browser" in html and "gemm_relu" in html
+    assert "LowerFastDivmod" in html
+    assert "LowerBlackwell2SM" not in html
+    text = emit_txt(name, stages)
+    assert "kernel: gemm_relu" in text
+    assert "T.gemm" in text
+    # Lowered operator names differ across dialects; inspect the real pass event.
+    tile_stage = next(stage for stage in stages if stage["name"].endswith("] LowerTileOp"))
+    assert tile_stage["flag"] == "changed"
+    assert any(row["t"] != "equal" for row in tile_stage["rows"])
