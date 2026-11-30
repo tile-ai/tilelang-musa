@@ -288,7 +288,7 @@ T.address_of(obj: Buffer | BufferLoad, span: Span | None = None) -> PrimExpr
 	* `obj`：Buffer 或具有确定索引的 BufferLoad。
 	* `span`：可选源码位置信息，通常省略。
 * 返回值：handle 类型地址表达式。
-* 使用注意：地址不携带跨线程所有权或同步语义；被引用的存储必须在使用指针期间仍然有效，取地址不等于读取该元素。
+* 使用注意：地址不携带跨线程所有权或同步语义；被引用的存储必须在使用指针期间仍然有效，取地址不等于读取该元素。对于 global 中的 `float4_e2m1fn` 缓冲区，每两个逻辑元素共享一个字节，取地址的逻辑索引必须为偶数。例如 `T.address_of(Q[8])` 指向第 4 个字节；编译期可确定的奇数索引会报错，动态索引须由调用方保证对齐。
 * 使用示例：
 	```Python
 	ptr = T.address_of(A[0])

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <musa_fp4.h>
 #include <type_traits>
 
@@ -32,6 +33,30 @@ __device__ inline void fp4_packed_store(T *data, Index index,
   const unsigned char previous = bytes[index / 2];
   bytes[index / 2] =
       (previous & ~(0xf << shift)) | ((value.__x & 0xf) << shift);
+}
+
+__device__ inline __mt_fp4_e2m1 fp4x8_get(uint32_t bits, int lane) {
+  __mt_fp4_e2m1 value;
+  value.__x = (bits >> (lane * 4)) & 0xf;
+  return value;
+}
+
+__device__ inline void fp4x8_set(uint32_t &bits, int lane,
+                                 __mt_fp4_e2m1 value) {
+  const unsigned shift = lane * 4;
+  bits = (bits & ~(uint32_t{0xf} << shift)) |
+         (static_cast<uint32_t>(value.__x & 0xf) << shift);
+}
+
+template <typename... Args>
+__device__ inline uint32_t make_fp4x8(Args... values) {
+  static_assert(sizeof...(Args) == 8);
+  const __mt_fp4_e2m1 lanes[] = {values...};
+  uint32_t bits = 0;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    fp4x8_set(bits, i, lanes[i]);
+  return bits;
 }
 
 } // namespace tl

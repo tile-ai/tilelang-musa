@@ -1002,8 +1002,10 @@ void CodeGenMUSA::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
     enable_fp4_ = true;
     if (t.lanes() <= 4) {
       os << MUSAGetFP4Type(t);
+    } else if (t.lanes() == 8) {
+      os << "uint";
     } else {
-      fail = true;
+      TVM_FFI_THROW(ValueError) << "Unsupported MUSA FP4 vector dtype: " << t;
     }
     return;
   } else if (t == DataType::Bool()) {
@@ -1194,6 +1196,10 @@ void CodeGenMUSA::PrintVecConstructor(DataType t, std::ostream &os) {
     os << ">";
     return;
   }
+  if (t.is_float4_e2m1fn() && t.lanes() == 8) {
+    os << "tl::make_fp4x8";
+    return;
+  }
   if (t.is_bfloat16() && t.lanes() > 1 && t.lanes() <= 4) {
     os << "make_mt_bfloat16" << t.lanes();
     return;
@@ -1369,6 +1375,12 @@ void CodeGenMUSA::PrintVecElemLoad(const std::string &vec, DataType t, int i,
     return;
   }
 
+  if (t.is_float4_e2m1fn() && t.lanes() == 8) {
+    ICHECK(i >= 0 && i < 8);
+    os << "tl::fp4x8_get(" << vec << ", " << i << ")";
+    return;
+  }
+
   static const char access[] = {'x', 'y', 'z', 'w'};
   ICHECK(i >= 0 && i < (t.bits() == 8                        ? 16
                         : (t.bits() == 16 || t.bits() == 32) ? 8
@@ -1438,6 +1450,15 @@ void CodeGenMUSA::PrintVecElemStore(const std::string &vec, DataType t, int i,
     PrintType(VectorStorageElementType(t), element);
     stream << "tl::vector_set<" << element.str() << ">(" << vec << ", " << i
            << ", static_cast<" << element.str() << ">(" << value << "));\n";
+    return;
+  }
+  if (t.is_float4_e2m1fn() && t.lanes() == 8) {
+    ICHECK(i >= 0 && i < 8);
+    if (i == 0) {
+      stream << vec << " = 0;\n";
+      PrintIndent();
+    }
+    stream << "tl::fp4x8_set(" << vec << ", " << i << ", " << value << ");\n";
     return;
   }
   static const char access[] = {'x', 'y', 'z', 'w'};
@@ -1741,6 +1762,31 @@ void CodeGenMUSA::VisitExpr_(const CastNode *op, std::ostream &os) {
     }
     os << "tl::cvt_" << from_name << "_to_" << target_name << "_x" << lanes
        << "(" << PrintExpr(op->value) << ")";
+    return;
+  }
+
+  if ((from_ty.is_float4_e2m1fn() || target_ty.is_float4_e2m1fn()) &&
+      target_ty.lanes() == 8) {
+    const DataType other = from_ty.is_float4_e2m1fn() ? target_ty : from_ty;
+    TVM_FFI_CHECK(other.is_float() && other.bits() == 32, ValueError)
+        << "Eight-lane FP4 conversion requires FP32, got " << other;
+    enable_fp4_ = true;
+    need_vector_h_ = true;
+    const std::string source = SSAGetID(PrintExpr(op->value), from_ty);
+    const std::string result = name_supply_->FreshName("fp4_cast");
+    PrintIndent();
+    PrintType(target_ty, stream);
+    stream << " " << result << "{};\n";
+    std::ostringstream from_chunk, target_chunk;
+    PrintType(from_ty.with_lanes(4), from_chunk);
+    PrintType(target_ty.with_lanes(4), target_chunk);
+    for (int i = 0; i < 2; ++i) {
+      PrintIndent();
+      stream << "tl::vector_set<" << target_chunk.str() << ">(" << result
+             << ", " << i << ", (" << target_chunk.str() << ")(tl::vector_get<"
+             << from_chunk.str() << ">(" << source << ", " << i << ")));\n";
+    }
+    os << result;
     return;
   }
 
@@ -2120,6 +2166,25 @@ static bool PackedFmaRoundsTowardZero(const CallNode *op) {
 }
 
 void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
+  if (op->op.same_as(builtin::address_of()) && op->args.size() == 1U) {
+    const auto *load = op->args[0].as<BufferLoadNode>();
+    if (load && load->buffer.scope() == "global" &&
+        load->buffer->dtype.is_float4_e2m1fn() &&
+        load->buffer->dtype.is_scalar()) {
+      ICHECK_EQ(load->indices.size(), 1U);
+      arith::Analyzer analyzer;
+      const PrimExpr index = load->indices[0];
+      TVM_FFI_CHECK(!analyzer.CanProve(floormod(index, 2) == 1), ValueError)
+          << "A packed FP4 address requires an even element index";
+      os << "((";
+      if (IsVolatile(load->buffer->data.get()))
+        os << "volatile ";
+      os << "unsigned char*)" << GetVarID(load->buffer->data.get()) << " + ("
+         << PrintExpr(index) << ") / 2)";
+      return;
+    }
+  }
+
   if (op->op.same_as(Op::Get("tl.musa.ldmatrix")) ||
       op->op.same_as(tl::ptx_stmatrix())) {
     const bool store = op->op.same_as(tl::ptx_stmatrix());
@@ -3880,6 +3945,19 @@ void CodeGenMUSA::VisitExpr_(const BroadcastNode *op,
       }
     }
     os << ')';
+    return;
+  }
+
+  if (op->dtype.is_float4_e2m1fn() && lanes == 8) {
+    const std::string value = SSAGetID(PrintExpr(op->value), op->value.dtype());
+    PrintVecConstructor(op->dtype, os);
+    os << "(";
+    for (int i = 0; i < lanes; ++i) {
+      if (i != 0)
+        os << ", ";
+      os << value;
+    }
+    os << ")";
     return;
   }
 

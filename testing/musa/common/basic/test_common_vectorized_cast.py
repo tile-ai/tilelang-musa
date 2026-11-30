@@ -916,3 +916,109 @@ def test_native_cast_matches_sdk(src_dtype, dst_dtype, name, lanes):
 @pytest.mark.parametrize("lanes", [2, 4])
 def test_generated_cast_uses_native_overload(src_dtype, dst_dtype, name, lanes):
     _check_generated_cast_uses_native_overload(src_dtype, dst_dtype, name, lanes)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("operation", ["identity", "reverse", "broadcast"])
+@pytest.mark.parametrize("values", [
+    [0.0, -0.0, 0.25, -0.25, 0.75, 1.25, 1.75, 2.5],
+    [3.5, 5.0, 7.0, -7.0, -0.75, -1.25, -1.75, -2.5],
+    [float("inf"), -float("inf"), float("nan"), -float("nan"), 1e20, -1e20, 1e-30, -1e-30],
+])
+def test_eight_lane_fp4_cast_preserves_sdk_packing(values, operation):
+    import ctypes
+    from tvm import tirx
+
+    a = tirx.decl_buffer((8,), "float32", name="a")
+    packed_out = tirx.decl_buffer((1,), "uint32", name="packed_out")
+    decoded_out = tirx.decl_buffer((8,), "float32", name="decoded_out")
+    packed = tirx.Var("packed", "float4_e2m1fnx8")
+    transformed = tirx.Var("transformed", packed.dtype)
+    expr = packed
+    if operation == "reverse":
+        expr = tirx.Shuffle([packed], list(reversed(range(8))))
+    elif operation == "broadcast":
+        expr = tirx.Broadcast(tirx.Shuffle([packed], [3]), 8)
+    body = tirx.SeqStmt([
+        tirx.Bind(packed, tirx.Cast(packed.dtype, tirx.BufferLoad(a, [tirx.Ramp(0, 1, 8)]))),
+        tirx.Bind(transformed, expr),
+        tirx.BufferStore(packed_out, tirx.reinterpret("uint32", transformed), [0]),
+        tirx.BufferStore(decoded_out, tirx.Cast("float32x8", transformed), [tirx.Ramp(0, 1, 8)]),
+    ])
+    func = tirx.PrimFunc([a.data, packed_out.data, decoded_out.data], body)
+    func = func.with_attr("global_symbol", "fp4_x8").with_attr("calling_conv", 2)
+    module = tvm.ffi.get_global_func("target.build.musa")(tvm.IRModule({"fp4_x8": func}), determine_target("musa", return_object=True))
+
+    reference_source = """
+#include <musa_fp4.h>
+__device__ void fp4_x8_sdk(const float *a, unsigned *p, float *d) {
+  for (int i = 0; i < 2; ++i) {
+    const int j = i * 4;
+    const float4 input = {a[j], a[j+1], a[j+2], a[j+3]};
+    const __mt_fp4x4_e2m1 packed(input);
+    __builtin_memcpy(reinterpret_cast<unsigned char *>(p) + i * 2, &packed, 2);
+    const float4 decoded = static_cast<float4>(packed);
+    __builtin_memcpy(d + j, &decoded, 16);
+  }
+}
+"""
+
+    @T.prim_func
+    def oracle(A: T.Tensor((8,), T.float32), P: T.Tensor((1,), T.uint32), D: T.Tensor((8,), T.float32)):
+        with T.Kernel(1, threads=1):
+            T.import_source(reference_source)
+            T.call_extern("void", "fp4_x8_sdk", A.data, P.data, D.data)
+
+    data = torch.tensor(values, dtype=torch.float32, device="musa")
+    packed_bits = torch.empty(1, dtype=torch.int32, device="musa")
+    decoded = torch.empty_like(data)
+    module["fp4_x8"](*[ctypes.c_void_p(v.data_ptr()) for v in (data, packed_bits, decoded)])
+    reference_input = data.flip(0) if operation == "reverse" else data[3].expand(8).contiguous() if operation == "broadcast" else data
+    expected_bits, expected_decoded = tilelang.compile(oracle, target="musa", out_idx=[1, 2])(reference_input)
+    torch.testing.assert_close(packed_bits.cpu().view(torch.uint8), expected_bits.cpu().view(torch.uint8), atol=0, rtol=0)
+    torch.testing.assert_close(decoded.cpu(), expected_decoded.cpu(), atol=0, rtol=0, equal_nan=True)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("index", [0, 2, 8, 22])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_fp4_address_uses_packed_byte_offset(index, dynamic):
+    reference = """
+__device__ void fp4_write_word(void *address) {
+  const unsigned value = 0xfedcba98u;
+  __builtin_memcpy(address, &value, sizeof(value));
+}
+"""
+
+    @T.prim_func
+    def kernel(Q: T.Tensor((32,), T.float4_e2m1fn)):
+        with T.Kernel(1, threads=1):
+            T.import_source(reference)
+            T.call_extern("void", "fp4_write_word", T.address_of(Q[index]))
+
+    @T.prim_func
+    def dynamic_kernel(Q: T.Tensor((32,), T.float4_e2m1fn), offset: T.int32):
+        with T.Kernel(1, threads=1):
+            T.import_source(reference)
+            T.call_extern("void", "fp4_write_word", T.address_of(Q[offset]))
+
+    compiled = tilelang.compile(dynamic_kernel if dynamic else kernel, target="musa")
+    storage = torch.full((18,), 0xa5, dtype=torch.uint8, device="musa")
+    if dynamic:
+        compiled(storage[1:-1], index)
+    else:
+        compiled(storage[1:-1])
+    expected = torch.full((18,), 0xa5, dtype=torch.uint8)
+    expected[1 + index // 2 : 5 + index // 2] = torch.tensor([0x98, 0xba, 0xdc, 0xfe], dtype=torch.uint8)
+    torch.testing.assert_close(storage.cpu(), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
+def test_fp4_address_rejects_known_odd_element_offset():
+    @T.prim_func
+    def kernel(Q: T.Tensor((32,), T.float4_e2m1fn)):
+        with T.Kernel(1, threads=1):
+            T.call_extern("void", "consume_pointer", T.address_of(Q[3]))
+
+    with pytest.raises(ValueError, match="packed FP4 address requires an even element index"):
+        tilelang.compile(kernel, target="musa")
