@@ -298,15 +298,19 @@ def test_eager_ldg_stg_vectors(bits, direction, predicated):
 
 
 @tilelang.testing.requires_musa
-@pytest.mark.parametrize("kind", ["async", "robust_load", "robust_async_tail"])
+@pytest.mark.parametrize("kind", ["async", "force_async", "robust_load", "robust_async_tail", "robust_force_async_tail"])
 def test_lower_ldg_stg_preserves_copy_guards(kind):
+    async_kind = kind in ("async", "force_async")
+    tail_kind = kind in ("robust_async_tail", "robust_force_async_tail")
+    copy_options = {"force_async_copy": True} if "force_async" in kind else {"prefer_instruction": "cp_async"}
+
     @T.prim_func
     def scalar(src: T.Tensor((4,), T.float32), out: T.Tensor((4,), T.float32)):
-        with T.Kernel(1, threads=1 if kind == "async" else 4):
-            if kind == "async":
+        with T.Kernel(1, threads=1 if async_kind else 4):
+            if async_kind:
                 shared = T.alloc_shared((4,), T.float32)
                 for v in T.vectorized(4):
-                    T.copy(src[v], shared[v], prefer_instruction="cp_async")
+                    T.copy(src[v], shared[v], **copy_options)
                 T.copy(shared, out, prefer_instruction="sync")
             else:
                 tid = T.get_thread_binding()
@@ -320,7 +324,7 @@ def test_lower_ldg_stg_preserves_copy_guards(kind):
         with T.Kernel(2, threads=16) as block:
             shared = T.alloc_shared((16, 8), T.float16)
             descriptor = T.make_robust_desc(T.address_of(src[0, 0]), 18 * 8 * 2)
-            T.copy(src[block * 16 : (block + 1) * 16, :], shared, prefer_instruction="cp_async", src_robust_desc=descriptor)
+            T.copy(src[block * 16 : (block + 1) * 16, :], shared, src_robust_desc=descriptor, **copy_options)
             T.copy(shared, out[block * 16 : (block + 1) * 16, :], prefer_instruction="sync")
 
     configs = {
@@ -328,14 +332,37 @@ def test_lower_ldg_stg_preserves_copy_guards(kind):
         "tl.enable_lower_ldgstg": True,
         "tl.enable_lower_ldgstg_predicated": True,
     }
-    if kind == "robust_async_tail":
+    if tail_kind:
         configs["tl.disable_safe_memory_legalize"] = True
-    artifact = _lower_with_configs(tail if kind == "robust_async_tail" else scalar, configs)
+    artifact = _lower_with_configs(tail if tail_kind else scalar, configs)
     source = artifact.kernel_source
-    expected = {
-        "async": "tl::cp_async_gs<16>",
-        "robust_load": "tl::robust_load<float>",
-        "robust_async_tail": "tl::cp_async_gs_robust_conditional<16>",
-    }[kind]
+    expected = (
+        "tl::cp_async_gs<16>" if async_kind else
+        "tl::cp_async_gs_robust_conditional<16>" if tail_kind else
+        "tl::robust_load<float>"
+    )
     assert expected in source
     assert "tl::load_global_" not in source
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("pointer_kind", ["address_of", "access_ptr"])
+@pytest.mark.parametrize("dtype", ["float32", "int32"])
+def test_automatic_ldg_preserves_pointer_address_and_value_loads(pointer_kind, dtype):
+    @T.prim_func
+    def program(src: T.Tensor((33,), dtype), output: T.Tensor((32,), dtype)):
+        with T.Kernel(1, threads=32):
+            tid = T.get_thread_binding()
+            pointer = T.address_of(src[tid + 1]) if pointer_kind == "address_of" else T.access_ptr(src[tid + 1], "r", 1)
+            value = T.reinterpret(T.call_extern(T.uint32, "tl::load_global_32", pointer), dtype)
+            output[tid] = value + src[tid]
+
+    compiled = tilelang.compile(
+        program, target="musa", out_idx=[1],
+        pass_configs={"tl.enable_lower_ldgstg": True},
+    )
+    # Pointer construction must not become a read, while the two actual
+    # value loads still use LDG.
+    assert compiled.get_kernel_source().count("tl::load_global_32(") == 2
+    values = torch.arange(33, dtype=getattr(torch, dtype), device="musa")
+    torch.testing.assert_close(compiled(values), values[:-1] + values[1:], rtol=0, atol=0)

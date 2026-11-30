@@ -232,6 +232,18 @@ public:
   }
 
   PrimExpr VisitExpr_(const CallNode *call) final {
+    if (call->op.same_as(tl::access_ptr()) ||
+        call->op.same_as(builtin::address_of())) {
+      // BufferLoad is an address payload here, not a memory read. Lower its
+      // indices normally while retaining the BufferLoad for pointer lowering.
+      const auto *load = call->args[0].as<BufferLoadNode>();
+      ICHECK(load) << "Address payload must remain a BufferLoad";
+      ffi::Array<PrimExpr> args = call->args;
+      args.Set(0, StmtExprMutator::VisitExpr_(load));
+      for (size_t i = 1; i < args.size(); ++i)
+        args.Set(i, VisitExpr(args[i]));
+      return Call(call->dtype, call->op, args, call->annotations, call->span);
+    }
     if (call->op.same_as(musa::lsu_ld_cache_hint()) ||
         call->op.same_as(musa::lsu_ld_volatile_cache_hint())) {
       // The first BufferLoad encodes an address, not an ordinary load to
