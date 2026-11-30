@@ -268,13 +268,31 @@ private:
       auto counts = init_map.value().at(buffer->data);
       ICHECK_EQ(counts.size(), barrier_extent_.at(buffer->data.get()))
           << "MP31 barrier allocation/count size mismatch";
+      Optional<Array<PrimExpr>> phases;
+      if (auto phase_ann =
+              block->annotations.Get(attr::kMusaBarrierInitPhase)) {
+        auto phase_map = Downcast<Map<Var, Array<PrimExpr>>>(phase_ann.value());
+        if (phase_map.count(buffer->data)) {
+          phases = phase_map.at(buffer->data);
+          ICHECK_EQ(phases.value().size(), counts.size())
+              << "MP31 barrier phase/count size mismatch";
+        }
+      }
       for (size_t i = 0; i < counts.size(); ++i) {
         const auto *count = counts[i].as<IntImmNode>();
         ICHECK(count && count->value > 0 && count->value <= INT32_MAX)
             << "MP31 barrier arrival counts must be positive int32 constants";
-        init.push_back(Evaluate(
-            Call(DataType::Handle(), builtin::ptx_init_barrier_thread_count(),
-                 {it->second + Integer(static_cast<int>(i)), counts[i]})));
+        Array<PrimExpr> args = {it->second + Integer(static_cast<int>(i)),
+                                counts[i]};
+        if (phases.defined()) {
+          const auto *phase = phases.value()[i].as<IntImmNode>();
+          ICHECK(phase && (phase->value == 0 || phase->value == 1))
+              << "MP31 initial barrier phase must be 0 or 1";
+          args.push_back(phases.value()[i]);
+        }
+        init.push_back(
+            Evaluate(Call(DataType::Handle(),
+                          builtin::ptx_init_barrier_thread_count(), args)));
       }
     }
     // Match CUDA LowerSharedBarrier: no TME transaction may observe the

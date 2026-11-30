@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import torch
 
@@ -7,6 +9,127 @@ import tilelang.musa.transform
 import tilelang.testing
 from tilelang import tvm
 from tvm import tirx
+
+
+def _compile_ws_barrier_pipeline(num_stages, guarded, double_barrier, separate_consumers):
+    batches, iterations, rows, cols = 8, 37, 32, 64
+    pass_configs = {tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: False}
+    if double_barrier is not None:
+        pass_configs[tilelang.PassConfigKey.TL_DISABLE_MUSA_DOUBLE_BARRIER] = not double_barrier
+
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((batches, iterations, rows, cols + 8), T.float16),
+        B: T.Tensor((batches, iterations, rows, cols + 8), T.float16),
+        C: T.Tensor((batches, rows, cols), T.float32),
+    ):
+        with T.Kernel(batches, threads=128) as batch:
+            a_shared = T.alloc_shared((rows, cols), T.float16)
+            b_shared = T.alloc_shared((rows, cols), T.float16)
+            a_sum = T.alloc_fragment((rows, cols), T.float32)
+            b_sum = T.alloc_fragment((rows, cols), T.float32)
+            T.clear(a_sum)
+            T.clear(b_sum)
+            for k in T.Pipelined(iterations, num_stages=num_stages):
+                if not guarded or k % 3 != 1:
+                    T.copy(A[batch, k, :, :cols], a_shared)
+                    T.copy(B[batch, k, :, :cols], b_shared)
+                    if separate_consumers:
+                        for i, j in T.Parallel(rows, cols):
+                            a_sum[i, j] += T.cast(a_shared[i, j], T.float32) * (k + 1)
+                        for i, j in T.Parallel(rows, cols):
+                            b_sum[i, j] += T.cast(b_shared[i, j], T.float32) * (iterations - k)
+                    else:
+                        for i, j in T.Parallel(rows, cols):
+                            a_sum[i, j] += T.cast(a_shared[i, j], T.float32) * (k + 1)
+                            b_sum[i, j] += T.cast(b_shared[i, j], T.float32) * (iterations - k)
+            for i, j in T.Parallel(rows, cols):
+                C[batch, i, j] = a_sum[i, j] + b_sum[i, j]
+
+    return tilelang.compile(kernel, target="musa", out_idx=[2], pass_configs=pass_configs)
+
+
+def _ws_barrier_inits(source):
+    return re.findall(r"tl::tme_barrier_init_arrival\(\s*(\d+)\s*,[^\n]*,\s*([01])\s*\);", source)
+
+
+def _check_ws_barrier_pipeline(compiled, guarded):
+    for launch in range(4):
+        generator = torch.Generator().manual_seed(92984 + launch)
+        shape = (8, 37, 32, 72)
+        a = torch.randint(-3, 4, shape, generator=generator).to(torch.float16)
+        b = torch.randint(-3, 4, shape, generator=generator).to(torch.float16)
+        k = torch.arange(37)
+        enabled = (k % 3 != 1) if guarded else torch.ones_like(k, dtype=torch.bool)
+        weights_a = ((k + 1) * enabled).view(1, -1, 1, 1)
+        weights_b = ((37 - k) * enabled).view(1, -1, 1, 1)
+        expected = (a[..., :64].float() * weights_a + b[..., :64].float() * weights_b).sum(dim=1)
+        actual = compiled(a.to("musa"), b.to("musa"))
+        torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("num_stages", [1, 2, 3])
+@pytest.mark.parametrize("guarded", [False, True], ids=["all-iterations", "skipped-iterations"])
+@pytest.mark.parametrize("double_barrier", [None, True], ids=["default", "explicit"])
+@pytest.mark.parametrize("separate_consumers", [False, True], ids=["merged-barriers", "separate-barriers"])
+def test_auto_ws_double_barrier(num_stages, guarded, double_barrier, separate_consumers):
+    compiled = _compile_ws_barrier_pipeline(num_stages, guarded, double_barrier, separate_consumers)
+    source = compiled.get_kernel_source()
+    assert "tl::tme_load" in source
+    assert "tl::tme_barrier_wait(" in source
+    inits = _ws_barrier_inits(source)
+    groups = 2 if separate_consumers else 1
+    assert len({index for index, phase in inits}) >= 4 * groups * num_stages
+    assert sum(phase == "1" for index, phase in inits) == groups * num_stages
+    _check_ws_barrier_pipeline(compiled, guarded)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("separate_consumers", [False, True], ids=["merged-barriers", "separate-barriers"])
+def test_auto_ws_double_barrier_disable_codegen(separate_consumers):
+    # The unsafe MP31 opt-out is compiled but never executed.
+    source = _compile_ws_barrier_pipeline(2, False, False, separate_consumers).get_kernel_source()
+    assert "tl::tme_load" in source
+    assert "tl::tme_barrier_wait(" in source
+    inits = _ws_barrier_inits(source)
+    assert len({index for index, phase in inits}) == (8 if separate_consumers else 4)
+    assert all(phase == "0" for index, phase in inits)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("num_stages", [2, 3])
+@pytest.mark.parametrize("guarded", [False, True], ids=["all-iterations", "skipped-iterations"])
+def test_auto_ws_double_barrier_outer_loop(num_stages, guarded):
+    @T.prim_func
+    def kernel(A: T.Tensor((3, 5, 32, 72), T.float16), C: T.Tensor((3, 32, 64), T.float32)):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared((32, 64), T.float16)
+            total = T.alloc_fragment((32, 64), T.float32)
+            for outer in T.serial(3):
+                T.clear(total)
+                for k in T.Pipelined(5, num_stages=num_stages):
+                    if not guarded or k % 3 != 1:
+                        T.copy(A[outer, k, :, :64], shared)
+                        for i, j in T.Parallel(32, 64):
+                            total[i, j] += T.cast(shared[i, j], T.float32) * (k + 1)
+                T.copy(total, C[outer, :, :])
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1])
+    assert "tl::tme_load" in compiled.get_kernel_source()
+    for launch in range(4):
+        generator = torch.Generator().manual_seed(92984 + launch)
+        a = torch.randint(-3, 4, (3, 5, 32, 72), generator=generator).to(torch.float16)
+        k = torch.arange(5)
+        enabled = (k % 3 != 1) if guarded else torch.ones_like(k, dtype=torch.bool)
+        expected = (a[..., :64].float() * ((k + 1) * enabled).view(1, 5, 1, 1)).sum(dim=1)
+        torch.testing.assert_close(compiled(a.to("musa")).cpu(), expected, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+def test_auto_ws_double_barrier_resource_limit():
+    with pytest.raises(tvm.error.InternalError, match="hardware barrier allocation exceeds"):
+        _compile_ws_barrier_pipeline(16, False, None, False)
 
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)

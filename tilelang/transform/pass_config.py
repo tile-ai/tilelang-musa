@@ -82,6 +82,15 @@ class PassConfigKey(str, Enum):
     TL_DISABLE_WARP_SPECIALIZED = "tl.disable_warp_specialized"
     """Disable warp specialization optimization. Default: False"""
 
+    TL_DISABLE_MUSA_DOUBLE_BARRIER = "tl.disable_musa_double_barrier"
+    """Disable the MP31 automatic warp-specialization barrier workaround.
+
+    MP31 defaults to False: each logical pipeline stage alternates two physical
+    barrier slots while shared buffers retain their logical stage count.
+    Setting True restores one barrier slot per stage and can produce incorrect
+    results on MP31. Manual warp specialization is unchanged.
+    """
+
     TL_ENABLE_AUTO_SCHEDULE = "tl.enable_auto_schedule"
     """Enable Ascend auto scheduling. Default: True."""
 

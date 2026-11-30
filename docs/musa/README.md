@@ -42,6 +42,7 @@ import tilelang.language as T
 | 线程同步与内存顺序 | [synchronization.md](common/synchronization.md) | [synchronization.md](mp31/synchronization.md) |
 | Warp 内通信与位操作 | [warp.md](common/warp.md) | [warp.md](mp31/warp.md) |
 | 布局与调度注解 | [annotations.md](common/annotations.md) | — |
+| 编译选项 | — | [compiler_options.md](mp31/compiler_options.md) |
 | 随机数 | [random.md](common/random.md) | — |
 | 调试输出 | [debug.md](common/debug.md) | — |
 | 卷积展开搬运 | — | [im2col.md](mp31/im2col.md) |

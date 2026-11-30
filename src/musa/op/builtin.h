@@ -26,6 +26,10 @@ static constexpr const char *kTmaDescriptorBaseIsDeviceBound =
 // Minimum MUSA thread blocks per MP for __launch_bounds__ emission.
 static constexpr const char *kMinBlocksPerSM = "tl.min_blocks_per_sm";
 
+// Per-buffer initial phases for MP31 automatic WS barriers.
+static constexpr const char *kMusaBarrierInitPhase =
+    "tl.musa_barrier_init_phase";
+
 } // namespace attr
 
 // PrimFunc attribute set when CUDA TMA operations are generated.
@@ -35,6 +39,8 @@ static constexpr const char *kHasTMA = "tl.has_tma";
 // because they are part of the Python PassContext interface.
 static constexpr const char *kDisableWarpSpecialized =
     "tl.disable_warp_specialized";
+static constexpr const char *kDisableMusaDoubleBarrier =
+    "tl.disable_musa_double_barrier";
 static constexpr const char *kDisableTMALower = "tl.disable_tma_lower";
 static constexpr const char *kPtxasRegisterUsageLevel =
     "tl.ptxas_register_usage_level";

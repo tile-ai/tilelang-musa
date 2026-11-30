@@ -3003,13 +3003,14 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
         barrier_name_ + "[" + std::to_string(barrier_id) + "]";
     this->stream << PrintCpAsyncBarrierAsm(barrier);
   } else if (op->op.same_as(builtin::ptx_init_barrier_thread_count())) {
-    ICHECK_EQ(op->args.size(), 2U);
+    ICHECK(op->args.size() == 2U || op->args.size() == 3U);
     std::string barrier = this->PrintExpr(op->args[0]);
     std::string thread_count = this->PrintExpr(op->args[1]);
+    std::string phase = op->args.size() == 3U ? PrintExpr(op->args[2]) : "0";
     need_mp31_tme_h_ = true;
     this->stream << "if (tl::tl_shuffle_elect<0>()) {\n"
                  << "  tl::tme_barrier_init_arrival(" << barrier << ", (("
-                 << thread_count << " + 31) / 32), 0);\n"
+                 << thread_count << " + 31) / 32), " << phase << ");\n"
                  << "}\n";
   } else if (op->op.same_as(builtin::ptx_arrive_barrier())) {
     ICHECK_EQ(op->args.size(), 1U);
@@ -3032,6 +3033,9 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
   } else if (op->op.same_as(builtin::create_barriers())) {
     ICHECK_EQ(barrier_count_, -1);
     barrier_count_ = Downcast<IntImm>(op->args[0])->value;
+    ICHECK_LE(barrier_count_, 63)
+        << "MP31 hardware barrier allocation exceeds IDs [1, 63]: "
+        << barrier_count_;
     need_mp31_tme_h_ = true;
     this->stream << "tl::tme_barrier_record(" << barrier_count_ << ");\n";
   } else if (op->op.same_as(tl::mbarrier_expect_tx())) {

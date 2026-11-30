@@ -55,6 +55,8 @@ namespace tl {
 using namespace tirx;
 using namespace ffi;
 
+TVM_REGISTER_PASS_CONFIG_OPTION(kDisableMusaDoubleBarrier, Bool);
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -110,9 +112,13 @@ struct PhaseCounter {
     return FloorMod(Load(), IntImm(DataType::Int(32), num_stages));
   }
 
-  PrimExpr ParityExpr(int num_stages) const {
-    PrimExpr stages = IntImm(DataType::Int(32), num_stages);
-    return FloorMod(FloorDiv(Load(), stages), IntImm(DataType::Int(32), 2));
+  PrimExpr BarrierSlotExpr(int barrier_ring_size) const {
+    return FloorMod(Load(), IntImm(DataType::Int(32), barrier_ring_size));
+  }
+
+  PrimExpr BarrierParityExpr(int barrier_ring_size) const {
+    PrimExpr ring_size = IntImm(DataType::Int(32), barrier_ring_size);
+    return FloorMod(FloorDiv(Load(), ring_size), IntImm(DataType::Int(32), 2));
   }
 };
 
@@ -1337,13 +1343,14 @@ static Stmt RewritePreludeTmaProducerStmt(const Stmt &stmt,
 
 class ProducerConsumerWSRewriter : public StmtExprMutator {
 public:
-  static PrimFunc Substitute(PrimFunc f) {
+  static PrimFunc Substitute(PrimFunc f, int bar_per_stage_ratio) {
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
     ICHECK(target.defined())
         << "ProducerConsumerWS: target attribute is required";
 
     ProducerConsumerWSRewriter T;
     T.target_ = target.value();
+    T.bar_per_stage_ratio_ = bar_per_stage_ratio;
     f.CopyOnWrite()->body = T(f->body);
 
     if (T.ws_transformed_) {
@@ -1500,12 +1507,13 @@ private:
     PrimExpr loop_extent = pipeline_loop->extent;
     DataType pipeline_iter_dtype = loop_var.dtype();
     PrimExpr linear_idx = loop_var - tvm::cast(pipeline_iter_dtype, loop_min);
-    PrimExpr stages = make_const(linear_idx.dtype(), num_stages);
-    PrimExpr base_stage_expr =
-        tvm::cast(DataType::Int(32), FloorMod(linear_idx, stages));
+    int barrier_ring_size = num_stages * bar_per_stage_ratio_;
+    PrimExpr ring_size = make_const(linear_idx.dtype(), barrier_ring_size);
+    PrimExpr base_barrier_slot_expr =
+        tvm::cast(DataType::Int(32), FloorMod(linear_idx, ring_size));
     PrimExpr two = make_const(linear_idx.dtype(), 2);
     PrimExpr base_parity_expr = tvm::cast(
-        DataType::Int(32), FloorMod(FloorDiv(linear_idx, stages), two));
+        DataType::Int(32), FloorMod(FloorDiv(linear_idx, ring_size), two));
 
     // When to switch from loop-var-based to counter-based stage/parity:
     //   (a) `loop_body_condition.defined()`: the pipeline body is guarded
@@ -1525,17 +1533,21 @@ private:
         loop_body_condition.defined() || pipeline_under_outer_for;
     Optional<PhaseCounter> producer_phase_counter;
     Optional<PhaseCounter> consumer_phase_counter;
-    PrimExpr p_stage_expr = base_stage_expr;
+    PrimExpr p_barrier_slot_expr = base_barrier_slot_expr;
     PrimExpr p_parity_expr = base_parity_expr;
-    PrimExpr c_stage_expr = base_stage_expr;
+    PrimExpr c_barrier_slot_expr = base_barrier_slot_expr;
     PrimExpr c_parity_expr = base_parity_expr;
     if (needs_phase_counter) {
       producer_phase_counter = PhaseCounter::Create("producer_phase_cnt");
       consumer_phase_counter = PhaseCounter::Create("consumer_phase_cnt");
-      p_stage_expr = producer_phase_counter.value().StageExpr(num_stages);
-      p_parity_expr = producer_phase_counter.value().ParityExpr(num_stages);
-      c_stage_expr = consumer_phase_counter.value().StageExpr(num_stages);
-      c_parity_expr = consumer_phase_counter.value().ParityExpr(num_stages);
+      p_barrier_slot_expr =
+          producer_phase_counter.value().BarrierSlotExpr(barrier_ring_size);
+      p_parity_expr =
+          producer_phase_counter.value().BarrierParityExpr(barrier_ring_size);
+      c_barrier_slot_expr =
+          consumer_phase_counter.value().BarrierSlotExpr(barrier_ring_size);
+      c_parity_expr =
+          consumer_phase_counter.value().BarrierParityExpr(barrier_ring_size);
     }
 
     PrimExpr consumer_extent = thread_iv_->dom->extent;
@@ -1555,12 +1567,12 @@ private:
     }
 
     // --- Barrier allocation ---
-    // Layout: [fwd_0..fwd_{G*S-1}] [bp_0..bp_{G*S-1}]
-    // where G = num_producer_groups (one per TMA copy), S = num_stages.
+    // Layout: [fwd_0..fwd_{G*R-1}] [bp_0..bp_{G*R-1}], where
+    // R = num_stages * bar_per_stage_ratio_. Shared buffers keep num_stages.
     // When SIMT producers are present, all producer types share the same
     // barrier group — the last forward arrive covers everything.
-    int num_fwd = num_producer_groups * num_stages;
-    int num_bp = num_producer_groups * num_stages;
+    int num_fwd = num_producer_groups * barrier_ring_size;
+    int num_bp = num_producer_groups * barrier_ring_size;
 
     buffer_data_to_buffer_ =
         BufferDataToBufferCollector::Collect(orig_block->body);
@@ -1666,8 +1678,8 @@ private:
     }
     if (can_merge_tma_barriers) {
       // Re-compute barrier layout with a single merged group.
-      num_fwd = num_stages;
-      num_bp = num_stages;
+      num_fwd = barrier_ring_size;
+      num_bp = barrier_ring_size;
       total_barriers = num_fwd + num_bp + prelude_tma_plans.size();
       barrier_buf =
           CreateMBarrierBuffer(injected_mbarrier_name_, total_barriers);
@@ -1792,14 +1804,20 @@ private:
     PrimExpr fwd_arrive_count =
         pure_tme ? PrimExpr(Integer(1)) : producer_extent;
     Array<PrimExpr> arrive_counts;
+    Array<PrimExpr> barrier_init_phases;
     for (int i = 0; i < num_fwd; ++i) {
       arrive_counts.push_back(fwd_arrive_count);
+      barrier_init_phases.push_back(Integer(0));
     }
     for (int i = 0; i < num_bp; ++i) {
       arrive_counts.push_back(consumer_extent);
+      int physical_slot = i % barrier_ring_size;
+      barrier_init_phases.push_back(
+          Integer(physical_slot < barrier_ring_size - num_stages ? 1 : 0));
     }
     for (size_t i = 0; i < prelude_tma_plans.size(); ++i) {
       arrive_counts.push_back(IntImm(DataType::Int(32), 1));
+      barrier_init_phases.push_back(Integer(0));
     }
 
     std::vector<Array<Stmt>> prelude_waits_before_consumer(
@@ -1855,10 +1873,14 @@ private:
     for (size_t i = 0; i < flat_stmts.size(); ++i) {
       if (kinds[i] == TileStmtKind::kTmaProducer) {
         int barrier_group = can_merge_tma_barriers ? 0 : tma_idx;
-        int fwd_base = barrier_group * num_stages;
-        int bp_base = num_fwd + barrier_group * num_stages;
-        PrimExpr fwd_id = IntImm(DataType::Int(32), fwd_base) + p_stage_expr;
-        PrimExpr bp_id = IntImm(DataType::Int(32), bp_base) + p_stage_expr;
+        int fwd_base = barrier_group * barrier_ring_size;
+        int bp_base = num_fwd + barrier_group * barrier_ring_size;
+        PrimExpr fwd_id =
+            IntImm(DataType::Int(32), fwd_base) + p_barrier_slot_expr;
+        PrimExpr bp_wait_slot =
+            FloorMod(p_barrier_slot_expr + barrier_ring_size - num_stages,
+                     IntImm(DataType::Int(32), barrier_ring_size));
+        PrimExpr bp_id = IntImm(DataType::Int(32), bp_base) + bp_wait_slot;
 
         // Back-pressure wait (only once when barriers are merged)
         if (!can_merge_tma_barriers || tma_idx == 0) {
@@ -1928,8 +1950,9 @@ private:
       producer_stmts.push_back(Evaluate(
           Call(DataType::Handle(), builtin::ptx_wait_group(), {Integer(0)})));
       for (int g = 0; g < num_producer_groups; ++g) {
-        int fwd_base = g * num_stages;
-        PrimExpr fwd_id = IntImm(DataType::Int(32), fwd_base) + p_stage_expr;
+        int fwd_base = g * barrier_ring_size;
+        PrimExpr fwd_id =
+            IntImm(DataType::Int(32), fwd_base) + p_barrier_slot_expr;
         producer_stmts.push_back(MakeArriveBarrier(barrier_buf, fwd_id));
       }
     }
@@ -1950,8 +1973,9 @@ private:
       }
       for (int g = 0; g < consumer_barrier_groups; ++g) {
         if (wait_insert_pos[g] == static_cast<int>(ci)) {
-          int fwd_base = g * num_stages;
-          PrimExpr fwd_id = IntImm(DataType::Int(32), fwd_base) + c_stage_expr;
+          int fwd_base = g * barrier_ring_size;
+          PrimExpr fwd_id =
+              IntImm(DataType::Int(32), fwd_base) + c_barrier_slot_expr;
           consumer_stmts.push_back(
               MakeParityWait(barrier_buf, fwd_id, c_parity_expr));
         }
@@ -1961,8 +1985,9 @@ private:
       }
       for (int g = 0; g < consumer_barrier_groups; ++g) {
         if (arrive_insert_pos[g] == static_cast<int>(ci + 1)) {
-          int bp_base = num_fwd + g * num_stages;
-          PrimExpr bp_id = IntImm(DataType::Int(32), bp_base) + c_stage_expr;
+          int bp_base = num_fwd + g * barrier_ring_size;
+          PrimExpr bp_id =
+              IntImm(DataType::Int(32), bp_base) + c_barrier_slot_expr;
           consumer_stmts.push_back(MakeArriveBarrier(barrier_buf, bp_id));
           arrive_emitted[g] = true;
         }
@@ -1970,8 +1995,9 @@ private:
     }
     if (consumer_compute_stmts.empty()) {
       for (int g = 0; g < consumer_barrier_groups; ++g) {
-        int fwd_base = g * num_stages;
-        PrimExpr fwd_id = IntImm(DataType::Int(32), fwd_base) + c_stage_expr;
+        int fwd_base = g * barrier_ring_size;
+        PrimExpr fwd_id =
+            IntImm(DataType::Int(32), fwd_base) + c_barrier_slot_expr;
         consumer_stmts.push_back(
             MakeParityWait(barrier_buf, fwd_id, c_parity_expr));
       }
@@ -1980,8 +2006,9 @@ private:
       if (!arrive_emitted[g] &&
           arrive_insert_pos[g] ==
               static_cast<int>(consumer_compute_stmts.size())) {
-        int bp_base = num_fwd + g * num_stages;
-        PrimExpr bp_id = IntImm(DataType::Int(32), bp_base) + c_stage_expr;
+        int bp_base = num_fwd + g * barrier_ring_size;
+        PrimExpr bp_id =
+            IntImm(DataType::Int(32), bp_base) + c_barrier_slot_expr;
         consumer_stmts.push_back(MakeArriveBarrier(barrier_buf, bp_id));
       }
     }
@@ -2247,6 +2274,15 @@ private:
       }
     }
     ann.Set("barrier_init", barrier_init_map);
+    if (bar_per_stage_ratio_ > 1) {
+      Map<Var, Array<PrimExpr>> phase_map;
+      if (ann.count(attr::kMusaBarrierInitPhase)) {
+        phase_map = Downcast<Map<Var, Array<PrimExpr>>>(
+            ann.Get(attr::kMusaBarrierInitPhase).value());
+      }
+      phase_map.Set(barrier_buf->data, barrier_init_phases);
+      ann.Set(attr::kMusaBarrierInitPhase, phase_map);
+    }
     block_ptr->annotations = std::move(ann);
 
     // Update thread extent at the tiled WS level so LayoutInference sees
@@ -2758,6 +2794,7 @@ private:
 
   // State
   Target target_;
+  int bar_per_stage_ratio_{1};
   IterVar thread_iv_;
   Optional<PrimExpr> num_threads_; // total (consumer + producer)
   bool ws_transformed_{false};
@@ -2927,6 +2964,11 @@ tvm::transform::Pass ProducerConsumerWarpSpecialized() {
     if (!target.defined() || !TargetIsMP31(target.value())) {
       return f;
     }
+    // SW-92984: MP31 can wake warps waiting on a newer phase of the same
+    // barrier ID. Alternate physical slots while retaining logical buffers.
+    const bool disable_double_barrier =
+        ctx->GetConfig(kDisableMusaDoubleBarrier, Optional<Bool>())
+            .value_or(Bool(false));
     // Only apply MVB + WS if the function is a tiled WS candidate.
     if (!TiledWSCandidate::Check(f->body, target.value())) {
       DLOG(WARNING) << "[WS] skipped: no TMA copies in pipeline loop";
@@ -2938,7 +2980,8 @@ tvm::transform::Pass ProducerConsumerWarpSpecialized() {
     // (e.g. non-tile-op consumers in the loop body).
     PrimFunc original_f = f;
     f = ApplyMultiVersionBufferRewriter(std::move(f));
-    PrimFunc result = ProducerConsumerWSRewriter::Substitute(std::move(f));
+    PrimFunc result = ProducerConsumerWSRewriter::Substitute(
+        std::move(f), disable_double_barrier ? 1 : 2);
     if (!result->HasNonzeroAttr(kTiledWSApplied)) {
       DLOG(WARNING) << "[WS] rewriter did not fire, falling back";
       // The TMA kernel needs warp specialization for correct pipelined
