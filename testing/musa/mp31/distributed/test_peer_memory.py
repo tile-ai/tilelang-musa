@@ -155,6 +155,7 @@ def test_peer_packed_eight_contribution_reduction(dtype, threads):
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)
 def test_peer_frontend_validation():
+    assert tirx.op.Op.get("tl.musa.multirank_sync").num_inputs == 4
     global_buffer = tirx.decl_buffer((32,), "float32")
     shared_buffer = tirx.decl_buffer((128,), "float32", scope="shared")
     packed = tirx.Broadcast(tirx.IntImm("uint32", 0), 4)
