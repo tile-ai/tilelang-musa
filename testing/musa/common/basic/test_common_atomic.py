@@ -5,6 +5,8 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
+from tvm import tirx
+from tvm.tirx import op
 
 _NUM_THREADS = 128
 
@@ -220,3 +222,53 @@ def test_shared_atomic_automatic_synchronization():
     assert source.count("__syncthreads();") == 2
     assert source.index("__syncthreads();") < source.index("tl::AtomicAdd(") < source.rindex("__syncthreads();")
     torch.testing.assert_close(kernel().cpu(), torch.ones((1024,), dtype=torch.int32), atol=0, rtol=0)
+
+
+def _lookback_atomic_load_program(num_tiles, threads=32):
+    @T.prim_func
+    def kernel(status: T.Tensor((num_tiles,), T.int32), out: T.Tensor((1,), T.int32)):
+        with T.Kernel(num_tiles, threads=threads) as tile:
+            look = T.alloc_var(T.int32)
+            state = T.alloc_var(T.int32)
+            done = T.alloc_var(T.bool)
+            tx = T.get_thread_binding()
+            if tx == 0:
+                look = tile - 1
+                done = look < 0
+                state = 0
+                while not done:
+                    state = T.atomic_load(status[look], memory_order="acquire")
+                    if state != 0:
+                        done = True
+                    else:
+                        look -= 1
+                        done = look < 0
+                if tile == num_tiles - 1:
+                    out[0] = state
+
+    return kernel
+
+def _has_op_call(func, op_name):
+    found = False
+    target_op = op.Op.get(op_name)
+
+    def _visit(node):
+        nonlocal found
+        if isinstance(node, tirx.Call) and node.op.same_as(target_op):
+            found = True
+
+    tirx.stmt_functor.post_order_visit(func.body, _visit)
+    return found
+
+def _assert_access_ptr_lowered(mod):
+    assert _has_op_call(mod["main"], "tirx.tvm_access_ptr")
+    assert not _has_op_call(mod["main"], "tl.access_ptr")
+
+@tilelang.testing.requires_musa
+def test_atomic_lookback_pointer_lowering():
+    func = _lookback_atomic_load_program(4).with_attr("global_symbol", "main")
+    mod = tvm.IRModule.from_expr(func)
+
+    lowered = tilelang.transform.LowerAccessPtr()(mod)
+
+    _assert_access_ptr_lowered(lowered)
