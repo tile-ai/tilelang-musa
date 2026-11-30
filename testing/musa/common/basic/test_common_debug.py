@@ -1242,3 +1242,133 @@ class TestPassDiffOutput:
     def test_custom_output_dir(self, monkeypatch):
         monkeypatch.setenv("TILELANG_PASS_DIFF_OUTPUT", "my/custom/dir")
         assert str(env.TILELANG_PASS_DIFF_OUTPUT) == "my/custom/dir"
+
+
+@pytest.fixture
+def _capture_jit_phase_logs():
+    import tilelang  # noqa: F401
+
+    tilelang_logger = logging.getLogger("tilelang")
+    old_propagate = tilelang_logger.propagate
+    tilelang_logger.propagate = True
+    try:
+        yield
+    finally:
+        tilelang_logger.propagate = old_propagate
+
+
+class _ScriptableFunc:
+    attrs = {"global_symbol": "cache_diag_kernel"}
+
+    def script(self, show_meta=True):
+        return "cache_diag_kernel"
+
+
+@tilelang.testing.requires_musa
+def test_jit_phase_logs_start_done_and_context(caplog, _capture_jit_phase_logs):
+    from tilelang.jit.diagnostics import jit_phase
+
+    caplog.set_level(logging.INFO, logger="tilelang.jit.diagnostics")
+
+    with jit_phase("unit.phase", enabled=True, kernel="kernel_a", target="musa"):
+        pass
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("TileLang JIT phase start: unit.phase" in message for message in messages)
+    assert any("TileLang JIT phase done: unit.phase" in message for message in messages)
+    assert any("kernel_a" in message and "musa" in message for message in messages)
+
+
+@tilelang.testing.requires_musa
+def test_jit_phase_logs_failure_and_preserves_exception(caplog, _capture_jit_phase_logs):
+    from tilelang.jit.diagnostics import jit_phase
+
+    caplog.set_level(logging.INFO, logger="tilelang.jit.diagnostics")
+
+    with pytest.raises(ValueError, match="boom"), jit_phase("unit.failure", enabled=True, backend="tvm_ffi"):
+        raise ValueError("boom")
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("TileLang JIT phase failed: unit.failure" in message for message in messages)
+    assert any("backend='tvm_ffi'" in message or '"backend": "tvm_ffi"' in message for message in messages)
+
+
+@tilelang.testing.requires_musa
+def test_jit_phase_is_silent_when_disabled(caplog, _capture_jit_phase_logs):
+    from tilelang.jit.diagnostics import jit_phase
+
+    caplog.set_level(logging.INFO, logger="tilelang.jit.diagnostics")
+
+    with jit_phase("unit.silent", enabled=False):
+        pass
+
+    assert not caplog.records
+
+
+@tilelang.testing.requires_musa
+def test_compile_timeout_env_parser_accepts_empty_zero_and_positive(monkeypatch):
+    from tilelang.env import env
+
+    _get_compile_timeout_seconds = env.get_compile_timeout_seconds
+
+    monkeypatch.delenv("TILELANG_COMPILE_TIMEOUT_SECONDS", raising=False)
+    assert _get_compile_timeout_seconds() is None
+
+    monkeypatch.setenv("TILELANG_COMPILE_TIMEOUT_SECONDS", "0")
+    assert _get_compile_timeout_seconds() is None
+
+    monkeypatch.setenv("TILELANG_COMPILE_TIMEOUT_SECONDS", "1.5")
+    assert _get_compile_timeout_seconds() == 1.5
+
+    monkeypatch.setenv("TILELANG_COMPILE_TIMEOUT_SECONDS", "bad")
+    with pytest.raises(ValueError, match="TILELANG_COMPILE_TIMEOUT_SECONDS"):
+        _get_compile_timeout_seconds()
+
+    monkeypatch.setenv("TILELANG_COMPILE_TIMEOUT_SECONDS", "nan")
+    with pytest.raises(ValueError, match="TILELANG_COMPILE_TIMEOUT_SECONDS"):
+        _get_compile_timeout_seconds()
+
+    monkeypatch.setenv("TILELANG_COMPILE_TIMEOUT_SECONDS", "inf")
+    with pytest.raises(ValueError, match="TILELANG_COMPILE_TIMEOUT_SECONDS"):
+        _get_compile_timeout_seconds()
+
+
+@tilelang.testing.requires_musa
+def test_kernel_cache_miss_compile_logs_context(monkeypatch, tmp_path, caplog, _capture_jit_phase_logs):
+    import tilelang.cache.kernel_cache as kernel_cache_mod
+    from tilelang.cache.kernel_cache import KernelCache
+    from tilelang.env import env
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    monkeypatch.setattr(env, "TILELANG_CACHE_DIR", str(cache_dir))
+    monkeypatch.setenv("TILELANG_JIT_DIAGNOSTICS", "1")
+
+    class _FakeKernel:
+        params = []
+        kernel_source = "// device"
+
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("compile failed")
+
+    monkeypatch.setattr(kernel_cache_mod, "JITKernel", _FakeKernel)
+
+    caplog.set_level(logging.INFO, logger="tilelang.jit.diagnostics")
+    cache = KernelCache()
+
+    with pytest.raises(RuntimeError, match="compile failed"):
+        cache.cached(
+            _ScriptableFunc(),
+            out_idx=[],
+            target={"kind": "musa"},
+            target_host=None,
+            execution_backend="tvm_ffi",
+            verbose=False,
+            pass_configs=None,
+            compile_flags=None,
+        )
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("TileLang JIT phase start: cache.compile" in message for message in messages)
+    assert any("TileLang JIT phase failed: cache.compile" in message for message in messages)
+    assert any("cache_diag_kernel" in message and "musa" in message for message in messages)
