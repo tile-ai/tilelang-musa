@@ -100,6 +100,9 @@ protected:
                        std::ostream &os) final; // NOLINT(*)
 
 private:
+  // User declarations follow the headers required by the generated module.
+  std::string imported_source_;
+
   void RecordAllReduceHeaders(const ffi::String &global_symbol);
 
   // Exact shared-base requirements recorded by MUSA lowering, per function.

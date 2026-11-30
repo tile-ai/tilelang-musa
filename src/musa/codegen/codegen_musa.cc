@@ -843,6 +843,7 @@ std::string CodeGenMUSA::Finish() {
   decl_stream << "using uchar = unsigned char;\n";
   decl_stream << "using ushort = unsigned short;\n";
 
+  decl_stream << imported_source_;
   return CodeGenC::Finish();
 }
 
@@ -3684,6 +3685,14 @@ void CodeGenMUSA::VisitExpr_(const CallNode *op, std::ostream &os) {
 }
 
 void CodeGenMUSA::VisitStmt_(const AttrStmtNode *op) {
+  if (op->attr_key == tirx::attr::pragma_import_c) {
+    const auto *source = op->value.as<StringImmNode>();
+    ICHECK(source != nullptr) << "pragma_import_c expects a string-valued source";
+    // Separate raw source from following declarations, including line splices.
+    imported_source_ += source->value + "\n\n";
+    PrintStmt(op->body);
+    return;
+  }
   if (op->attr_key == tl::attr::kLexicalAllocScope) {
     PrintIndent();
     stream << "{\n";

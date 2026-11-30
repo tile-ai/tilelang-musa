@@ -13,6 +13,7 @@ __all__ = ["Kernel"]
 def Kernel(
     *blocks: int | tirx.PrimExpr,
     threads: int | list[int] | tuple[int, ...] | None = None,
+    prelude: str | None = None,
 ) -> KernelLaunchFrame:
     """Construct a MUSA kernel launch frame.
 
@@ -23,5 +24,7 @@ def Kernel(
     threads : int | list[int] | tuple[int, ...], optional
         Threads per block as a count or up to three per-dimension extents.
         The MUSA pipeline supplies its default when omitted.
+    prelude : str, optional
+        MUSA C source emitted after backend headers and before generated kernels.
     """
-    return launch_kernel(blocks, threads=threads)
+    return launch_kernel(blocks, threads=threads, prelude=prelude)

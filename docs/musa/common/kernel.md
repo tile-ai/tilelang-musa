@@ -5,21 +5,40 @@
 ## `T.Kernel`
 
 ```Python
-T.Kernel(*blocks: int | PrimExpr, threads: int | list[int] | tuple[int, ...] | None = None) -> KernelLaunchFrame
+T.Kernel(*blocks: int | PrimExpr, threads: int | list[int] | tuple[int, ...] | None = None, prelude: str | None = None) -> KernelLaunchFrame
 ```
 
 * 功能：声明一次内核的网格和线程块；作为 with 上下文使用。
 * 参数：
 	* `blocks`：1～3 个网格维度，单位为 block；with 返回对应的 block 索引。
 	* `threads`：每个 block 的线程数，或最多三维的线程形状；省略时由编译器选择。
+	* `prelude`：可选的 MUSA C 源码字符串，在头文件之后、生成的内核之前插入，可定义宏、类型和设备辅助函数。
 * 返回值：内核作用域对象；进入作用域得到 block 索引。
-* 使用注意：网格维度与 block 内线程维度是两套坐标；threads 的乘积须满足设备资源限制。block 间没有隐式会合，不能依赖 block 的启动或执行次序。
+* 使用注意：网格维度与 block 内线程维度是两套坐标；threads 的乘积须满足设备资源限制。block 间没有隐式会合，不能依赖 block 的启动或执行次序。`prelude` 中的设备函数可通过 `T.call_extern` 调用；源码须能由 MUSA 编译器编译，声明在同一生成模块内可见，应避免重名定义。
 * 使用示例：
 	```Python
-	with T.Kernel(T.ceildiv(N, 128), threads=128) as bx:
-	    tx = T.get_thread_binding()
-	    if bx * 128 + tx < N:
-	        B[bx * 128 + tx] = A[bx * 128 + tx]
+	import torch
+	import tilelang
+	import tilelang.language as T
+
+	prelude = """
+	__device__ float custom_scale(float x) {
+	    return x * 3.0f;
+	}
+	"""
+
+	@T.prim_func
+	def scale(A: T.Tensor((513,), "float32"), B: T.Tensor((513,), "float32")):
+	    with T.Kernel(T.ceildiv(513, 128), threads=128, prelude=prelude) as bx:
+	        for i in T.Parallel(128):
+	            index = bx * 128 + i
+	            if index < 513:
+	                B[index] = T.call_extern("float32", "custom_scale", A[index])
+
+	kernel = tilelang.compile(scale, target="musa", out_idx=-1)
+	values = torch.arange(513, dtype=torch.float32, device="musa")
+	result = kernel(values)
+	torch.testing.assert_close(result, values * 3, rtol=0, atol=0)
 	```
 
 ## `T.get_thread_binding`

@@ -1516,3 +1516,31 @@ def test_annotate_min_blocks_per_sm_launch_bounds():
 
     kernel = tilelang.compile(main, out_idx=[2], target="musa")
     assert "__launch_bounds__(128, 2)" in kernel.get_kernel_source()
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("execution_backend", ["tvm_ffi", "cython"])
+@pytest.mark.parametrize("kind", ["device_function", "macro"])
+def test_kernel_prelude_source_and_runtime(execution_backend, kind):
+    # Deliberately omit the final newline; float2 requires the MUSA headers.
+    prelude = (
+        "__device__ float prelude_scale(float x) { float2 values = {x, 3.0f}; return values.x * values.y; }"
+        if kind == "device_function"
+        else "#define prelude_scale(x) ((x) * 3.0f)"
+    )
+
+    @T.prim_func
+    def main(A: T.Tensor((513,), T.float32), B: T.Tensor((513,), T.float32)):
+        with T.Kernel(T.ceildiv(513, 128), threads=128, prelude=prelude) as bx:
+            for i in T.Parallel(128):
+                index = bx * 128 + i
+                if index < 513:
+                    B[index] = T.call_extern("float32", "prelude_scale", A[index])
+
+    kernel = tilelang.compile(main, target="musa", out_idx=-1, execution_backend=execution_backend)
+    source = kernel.get_kernel_source()
+    assert prelude + "\n\n" in source
+    assert source.index("#include <tl_templates/musa/common/intrin.h>") < source.index(prelude)
+    assert source.index(prelude) < source.index("__global__")
+    values = torch.arange(513, dtype=torch.float32, device="musa") / 4 - 64
+    torch.testing.assert_close(kernel(values), values * 3, rtol=0, atol=0)
