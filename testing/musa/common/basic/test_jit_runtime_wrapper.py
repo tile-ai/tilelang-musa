@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from contextlib import nullcontext
 import threading
 import os
@@ -1079,3 +1080,233 @@ def test_pruned_host_descriptor_metadata_is_preserved():
     assert [param.name for param in mod["host"].params] == ["grid", "size", "descriptor"]
     tvm.ir.assert_structural_equal(mod["host"].attrs["tma_descriptor_args"], host.attrs["tma_descriptor_args"])
     tvm.ir.assert_structural_equal(mod["host"].body.value, tirx.call_packed("kernel", size, grid))
+
+
+
+@tilelang.jit
+def _lazy_kernel_factory(hidden: int, token_stride: int, sf_only: bool = False, cast_only: bool = False):
+    @T.prim_func
+    def kernel():
+        T.evaluate(0)
+
+    return kernel
+
+
+@tilelang.testing.requires_musa
+def test_lazy_jit_cache_key_canonicalizes_defaults_and_call_forms():
+    positional_defaults_key, _ = _lazy_kernel_factory.func.parse_args(512, 512)
+    positional_explicit_key, _ = _lazy_kernel_factory.func.parse_args(512, 512, False, False)
+    kwargs_key, _ = _lazy_kernel_factory.func.parse_args(
+        hidden=512,
+        token_stride=512,
+        sf_only=False,
+        cast_only=False,
+    )
+    reordered_kwargs_key, _ = _lazy_kernel_factory.func.parse_args(
+        cast_only=False,
+        sf_only=False,
+        token_stride=512,
+        hidden=512,
+    )
+
+    expected = ((512, 512, False, False), None)
+    assert positional_defaults_key == expected
+    assert positional_explicit_key == expected
+    assert kwargs_key == expected
+    assert reordered_kwargs_key == expected
+
+
+@tilelang.testing.requires_musa
+def test_lazy_jit_call_form_cache_skips_rebinding(monkeypatch):
+    sentinel_kernel = object()
+    canonical_key, _ = _lazy_kernel_factory.func.parse_args(
+        hidden=512,
+        token_stride=512,
+    )
+    _lazy_kernel_factory.mode = "lazy"
+    _lazy_kernel_factory.func.set_mode("lazy")
+    _lazy_kernel_factory._kernel_cache[canonical_key] = sentinel_kernel
+    _lazy_kernel_factory._call_form_cache.clear()
+
+    assert _lazy_kernel_factory(hidden=512, token_stride=512) is sentinel_kernel
+
+    def fail_parse_args(*args, **kwargs):
+        raise AssertionError("call-form cache hit should skip parse_args")
+
+    monkeypatch.setattr(_lazy_kernel_factory.func, "parse_args", fail_parse_args)
+    assert _lazy_kernel_factory(hidden=512, token_stride=512) is sentinel_kernel
+
+
+@tilelang.testing.requires_musa
+def test_lazy_jit_call_form_cache_requires_hashable_arguments():
+    _lazy_kernel_factory.mode = "lazy"
+    _lazy_kernel_factory.func.set_mode("lazy")
+    _lazy_kernel_factory._call_form_cache.clear()
+
+    with pytest.raises(TypeError, match="unhashable"):
+        _lazy_kernel_factory(hidden=512, token_stride=512, opts=[1, 2])
+
+
+@tilelang.testing.requires_musa
+def test_jit_argument_binding_reports_python_call_errors():
+    with pytest.raises(TypeError, match="multiple values"):
+        _lazy_kernel_factory.func.parse_args(512, hidden=512, token_stride=512)
+
+    with pytest.raises(TypeError, match="missing a required argument"):
+        _lazy_kernel_factory.func.parse_args(hidden=512)
+
+    extra_const_key, _ = _lazy_kernel_factory.func.parse_args(
+        hidden=512,
+        token_stride=512,
+        M=1024,
+    )
+    assert extra_const_key == ((512, 512, False, False, (("M", 1024),)), None)
+
+
+@tilelang.jit
+def _lazy_var_keyword_factory(M: int, **kwargs):
+    @T.prim_func
+    def kernel():
+        T.evaluate(0)
+
+    return kernel
+
+
+@tilelang.testing.requires_musa
+def test_lazy_jit_var_keyword_kwargs_are_flattened_and_hashable():
+    key, kernel_args = _lazy_var_keyword_factory.func.parse_args(
+        128,
+        N=64,
+        opts=(1, 2),
+    )
+    hash(key)
+    assert kernel_args == {}
+
+    p1_key, tensor_args, compile_kwargs = _lazy_var_keyword_factory.func._parse_phase1_key(
+        128,
+        N=64,
+        opts=(1, 2),
+    )
+    hash(p1_key)
+    assert tensor_args == {}
+    assert compile_kwargs == {"M": 128, "N": 64, "opts": (1, 2)}
+    assert "kwargs" not in compile_kwargs
+
+
+@dataclass
+class _UnhashableConfig:
+    axis: int
+
+
+_UNHASHABLE_VALUES = [
+    pytest.param({"value": 1}, id="dict"),
+    pytest.param([1, 2], id="list"),
+    pytest.param({1, 2}, id="set"),
+    pytest.param(({"value": 1},), id="nested-tuple"),
+    pytest.param(_UnhashableConfig(axis=0), id="dataclass"),
+]
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("default", _UNHASHABLE_VALUES)
+@pytest.mark.parametrize("keyword_only", [False, True])
+def test_jit_rejects_unhashable_defaults(default, keyword_only):
+    if keyword_only:
+
+        def make_kernel(*, options=default):
+            @T.prim_func
+            def kernel():
+                T.evaluate(0)
+
+            return kernel
+
+    else:
+
+        def make_kernel(options=default):
+            @T.prim_func
+            def kernel():
+                T.evaluate(0)
+
+            return kernel
+
+    with pytest.raises(TypeError, match="Default value for JIT compile-time parameter 'options' must be hashable"):
+        tilelang.jit(make_kernel)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("value", _UNHASHABLE_VALUES)
+@pytest.mark.parametrize("call_form", ["positional", "keyword", "tuning", "parse_args", "get_tir"])
+def test_lazy_jit_rejects_unhashable_arguments(value, call_form):
+    @tilelang.jit
+    def make_kernel(options=None):
+        raise AssertionError("unhashable arguments must be rejected before calling the factory")
+
+    with pytest.raises(TypeError, match="JIT compile-time arguments must be hashable"):
+        if call_form == "positional":
+            make_kernel(value)
+        elif call_form == "keyword":
+            make_kernel(options=value)
+        elif call_form == "tuning":
+            make_kernel(__tune_params={"options": value})
+        elif call_form == "parse_args":
+            make_kernel.func.parse_args(value)
+        else:
+            make_kernel.get_tir(value)
+
+
+@tilelang.testing.requires_musa
+def test_lazy_jit_rejects_unhashable_varargs_and_kwargs():
+    @tilelang.jit
+    def make_kernel(*options):
+        @T.prim_func
+        def kernel():
+            T.evaluate(0)
+
+        return kernel
+
+    for parse in (make_kernel.func.parse_args, make_kernel.func._parse_phase1_key):
+        with pytest.raises(TypeError, match="JIT compile-time arguments must be hashable"):
+            parse([1, 2])
+
+    for parse in (_lazy_var_keyword_factory.func.parse_args, _lazy_var_keyword_factory.func._parse_phase1_key):
+        with pytest.raises(TypeError, match="JIT compile-time arguments must be hashable"):
+            parse(128, opts={"axis": [1, 2]})
+
+
+@tilelang.testing.requires_musa
+def test_eager_jit_phase1_key_excludes_tensor_args_and_applies_defaults():
+    a = torch.empty(8, 8)
+    b = torch.empty(8, 8)
+
+    p1_key, tensor_args, compile_kwargs = _eager_binding_copy.func._parse_phase1_key(a, b)
+
+    assert p1_key == (64, T.float32)
+    assert tensor_args == {"A": a, "B": b}
+    assert compile_kwargs == {"block": 64, "dtype": T.float32}
+
+
+@tilelang.jit
+def _copy_kernel_with_var_keywords(A, B, block: int = 64, **metadata):
+    M, N = T.const("M N")
+    A: T.Tensor[[M, N], T.float32]
+    B: T.Tensor[[M, N], T.float32]
+
+    with T.Kernel(T.ceildiv(M, block), T.ceildiv(N, block), threads=128) as (pid_m, pid_n):
+        T.copy(A[pid_m * block, pid_n * block], B[pid_m * block, pid_n * block])
+
+
+@tilelang.testing.requires_musa
+def test_eager_jit_var_keyword_compile_kwargs_are_flattened():
+    a = torch.empty(8, 8)
+    b = torch.empty(8, 8)
+
+    p1_key, tensor_args, compile_kwargs = _copy_kernel_with_var_keywords.func._parse_phase1_key(
+        a,
+        b,
+        opts=(1, 2),
+    )
+
+    hash(p1_key)
+    assert tensor_args == {"A": a, "B": b}
+    assert compile_kwargs == {"block": 64, "opts": (1, 2)}
+    assert "metadata" not in compile_kwargs
