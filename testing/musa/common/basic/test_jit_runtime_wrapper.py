@@ -1398,3 +1398,56 @@ def test_git_checkout_uses_version_label_by_default(tmp_path: Path, monkeypatch:
 
     assert provider.dynamic_metadata("version") == f"1.2.3+git{commit[:8]}"
     assert (tmp_path / ".git_commit.txt").read_text(encoding="utf-8") == commit
+
+
+@tilelang.testing.requires_musa
+def test_jit_construction_does_not_retain_unrelated_tensors():
+    import gc
+    import weakref
+
+    @tilelang.jit(target="musa", pass_configs={"tl.disable_warp_specialized": True})
+    def build():
+        @T.prim_func
+        def kernel(a: T.Tensor((1,), T.float32)):
+            with T.Kernel(1):
+                a[0] = 1
+        return kernel
+
+    value = torch.randn(1, 1024)
+    reference = weakref.ref(value)
+    compiled = build()
+    assert compiled is not None
+    del value
+    torch.musa.empty_cache()
+    gc.collect()
+    torch.musa.empty_cache()
+    assert reference() is None
+
+
+@tilelang.testing.requires_musa
+def test_ffi_exception_does_not_create_reference_cycle():
+    import gc
+    import weakref
+    import tvm_ffi
+
+    class Probe:
+        pass
+
+    def trigger_error():
+        try:
+            tvm_ffi.Map({})["missing"]
+        except KeyError:
+            pass
+
+    def probe_lifetime():
+        value = Probe()
+        trigger_error()
+        return weakref.ref(value)
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        assert probe_lifetime()() is None
+    finally:
+        if enabled:
+            gc.enable()
