@@ -1023,6 +1023,12 @@ def test_cute_real_bank_swizzles(maker, b_bits):
     buf = tirx.decl_buffer((8, 8 * (1 << b_bits)), "float16", name="A", scope="shared")
     mode = cute.ComposedLayout.from_tilelang(maker(buf), buf)
     assert mode is not None and _swizzle(mode) == (b_bits, 4, 3)
+    # Adding batch/stage axes must preserve the same inner bank mapping.
+    base_buffer = tirx.decl_buffer((8, 64), "float16", scope="shared")
+    base_layout = maker(base_buffer)
+    for leading in ((2,), (3, 2)):
+        buffer = tirx.decl_buffer((*leading, 8, 64), "float16", scope="shared")
+        assert maker(buffer).is_equal(base_layout.expand(list(leading)))
 
 
 @tilelang.testing.requires_musa
