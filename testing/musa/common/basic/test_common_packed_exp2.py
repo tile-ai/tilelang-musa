@@ -247,3 +247,28 @@ def test_packed_exp2_unused_result_eliminated():
 
     source = _lower(kernel)
     assert "tl::vec_exp2_f" not in source
+
+
+
+def _mixed_api_var(dtype):
+    return tirx.Var("value", dtype)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("x,dst", [("float16", "bfloat16"), ("float32x8", "float16"), ("float32x4", "float16x2"), ("float32", "float32")])
+def test_explicit_invalid_exp2_rejected(x, dst):
+    with pytest.raises(ValueError):
+        T.mixed_exp2(_mixed_api_var(x), dst)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("n", [1, 2, 4])
+@pytest.mark.parametrize("dst", ["float16", "bfloat16"])
+def test_explicit_mixed_exp2_preserves_standard_exp2(n, dst):
+    x = _mixed_api_var("float32" if n == 1 else f"float32x{n}")
+    standard = T.exp2(x)
+    mixed = T.mixed_exp2(x, dst)
+    assert standard.op.name == "tirx.exp2"
+    assert standard.dtype == x.dtype
+    assert mixed.op.name == "tl.musa.mixed_exp2"
+    assert str(mixed.dtype) == (dst if n == 1 else f"{dst}x{n}")

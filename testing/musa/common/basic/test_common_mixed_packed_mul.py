@@ -1,3 +1,5 @@
+import itertools
+
 import pytest
 
 import tilelang
@@ -148,3 +150,56 @@ def test_mixed_packed_mul_does_not_rewrite_ordinary_expression():
             out[idx] = T.Cast("bfloat16x4", T.Cast("float32x4", a[idx]) * b[idx])
 
     assert "tl::mul_half_float_to_bfloat16_x4<" not in _lower(kernel)
+
+
+
+def _mixed_api_var(dtype):
+    return tirx.Var("value", dtype)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "dst,a,b", itertools.product(("float16", "bfloat16"), ("float16", "bfloat16", "float32"), ("float16", "bfloat16", "float32"))
+)
+@pytest.mark.parametrize("n,scalar_side", [(1, None), (2, None), (4, None), (4, "left"), (4, "right")])
+def test_explicit_mixed_mul_types_and_broadcast(dst, a, b, n, scalar_side):
+    def dtype(base, scalar):
+        return base if n == 1 or scalar else f"{base}x{n}"
+
+    call = T.mixed_mul(_mixed_api_var(dtype(a, scalar_side == "left")), _mixed_api_var(dtype(b, scalar_side == "right")), dst)
+    assert str(call.dtype) == dtype(dst, False)
+    assert call.op.name == "tl.musa.mixed_mul"
+    if n > 1 and scalar_side == "right":
+        assert isinstance(call.args[1], tirx.Broadcast)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "x,y,dst",
+    [
+        ("int32", "float32", "float16"),
+        ("float64", "float32", "float16"),
+        ("float16x8", "float32x8", "bfloat16"),
+        ("float16x2", "float32x4", "bfloat16"),
+        ("float16x4", "float32x4", "float32"),
+        ("float16x4", "float32x4", "bfloat16x2"),
+    ],
+)
+def test_explicit_invalid_mul_rejected(x, y, dst):
+    with pytest.raises(ValueError):
+        T.mixed_mul(_mixed_api_var(x), _mixed_api_var(y), dst)
+
+
+@tilelang.testing.requires_musa
+def test_explicit_buffer_regions():
+    a = tirx.decl_buffer((2, 8), "float16")
+    b = tirx.decl_buffer((8,), "float32")
+    from tvm.ir import Range
+
+    x = tirx.BufferRegion(a, [Range.from_min_extent(1, 1), Range.from_min_extent(2, 4)])
+    y = tirx.BufferRegion(b, [Range.from_min_extent(2, 4)])
+    call = T.mixed_mul(x, y, "bfloat16")
+    assert str(call.dtype) == "bfloat16x4"
+    bad = tirx.BufferRegion(a, [Range.from_min_extent(0, 2), Range.from_min_extent(0, 2)])
+    with pytest.raises(ValueError, match="innermost"):
+        T.mixed_mul(bad, y, "bfloat16")
