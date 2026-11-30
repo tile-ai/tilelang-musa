@@ -680,3 +680,45 @@ def test_register_max_leaf_permutation():
     local = data.reshape(32, 2, 32).max(dim=2).values.reshape(8, 4, 2).max(dim=1).values
     expected = local[:, None, :].expand(-1, 4, -1).reshape(32, 2)
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["float32", "uint32"])
+def test_fragment_copy_preserves_storage_bits(dtype):
+    @T.prim_func
+    def kernel(A: T.Tensor((128,), dtype), B: T.Tensor((128,), dtype)):
+        with T.Kernel(1, threads=128):
+            fragment = T.alloc_fragment((128,), dtype)
+            T.copy(A, fragment)
+            T.copy(fragment, B)
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[1])
+    if dtype == "float32":
+        expected = (torch.arange(128, dtype=torch.float32) - 64) * 0.25
+    else:
+        expected = torch.tensor(
+            [0, 1, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x12345678, 0x80000001, 0xABCDEF01] * 16, dtype=torch.uint32
+        )
+    actual = compiled(expected.to("musa")).cpu()
+    torch.testing.assert_close(actual.view(torch.uint8), expected.view(torch.uint8), rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["float32", "uint32"])
+def test_cuda_register_fence_is_unavailable_in_musa_frontend(dtype, monkeypatch):
+    from tilelang.musa import compiler
+
+    def unexpected_compile(*args, **kwargs):
+        pytest.fail("A CUDA-only frontend call must not reach MCC")
+
+    monkeypatch.setattr(compiler, "run_compiler", unexpected_compile)
+    with pytest.raises(AttributeError, match="warpgroup_fence_operand"):
+
+        @T.prim_func
+        def kernel(A: T.Tensor((128,), dtype), B: T.Tensor((128,), dtype)):
+            with T.Kernel(1, threads=128):
+                fragment = T.alloc_fragment((128,), dtype)
+                T.copy(A, fragment)
+                T.warpgroup_fence_operand(fragment, num_regs=1)
+                T.copy(fragment, B)
+
+        tilelang.compile(kernel, target="musa")
