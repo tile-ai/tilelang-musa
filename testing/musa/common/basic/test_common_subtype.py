@@ -568,3 +568,10 @@ def test_float4_e2m1_unpacked_dtype_helpers():
     assert is_float4("float4_e2m1fn")
     assert is_float4("custom[float4_e2m1_unpacked]8")
     assert not is_float4(T.float16)
+
+
+
+@tilelang.testing.requires_musa
+def test_packed_fp4_torch_storage_dtype():
+    assert T.float4_e2m1fnx2.as_torch() is torch.float4_e2m1fn_x2
+    assert T.float4_e2m1fn.as_torch() is torch.float4_e2m1fn_x2
