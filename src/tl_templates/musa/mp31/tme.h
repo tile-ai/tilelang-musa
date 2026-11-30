@@ -40,9 +40,10 @@ TL_DEVICE void tme_load(void *smem_ptr, const void *gmem_ptr,
                         uint32_t barrier_id, uint32_t bytes) {
   // SDK memcpy_async_blk adds transactions itself and does not expose MP31
   // cache hints. Lowering already emits expect_tx; issue only the builtin.
+  // Keep cache controls in their legacy positions; omit the default offset.
   __musa_tme_ld_blk((void _AS3 *)smem_ptr, (const void _AS1 *)gmem_ptr, bytes,
                     barrier_id, __musa::SG_NONE, __musa::SS_256B,
-                    __musa::SL_256B, __musa::SZ_NONE, 0 /* imm_offset */,
+                    __musa::SL_256B, __musa::SZ_NONE,
                     static_cast<int>(inner_hint), static_cast<int>(outer_hint),
                     0 /* l2_cache_policy */);
 }
@@ -51,10 +52,11 @@ template <CacheHint inner_hint = CacheHint::CACHE_NORMAL,
           CacheHint outer_hint = CacheHint::CACHE_NORMAL>
 TL_DEVICE void tme_store(void *gmem_ptr, const void *smem_ptr, uint32_t bytes) {
   // SDK memcpy_blk does not expose MP31 cache hints; use the MTCC builtin.
+  // The optional byte offset follows cache controls in newer SDKs.
   __musa_tme_st_blk((void _AS3 *)smem_ptr, (const void _AS1 *)gmem_ptr, bytes,
                     __musa::SG_NONE, __musa::SS_256B, __musa::SL_256B,
-                    0 /* imm_offset */, static_cast<int>(inner_hint),
-                    static_cast<int>(outer_hint), 0 /* l2_cache_policy */);
+                    static_cast<int>(inner_hint), static_cast<int>(outer_hint),
+                    0 /* l2_cache_policy */);
 }
 
 TL_DEVICE int EncodeSwizzleGranularity(int value) {

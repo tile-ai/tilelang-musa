@@ -220,3 +220,53 @@ def test_mp31_tme_cache_hints_warp_specialization():
     result = kernel(values.to("musa"))
     torch.musa.synchronize()
     torch.testing.assert_close(result.cpu(), values, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("direction", ["load", "store"])
+@pytest.mark.parametrize("inner,outer", [(0, 3), (1, 1), (2, 2), (3, 3)])
+def test_mp31_tme_bulk_cache_operands(tmp_path, direction, inner, outer):
+    import os
+    from pathlib import Path
+    import subprocess
+
+    from tilelang.musa.compiler import get_musa_home
+    from tilelang.backend.target import determine_target
+
+    hints = ["CACHE_NONE", "CACHE_ONCE", "CACHE_NORMAL", "CACHE_PERSIST"]
+    source = tmp_path / "tme_block.mu"
+    output = tmp_path / "tme_block.ll"
+    arguments = "shared, global, 1, 256" if direction == "load" else "global, shared, 256"
+    source.write_text(
+        '#include "tl_templates/musa/mp31/tme.h"\n'
+        'extern "C" __global__ void tme_block(float *global) {\n'
+        "  __shared__ float shared[64];\n"
+        f"  tl::tme_{direction}<tl::CacheHint::{hints[inner]}, "
+        f"tl::CacheHint::{hints[outer]}>({arguments});\n"
+        "}\n"
+    )
+    target = determine_target("musa", return_object=True)
+    compiler = os.environ.get("TVM_MUSA_COMPILER", str(Path(get_musa_home()) / "bin/mcc"))
+    command = [
+        compiler,
+        "--cuda-device-only",
+        f"--cuda-gpu-arch={target.attrs['arch']}",
+        "-std=c++17",
+        "-I" + str(Path(tilelang.__file__).parent / "src"),
+        "-O2",
+        "-S",
+        "-emit-llvm",
+        str(source),
+        "-o",
+        str(output),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    ir = output.read_text()
+    opcode = "ld" if direction == "load" else "st"
+    calls = re.findall(rf"call void @llvm\.musa\.tme\.{opcode}\.blk\(([^\n]*)\)", ir)
+    assert len(calls) == 1, ir
+    operands = [int(value) for value in re.findall(r"i32 (-?\d+)", calls[0])]
+    # Cache controls keep their positions; newer SDKs append a default byte offset.
+    expected = ([256, 1, 0, 3, 1, 0] if direction == "load" else [256, 0, 3, 1]) + [inner, outer, 0]
+    assert operands in (expected, expected + [0]), calls[0]
