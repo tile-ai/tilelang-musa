@@ -52,7 +52,8 @@ def test_jit_reports_mcc_timeout_with_phase_context(monkeypatch, caplog):
     logger = logging.getLogger("tilelang")
     monkeypatch.setattr(logger, "propagate", True)
     caplog.set_level(logging.INFO, logger="tilelang.jit.diagnostics")
-    monkeypatch.setattr(env, "TILELANG_DISABLE_CACHE", "0")
+    # Other test modules may disable the process-wide cache during collection.
+    monkeypatch.setattr(env, "is_cache_enabled", lambda: True)
     with pytest.raises(RuntimeError) as error:
         tilelang.compile(timeout_probe, out_idx=-1, target={"kind": "musa", "arch": "mp_31"})
     text = str(error.value)
@@ -1343,6 +1344,7 @@ def test_kernel_cache_miss_compile_logs_context(monkeypatch, tmp_path, caplog, _
     cache_dir.mkdir()
     monkeypatch.setattr(env, "TILELANG_CACHE_DIR", str(cache_dir))
     monkeypatch.setenv("TILELANG_JIT_DIAGNOSTICS", "1")
+    monkeypatch.setattr(env, "is_cache_enabled", lambda: True)
 
     class _FakeKernel:
         params = []
