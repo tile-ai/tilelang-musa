@@ -152,3 +152,40 @@ def test_reannotation_reserves_largest_layout(backend):
     torch.musa.synchronize()
     assert torch.equal(result.cpu(), values)
     assert torch.equal(guard.cpu(), torch.full((32,), 123, dtype=torch.int32))
+
+
+@tilelang.jit(target="musa", out_idx=[-1])
+def reannotated_alias_copy():
+    @T.prim_func
+    def kernel(src: T.Tensor((2, 8, 16), T.float32), dst: T.Tensor((2, 8, 16), T.float32)):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared((8, 16), T.float32)
+            alias = T.alias_buffer(shared, (2, 4, 16))
+            T.annotate_layout(
+                {shared: Layout((8, 16), lambda i, j: (i, j ^ ((i % 2) * 8)))},
+                allow_reannotation=True,
+            )
+            for row, col in T.Parallel(8, 16):
+                shared[row, col] = src[0, row, col]
+            T.sync_threads()
+            for row, col in T.Parallel(8, 16):
+                dst[0, row, col] = alias[row // 4, row % 4, col]
+            T.sync_threads()
+            T.annotate_layout(
+                {alias: Layout((2, 4, 16), lambda p, i, j: (p, i, j ^ ((i % 2) * 4)))},
+                allow_reannotation=True,
+            )
+            for row, col in T.Parallel(8, 16):
+                alias[row // 4, row % 4, col] = src[1, row, col]
+            T.sync_threads()
+            for row, col in T.Parallel(8, 16):
+                dst[1, row, col] = shared[row, col]
+
+    return kernel
+
+@tilelang.testing.requires_musa
+def test_reannotation_updates_both_shared_alias_views():
+    # Each phase changes the physical permutation and accesses both views.
+    # This exercises marker propagation independently of descriptor hints.
+    src = torch.arange(256, dtype=torch.float32).reshape(2, 8, 16).to("musa")
+    torch.testing.assert_close(reannotated_alias_copy()(src), src, rtol=0, atol=0)
