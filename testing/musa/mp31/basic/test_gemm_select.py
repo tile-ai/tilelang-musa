@@ -1064,3 +1064,39 @@ def test_mtrtc_gemm_with_shared_pipeline(dtype):
     a = torch.randn(64, 128, device="musa", dtype=getattr(torch, dtype))
     b = torch.randn(128, 64, device="musa", dtype=getattr(torch, dtype))
     torch.testing.assert_close(kernel(a, b), a.float() @ b.float(), rtol=1e-4, atol=1e-4)
+
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("block_k", [32, 128])
+@pytest.mark.parametrize("clear_accum", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_sqmma_accumulator_scale(dtype, block_k, clear_accum, explicit):
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((64, block_k), dtype),
+        B: T.Tensor((64, block_k), dtype),
+        C: T.Tensor((64, 64), T.float32),
+    ):
+        with T.Kernel(1, threads=128):
+            a_shared = T.alloc_shared((64, block_k), dtype)
+            b_shared = T.alloc_shared((64, block_k), dtype)
+            accumulator = T.alloc_fragment((64, 64), T.float32)
+            T.copy(A, a_shared, prefer_instruction="sync")
+            T.copy(B, b_shared, prefer_instruction="sync")
+            T.fill(accumulator, 7.0)
+            if explicit:
+                T.sqmma_gemm(a_shared, b_shared, accumulator, transpose_B=True, clear_accum=clear_accum)
+                T.wait_sqmma()
+            else:
+                T.gemm(a_shared, b_shared, accumulator, transpose_B=True, clear_accum=clear_accum)
+            T.copy(accumulator, C, prefer_instruction="sync")
+
+    compiled = tilelang.compile(kernel, target="musa", out_idx=[2])
+    assert "tl::sqmma_ss<" in compiled.get_kernel_source()
+    torch_dtype = getattr(torch, dtype)
+    a = torch.ones((64, block_k), dtype=torch_dtype, device="musa")
+    b = torch.full_like(a, 2)
+    actual = compiled(a, b)
+    expected = torch.full_like(actual, 2 * block_k + (0 if clear_accum else 7))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

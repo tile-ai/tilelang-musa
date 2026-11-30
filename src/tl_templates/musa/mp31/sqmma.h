@@ -17,6 +17,11 @@ struct u8 {};
 struct e4m3 {};
 struct e5m2 {};
 
+// MP31 encodes clear as 0 and accumulate as 1. SDK releases have swapped
+// the init_none/init_zero names; keep the instruction meaning independent
+// of those names.
+enum class ScaleOut { Zero = 0, One = 1 };
+
 template <typename Tag> struct type_traits;
 
 template <> struct type_traits<f16> {
@@ -271,10 +276,9 @@ sqmma_ss(const void *a, const void *b, void *c, unsigned stride_a,
                                                  stride_a_bytes, a_swizzle);
         sqmma::make_descriptor<mt::desc_b, BTag>(b_desc, b_base, b_offset,
                                                  stride_b_bytes, b_swizzle);
-        // MTCC maps init_none to scale_d=0 (clear) and init_zero to
-        // scale_d=1 (accumulate the input C fragment).
-        const auto scale_out =
-            clear_accum && inst_k == 0 ? mt::init_none : mt::init_zero;
+        const auto scale_out = static_cast<mt::scale_out>(
+            clear_accum && inst_k == 0 ? sqmma::ScaleOut::Zero
+                                       : sqmma::ScaleOut::One);
         mt::mma_sync(accum, a_desc, b_desc, accum, a_layout, b_layout,
                      mt::positive, mt::positive, scale_out);
       }
