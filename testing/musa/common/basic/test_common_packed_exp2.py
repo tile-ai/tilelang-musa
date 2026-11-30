@@ -272,3 +272,77 @@ def test_explicit_mixed_exp2_preserves_standard_exp2(n, dst):
     assert standard.dtype == x.dtype
     assert mixed.op.name == "tl.musa.mixed_exp2"
     assert str(mixed.dtype) == (dst if n == 1 else f"{dst}x{n}")
+
+
+def _burst_expression(value, op):
+    if op == "exp2_negate":
+        return T.exp2(-value * 1.4426950408889634)
+    if op == "exp2_coefficient":
+        return T.exp2(value * -1.4426950408889634)
+    if op == "native_mix":
+        return T.exp2(value * -1.4426950408889634) + T.call_pure_extern(
+            value.dtype, "__tanhf", value
+        )
+    raise ValueError(op)
+
+def _burst_math_kernel(op, explicit_vector):
+    @T.prim_func
+    def kernel(x: T.Tensor((1024,), T.float32), y: T.Tensor((1024,), T.float32)):
+        with T.Kernel(1, threads=128):
+            base = T.get_thread_binding() * 8
+            values = T.alloc_local((8,), T.float32)
+            result = T.alloc_local((8,), T.float32)
+            for i in T.vectorized(8):
+                values[i] = x[base + i]
+            if explicit_vector:
+                for chunk in T.unroll(2):
+                    lanes = T.Ramp(chunk * 4, 1, 4)
+                    result[lanes] = _burst_expression(values[lanes], op)
+            else:
+                for i in T.vectorized(8):
+                    result[i] = _burst_expression(values[i], op)
+            for i in T.vectorized(8):
+                y[base + i] = result[i]
+
+    return kernel
+
+def _burst_math_source(operation, explicit_vector):
+    target = tvm.target.Target({"kind": "musa"})
+    with target, tvm.transform.PassContext(config={"tl.enable_musa_burst": True, "tl.enable_fast_math": False}):
+        return tilelang.lower(
+            _burst_math_kernel(operation, explicit_vector), target=target, enable_device_compile=False
+        ).kernel_source
+
+
+@tilelang.testing.requires_musa
+def test_pure_extern_keeps_neighboring_math_vectorizable():
+    # Current loop legality treats arbitrary pure extern calls conservatively.
+    # Explicit four-lane chunks preserve the scalar extern ABI and packed math.
+    source = _burst_math_source("native_mix", True)
+    assert "tl::vec_exp2_f4" in source
+    assert "__tanhf" in source
+    assert "for (int i_1 = 0; i_1 < 8; ++i_1)" not in source
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("operation", ["exp2_negate", "exp2_coefficient"])
+def test_exp2_coefficient_keeps_packed_multiply(operation):
+    source = _burst_math_source(operation, True)
+    assert "tl::mul4(" in source
+    if operation == "exp2_coefficient":
+        assert source.count("tl::mul4(") == 1
+    # Strict arithmetic need not reassociate (-x) * c into x * (-c).
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("operation", ["native_mix", "exp2_negate", "exp2_coefficient"])
+def test_exp2_and_pure_extern_vector_values(operation):
+    kernel = tilelang.compile(
+        _burst_math_kernel(operation, True), target="musa", out_idx=[1],
+        pass_configs={"tl.enable_musa_burst": True, "tl.enable_fast_math": False},
+    )
+    values = torch.linspace(-2, 2, 1024)
+    expected = torch.exp2(-values * 1.4426950408889634)
+    if operation == "native_mix":
+        expected += torch.tanh(values)
+    torch.testing.assert_close(kernel(values.to("musa")).cpu(), expected, atol=1e-6, rtol=1e-5)
