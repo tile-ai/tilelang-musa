@@ -10,6 +10,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
+from tvm.script import tirx as HostT, ir as HostI
 from tilelang.testing.ir import collect_calls, collect_nodes
 from tvm.tirx.stmt_functor import ir_transform
 from tvm import tirx
@@ -1646,3 +1647,129 @@ def test_call_extern_access_ptr_readwrite_mask_oob():
 @tilelang.testing.requires_musa
 def test_call_extern_multiple_access_ptrs_oob():
     _safe_assert_call_extern_multiple_access_ptrs_legalize()
+
+
+def _find_compute_scope(func):
+    result = None
+
+    def _visitor(stmt):
+        if isinstance(stmt, tirx.AttrStmt) and stmt.attr_key == "compute_scope":
+            nonlocal result
+            result = stmt
+
+    tirx.stmt_functor.post_order_visit(func.body, _visitor)
+
+    return result
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("use_global_symbol", [False])
+def test_no_op_when_global_symbol_is_absent(use_global_symbol):
+    func_attr = {"target": tvm.target.Target("llvm", host="llvm")}
+
+    @HostT.prim_func(private=True)
+    def before():
+        HostT.func_attr(func_attr)
+        HostT.evaluate(0)
+
+    if use_global_symbol:
+        before = before.with_attr("global_symbol", "main")
+
+    after = tilelang.transform.MakePackedAPI()(tvm.IRModule.from_expr(before))["main"]
+    if use_global_symbol:
+        assert len(after.params) == 4
+    else:
+        tvm.ir.assert_structural_equal(before, after)
+
+
+@tilelang.testing.requires_musa
+def test_target_host_removed():
+    """After MakePackedAPI, host-side target should be the host
+
+    MakePackedAPI is the last transform that requires both the device
+    and the host.  After MakePackedAPI, the target attribute should
+    only contain the host-side target.
+    """
+
+    host = tvm.target.Target("llvm")
+
+    @HostI.ir_module
+    class before:
+        @HostT.prim_func
+        def main(A: HostT.Buffer(1, "float32")):
+            HostT.func_attr({"global_symbol": "main", "target": HostT.target("musa", host=host)})
+            HostT.evaluate(0)
+
+    after = tilelang.transform.MakePackedAPI()(before)
+    target_attr = after["main"].attrs["target"]
+    assert str(host) == str(target_attr)
+
+
+@tilelang.testing.requires_musa
+def test_internal_subroutine_call():
+    """Internal subroutines should not use the PackedFunc API
+
+    A subroutine without the "global_symbol" attribute is an internal
+    subroutine, and is not directly exposed to a user of the generated
+    `runtime.Module`.  Therefore, it doesn't need to follow the
+    PackedFunc API.
+    """
+
+    @HostI.ir_module
+    class before:
+        @HostT.prim_func
+        def main(A: HostT.Buffer(1, "float32")):
+            HostT.func_attr({"target": HostT.target("llvm", host="llvm")})
+            before.subroutine(A.data)
+
+        # this test fails if it's made public
+        @HostT.prim_func(private=True)
+        def subroutine(A_data: HostT.handle("float32")):
+            HostT.func_attr({"target": HostT.target("llvm")})
+            HostT.evaluate(A_data)
+
+    after = tilelang.transform.MakePackedAPI()(before)
+    tvm.ir.assert_structural_equal(before["subroutine"], after["subroutine"])
+
+    compute_scope = _find_compute_scope(after["main"])
+    subroutine_call_op = compute_scope.body.value.op
+    assert isinstance(subroutine_call_op, tvm.ir.GlobalVar), (
+        f"The main function's CallNode should use the subroutine's GLobalVar as the operation, "
+        f"but instead has an operation of type {subroutine_call_op}"
+    )
+
+
+@tilelang.testing.requires_musa
+def test_subroutine_call_to_externally_visible_subroutine():
+    """Externally-visible subroutines should use the PackedFunc API
+
+    Because the subroutine may be called directly by a user, it must
+    use the PackedFunc API.  Its signature should be updated to the
+    PackedFunc signature, and call sites should be updated to use
+    `T.tvm_call_cpacked`.
+    """
+
+    @HostI.ir_module
+    class before:
+        @HostT.prim_func
+        def main(A: HostT.Buffer(1, "float32")):
+            HostT.func_attr({"global_symbol": "main", "target": HostT.target("llvm", host="llvm")})
+            before.subroutine(A.data)
+
+        @HostT.prim_func
+        def subroutine(A_data: HostT.handle("float32")):
+            HostT.func_attr({"global_symbol": "subroutine", "target": HostT.target("llvm", host="llvm")})
+            HostT.evaluate(A_data)
+
+    after = tilelang.transform.MakePackedAPI()(before)
+
+    main_compute_scope = _find_compute_scope(after["main"])
+    assert main_compute_scope is not None
+    subroutine_compute_scope = _find_compute_scope(after["subroutine"])
+    assert subroutine_compute_scope is not None
+
+    subroutine_call_op = main_compute_scope.body.value.op
+    assert isinstance(subroutine_call_op, tvm.ir.Op) and subroutine_call_op.name == "tirx.tvm_call_cpacked", (
+        f"The main function's CallNode should be lowered to the builtin 'tirx.tvm_call_cpacked', "
+        f"but instead has an operation of type {subroutine_call_op}"
+    )
