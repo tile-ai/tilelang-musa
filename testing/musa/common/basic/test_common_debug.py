@@ -129,7 +129,7 @@ def debug_print_buffer(M=16, N=16, dtype=T.float16):
 
 @tilelang.testing.requires_musa
 @pytest.mark.parametrize(
-    "dtype", [T.int8, T.int16, T.int32, T.int64, T.uint8, T.uint16, T.uint32, T.uint64, T.float16, T.float32, T.float64, T.bfloat16]
+    "dtype", [T.int8, T.int16, T.int32, T.int64, T.uint8, T.uint16, T.uint32, T.uint64, T.float16, T.float32, T.float64, T.bfloat16, T.float8_e4m3fn, T.float8_e5m2]
 )
 def test_debug_print_buffer(dtype):
     debug_print_buffer(dtype=dtype)
