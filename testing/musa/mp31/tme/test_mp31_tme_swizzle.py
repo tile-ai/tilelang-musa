@@ -1,4 +1,5 @@
 import math
+import re
 
 import pytest
 import torch
@@ -788,3 +789,46 @@ def test_descriptor_alias_origin_snapshot(dtype, tile_columns, offset):
         begin = offset + stage * 12288
         expected[stage, begin : begin + 64 * tile_columns] = inputs[stage, :, :tile_columns].flatten()
     torch.testing.assert_close(snapshot.cpu().flatten(1), expected, rtol=0, atol=0)
+
+
+@tilelang.jit(target="musa", pass_configs={"tl.disable_warp_specialized": True})
+def non_k_major_tma(A, B, granularity=0):
+    A: T.Tensor((64, 64), T.bfloat16)
+    B: T.Tensor((64, 64), T.bfloat16)
+    output = T.empty((64, 64), T.float32)
+    with T.Kernel(1, threads=128):
+        a = T.alloc_shared((64, 64), T.bfloat16)
+        b = T.alloc_shared((64, 64), T.bfloat16)
+        accum = T.alloc_fragment((64, 64), T.float32)
+        barrier = T.alloc_barrier(128)
+        T.annotate_layout(
+            {
+                a: make_sqmma_swizzled_layout(a, k_major=True, swizzle_granularity=16),
+                b: make_sqmma_swizzled_layout(b, k_major=False, swizzle_granularity=granularity),
+            },
+            allow_reannotation=True,
+        )
+        T.tma_copy(A, a, barrier=barrier)
+        T.tma_copy(B, b, barrier=barrier)
+        T.barrier_arrive(barrier)
+        T.barrier_wait(barrier, 0)
+        T.gemm(a, b, accum, clear_accum=True)
+        T.copy(accum, output)
+    return output
+
+def _check_non_k_major_tma(granularity):
+    torch.manual_seed(92377)
+    a = torch.randn((64, 64), dtype=torch.bfloat16)
+    b = torch.randn((64, 64), dtype=torch.bfloat16)
+    kernel = non_k_major_tma.compile(granularity=granularity)
+    loads = re.findall(r"tl::tme_load\(([^\n]*)", kernel.get_kernel_source())
+    assert len(loads) == 2
+    if granularity:
+        assert f"tl::SwizzleLayout{{{granularity}, 256, 256}}" in loads[1]
+    actual = kernel(a.to("musa"), b.to("musa")).cpu()
+    torch.testing.assert_close(actual, a.float() @ b.float(), rtol=1e-5, atol=1e-5)
+
+@tilelang.testing.requires_musa_compute_version_eq(3, 1)
+@pytest.mark.parametrize("granularity", [0, 32], ids=["native", "explicit-sg32"])
+def test_non_k_major_tma_honors_explicit_granularity(granularity):
+    _check_non_k_major_tma(granularity)
