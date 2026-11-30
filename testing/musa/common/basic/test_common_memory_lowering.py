@@ -10,6 +10,8 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
+from tilelang.testing.ir import collect_calls, collect_nodes
+from tvm.tirx.stmt_functor import ir_transform
 from tvm import tirx
 from tvm.script import tirx as CT
 
@@ -1129,3 +1131,518 @@ def test_buffer_store_nested_in_condition():
             A[1022] = 24.0
 
     _check_negative_index(before, after)
+
+
+def _safe_strip_block_reads_writes(stmt, strip_annotations: bool = False):
+    """Strip non-behavioral block metadata before structural comparison."""
+
+    def _postorder(op):
+        if isinstance(op, tvm.tirx.SBlock):
+            annotations = {} if strip_annotations else op.annotations
+            return tvm.tirx.SBlock(
+                op.iter_vars,
+                [],
+                [],
+                op.name_hint,
+                op.body,
+                op.init,
+                op.alloc_buffers,
+                op.match_buffers,
+                annotations,
+            )
+
+    return ir_transform(stmt, None, _postorder)
+
+
+def _safe_materialize_launch(func):
+    """Run the launch materialization the pipeline performs before
+    LegalizeSafeMemoryAccess, so thread indices carry their extents."""
+    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    mod = tvm.tirx.transform.BindTarget(tvm.target.Target("musa"))(mod)
+    mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+    return mod[func.attrs["global_symbol"]]
+
+
+def _safe_is_call_to(expr, op_name):
+    return isinstance(expr, tvm.tirx.Call) and isinstance(expr.op, tvm.ir.Op) and str(expr.op.name) == op_name
+
+
+def _safe_is_int_zero(expr):
+    return isinstance(expr, tvm.tirx.IntImm) and int(expr.value) == 0
+
+
+def _safe_assert_tl_access_ptr_bases_are_buffer_loads(stmt):
+    for call in collect_calls(stmt, op="tl.access_ptr"):
+        assert isinstance(call.args[0], tvm.tirx.BufferLoad)
+
+
+def _safe_assert_legalize_matches_expected(before, expected, strip_annotations: bool = False):
+    mod = tvm.IRModule({before.attrs["global_symbol"]: before})
+    transformed = tilelang.transform.LegalizeSafeMemoryAccess()(mod)
+
+    _safe_assert_tl_access_ptr_bases_are_buffer_loads(before.body)
+    _safe_assert_tl_access_ptr_bases_are_buffer_loads(transformed["main"].body)
+    tvm.ir.assert_structural_equal(
+        _safe_strip_block_reads_writes(transformed["main"].body, strip_annotations),
+        _safe_strip_block_reads_writes(expected.body, strip_annotations),
+    )
+
+
+def _safe_vectorize_access_legalize(M: int = 64, N: int = 64, M_offset: int = 2, N_offset: int = 2):
+    dtype = T.float32
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), dtype=dtype),
+    ):
+        with T.Kernel(1, 1, threads=M) as (bx, by):
+            A_shared = T.alloc_shared((M, N), dtype=dtype)
+            tid = T.get_thread_binding()
+            for j in T.serial(N):
+                A_shared[tid, j] = A[tid + M_offset, j + N_offset]
+
+    @T.prim_func
+    def expected(
+        A: T.Tensor((M, N), dtype=dtype),
+    ):
+        with T.Kernel(1, 1, threads=M) as (bx, by):
+            A_shared = T.alloc_shared((M, N), dtype=dtype)
+            tid = T.get_thread_binding()
+
+            for j in T.serial(N):
+                A_shared[tid, j] = T.if_then_else(tid < M - M_offset and j < N - N_offset, A[tid + M_offset, j + N_offset], T.float32(0))
+
+    return main, expected
+
+
+def _safe_assert_vectorize_access(M: int = 64, N: int = 64):
+    func, expected = _safe_vectorize_access_legalize(M, N)
+    func, expected = _safe_materialize_launch(func), _safe_materialize_launch(expected)
+    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    transformed = tilelang.transform.LegalizeSafeMemoryAccess()(mod)
+
+    tvm.ir.assert_structural_equal(
+        _safe_strip_block_reads_writes(transformed["main"].body),
+        _safe_strip_block_reads_writes(expected.body),
+    )
+
+
+def _safe_vectorize_access_with_atmoic_add_legalize(M: int = 64, N: int = 64, M_offset: int = 2, N_offset: int = 2):
+    dtype = T.float32
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), dtype=dtype),
+    ):
+        with T.Kernel(1, 1, threads=M) as (bx, by):
+            A_shared = T.alloc_shared((M, N), dtype=dtype)
+            tid = T.get_thread_binding()
+            for j in T.serial(N):
+                A_shared[tid, j] = A[tid + M_offset, j + N_offset]
+                T.atomic_add(A[tid + M_offset, j + N_offset], 1)
+
+    @T.prim_func
+    def expected(
+        A: T.Tensor((M, N), dtype=dtype),
+    ):
+        with T.Kernel(1, 1, threads=M) as (bx, by):
+            A_shared = T.alloc_shared((M, N), dtype=dtype)
+            tid = T.get_thread_binding()
+
+            for j in T.serial(N):
+                A_shared[tid, j] = T.if_then_else(tid < M - M_offset and j < N - N_offset, A[tid + M_offset, j + N_offset], T.float32(0))
+                # Nest if-then-else is expected, do not flatten it to pass structural equal check
+                if j + N_offset < N:  # noqa: SIM102
+                    if tid + M_offset < M:
+                        T.atomic_add(A[tid + M_offset, j + N_offset], 1)
+
+    return main, expected
+
+
+def _safe_assert_vectorize_access_with_atmoic_add(M: int = 64, N: int = 64):
+    func, expected = _safe_vectorize_access_with_atmoic_add_legalize(M, N)
+    func, expected = _safe_materialize_launch(func), _safe_materialize_launch(expected)
+    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    transformed = tilelang.transform.LegalizeSafeMemoryAccess()(mod)
+    print(transformed)
+    print(expected)
+    tvm.ir.assert_structural_equal(
+        _safe_strip_block_reads_writes(transformed["main"].body),
+        _safe_strip_block_reads_writes(expected.body),
+    )
+
+
+def _safe_oob_store_legalize(M: int = 64, N: int = 64, M_offset: int = 2, N_offset: int = 2):
+    dtype = T.float32
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), dtype=dtype),
+    ):
+        with T.Kernel(1, 1, threads=M) as (bx, by):
+            tid = T.get_thread_binding()
+            for j in T.serial(N):
+                A[tid + M_offset, j + N_offset] = 1
+
+    @T.prim_func
+    def expected(
+        A: T.Tensor((M, N), dtype=dtype),
+    ):
+        with T.Kernel(1, 1, threads=M) as (bx, by):
+            tid = T.get_thread_binding()
+            for j in T.serial(N):
+                if tid < M - M_offset and j < N - N_offset:
+                    A[tid + M_offset, j + N_offset] = T.float32(1.0)
+
+    return main, expected
+
+
+def _safe_assert_oob_store_legalize(M: int = 64, N: int = 64):
+    func, expected = _safe_oob_store_legalize(M, N)
+    func, expected = _safe_materialize_launch(func), _safe_materialize_launch(expected)
+    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    transformed = tilelang.transform.LegalizeSafeMemoryAccess()(mod)
+    tvm.ir.assert_structural_equal(
+        _safe_strip_block_reads_writes(transformed["main"].body),
+        _safe_strip_block_reads_writes(expected.body),
+    )
+
+
+def _safe_cp_async_access_ptr_legalize():
+    dtype = T.float16
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((16,), dtype=dtype),
+    ):
+        A_shared = T.alloc_buffer((16,), dtype=dtype, scope="shared")
+        for i in T.serial(4):
+            T.ptx_cp_async(
+                T.access_ptr(A_shared[i * 4], "w", 4),
+                T.access_ptr(A[i * 4 + 8], "r", 4),
+                4,
+            )
+        T.ptx_commit_group()
+        T.ptx_wait_group(0)
+
+    @T.prim_func
+    def expected(
+        A: T.Tensor((16,), dtype=dtype),
+    ):
+        A_shared = T.alloc_buffer((16,), dtype=dtype, scope="shared")
+        for i in T.serial(4):
+            T.ptx_cp_async(
+                T.access_ptr(A_shared[i * 4], "w", 4),
+                T.access_ptr(A[i * 4 + 8], "r", 4),
+                4,
+                i < 2,
+            )
+        T.ptx_commit_group()
+        T.ptx_wait_group(0)
+
+    return main, expected
+
+
+def _safe_assert_cp_async_access_ptr_legalize():
+    func, expected = _safe_cp_async_access_ptr_legalize()
+    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    transformed = tilelang.transform.LegalizeSafeMemoryAccess()(mod)
+    body = transformed["main"].body
+    cp_async_calls = collect_calls(body, op="tirx.ptx_cp_async") + collect_calls(body, op="tl.ptx_cp_async")
+    assert len(cp_async_calls) > 0
+    assert all(len(call.args) == 4 for call in cp_async_calls)
+    _safe_assert_legalize_matches_expected(func, expected)
+
+
+def _safe_cp_async_access_ptr_nonzero_safe_value_legalize():
+    dtype = T.float16
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((16,), dtype=dtype),
+    ):
+        with T.sblock("root"):
+            T.reads()
+            T.writes()
+            T.sblock_attr({"safe_value_map": {A.data: T.float16(3)}})
+            A_shared = T.sblock_alloc_buffer((16,), dtype=dtype, scope="shared")
+            for i in T.serial(4):
+                T.ptx_cp_async(
+                    T.access_ptr(A_shared[i * 4], "w", 4),
+                    T.access_ptr(A[i * 4 + 8], "r", 4),
+                    4,
+                )
+            T.ptx_commit_group()
+            T.ptx_wait_group(0)
+
+    @T.prim_func
+    def expected(
+        A: T.Tensor((16,), dtype=dtype),
+    ):
+        with T.sblock("root"):
+            T.reads()
+            T.writes()
+            T.sblock_attr({"safe_value_map": {A.data: T.float16(3)}})
+            A_shared = T.sblock_alloc_buffer((16,), dtype=dtype, scope="shared")
+            for i in T.serial(4):
+                if i < 2:
+                    T.ptx_cp_async(
+                        T.access_ptr(A_shared[i * 4], "w", 4),
+                        T.access_ptr(A[i * 4 + 8], "r", 4),
+                        4,
+                    )
+                else:
+                    A_shared[i * 4] = T.float16(3)
+            T.ptx_commit_group()
+            T.ptx_wait_group(0)
+
+    return main, expected
+
+
+def _safe_atomic_load_access_ptr_legalize():
+    dtype = T.int32
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((16,), dtype=dtype),
+        out: T.Tensor((4,), dtype=dtype),
+    ):
+        for i in T.serial(4):
+            out[i] = T.atomic_load(A[i * 4 + 10], memory_order="acquire")
+
+    @T.prim_func
+    def expected(
+        A: T.Tensor((16,), dtype=dtype),
+        out: T.Tensor((4,), dtype=dtype),
+    ):
+        for i in T.serial(4):
+            out[i] = T.if_then_else(
+                i < 2,
+                T.atomic_load(A[i * 4 + 10], memory_order="acquire"),
+                T.int32(0),
+            )
+
+    return main, expected
+
+
+def _safe_atomic_add_return_access_ptr_legalize():
+    dtype = T.int32
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((16,), dtype=dtype),
+        out: T.Tensor((4,), dtype=dtype),
+    ):
+        for i in T.serial(4):
+            out[i] = T.atomic_add(A[i * 4 + 10], T.int32(1), return_prev=True)
+
+    @T.prim_func
+    def expected(
+        A: T.Tensor((16,), dtype=dtype),
+        out: T.Tensor((4,), dtype=dtype),
+    ):
+        for i in T.serial(4):
+            out[i] = T.if_then_else(
+                i < 2,
+                T.atomic_add(A[i * 4 + 10], T.int32(1), return_prev=True),
+                T.int32(0),
+            )
+
+    return main, expected
+
+
+def _safe_atomic_store_access_ptr_legalize():
+    dtype = T.int32
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((16,), dtype=dtype),
+    ):
+        for i in T.serial(4):
+            T.atomic_store(A[i * 4 + 10], T.int32(1), memory_order="release")
+
+    @T.prim_func
+    def expected(
+        A: T.Tensor((16,), dtype=dtype),
+    ):
+        for i in T.serial(4):
+            if i * 4 + 10 < 16:
+                T.atomic_store(A[i * 4 + 10], T.int32(1), memory_order="release")
+
+    return main, expected
+
+
+def _safe_call_extern_access_ptr_mask_legalize(access_type: str):
+    dtype = T.int32
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((16,), dtype=dtype),
+    ):
+        for i in T.serial(4):
+            T.call_extern(
+                "handle",
+                "use_ptr",
+                T.access_ptr(A[i * 4 + 10], access_type, 1),
+            )
+
+    @T.prim_func
+    def expected(
+        A: T.Tensor((16,), dtype=dtype),
+    ):
+        for i in T.serial(4):
+            if i * 4 + 10 < 16:
+                T.call_extern(
+                    "handle",
+                    "use_ptr",
+                    T.access_ptr(A[i * 4 + 10], access_type, 1),
+                )
+
+    return main, expected
+
+
+def _safe_call_extern_multiple_access_ptrs_legalize():
+    dtype = T.int32
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((16,), dtype=dtype),
+        B: T.Tensor((12,), dtype=dtype),
+    ):
+        for i in T.serial(4):
+            T.call_extern(
+                "handle",
+                "use_two_ptrs",
+                T.access_ptr(A[i * 4 + 10], "r", 1),
+                T.access_ptr(B[i * 4 + 6], "w", 1),
+            )
+
+    @T.prim_func
+    def expected(
+        A: T.Tensor((16,), dtype=dtype),
+        B: T.Tensor((12,), dtype=dtype),
+    ):
+        for i in T.serial(4):
+            if i * 4 + 6 < 12:  # noqa: SIM102
+                if i * 4 + 10 < 16:
+                    T.call_extern(
+                        "handle",
+                        "use_two_ptrs",
+                        T.access_ptr(A[i * 4 + 10], "r", 1),
+                        T.access_ptr(B[i * 4 + 6], "w", 1),
+                    )
+
+    return main, expected
+
+
+def _safe_assert_cp_async_access_ptr_nonzero_safe_value_legalize():
+    func, expected = _safe_cp_async_access_ptr_nonzero_safe_value_legalize()
+    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    transformed = tilelang.transform.LegalizeSafeMemoryAccess()(mod)
+    body = transformed["main"].body
+    cp_async_calls = collect_calls(body, op="tirx.ptx_cp_async") + collect_calls(body, op="tl.ptx_cp_async")
+    assert len(cp_async_calls) > 0
+    assert all(len(call.args) == 3 for call in cp_async_calls)
+    assert collect_nodes(body, tvm.tirx.IfThenElse)
+    _safe_assert_legalize_matches_expected(func, expected, strip_annotations=True)
+
+
+def _safe_assert_atomic_load_access_ptr_legalize():
+    func, expected = _safe_atomic_load_access_ptr_legalize()
+    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    transformed = tilelang.transform.LegalizeSafeMemoryAccess()(mod)
+    body = transformed["main"].body
+
+    _safe_assert_tl_access_ptr_bases_are_buffer_loads(body)
+    if_then_else_calls = collect_calls(body, op="tirx.if_then_else")
+    assert any(
+        len(call.args) == 3 and _safe_is_call_to(call.args[1], "tl.atomic_load_elem_op") and _safe_is_int_zero(call.args[2])
+        for call in if_then_else_calls
+    )
+    _safe_assert_legalize_matches_expected(func, expected)
+
+
+def _safe_assert_atomic_add_return_access_ptr_legalize():
+    func, expected = _safe_atomic_add_return_access_ptr_legalize()
+    _safe_assert_legalize_matches_expected(func, expected)
+
+
+def _safe_assert_atomic_store_access_ptr_legalize():
+    func, expected = _safe_atomic_store_access_ptr_legalize()
+    _safe_assert_legalize_matches_expected(func, expected)
+
+
+def _safe_assert_call_extern_access_ptr_mask_legalize(access_type: str):
+    func, expected = _safe_call_extern_access_ptr_mask_legalize(access_type)
+    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    transformed = tilelang.transform.LegalizeSafeMemoryAccess()(mod)
+    body = transformed["main"].body
+
+    _safe_assert_tl_access_ptr_bases_are_buffer_loads(body)
+    assert collect_nodes(body, tvm.tirx.IfThenElse)
+    _safe_assert_legalize_matches_expected(func, expected)
+
+
+def _safe_assert_call_extern_multiple_access_ptrs_legalize():
+    func, expected = _safe_call_extern_multiple_access_ptrs_legalize()
+    _safe_assert_legalize_matches_expected(func, expected)
+
+
+@tilelang.testing.requires_musa
+def test_vectorize_access():
+    _safe_assert_vectorize_access(64, 64)
+
+
+@tilelang.testing.requires_musa
+def test_vectorize_access_with_atmoic_add():
+    _safe_assert_vectorize_access_with_atmoic_add(64, 64)
+
+
+@tilelang.testing.requires_musa
+def test_oob_store():
+    _safe_assert_oob_store_legalize(64, 64)
+
+
+@tilelang.testing.requires_musa
+def test_cp_async_access_ptr_oob():
+    _safe_assert_cp_async_access_ptr_legalize()
+
+
+@tilelang.testing.requires_musa
+def test_cp_async_access_ptr_nonzero_safe_value_oob():
+    _safe_assert_cp_async_access_ptr_nonzero_safe_value_legalize()
+
+
+@tilelang.testing.requires_musa
+def test_atomic_load_access_ptr_oob():
+    _safe_assert_atomic_load_access_ptr_legalize()
+
+
+@tilelang.testing.requires_musa
+def test_atomic_add_return_access_ptr_oob():
+    _safe_assert_atomic_add_return_access_ptr_legalize()
+
+
+@tilelang.testing.requires_musa
+def test_atomic_store_access_ptr_oob():
+    _safe_assert_atomic_store_access_ptr_legalize()
+
+
+@tilelang.testing.requires_musa
+def test_call_extern_access_ptr_read_mask_oob():
+    _safe_assert_call_extern_access_ptr_mask_legalize("r")
+
+
+@tilelang.testing.requires_musa
+def test_call_extern_access_ptr_write_mask_oob():
+    _safe_assert_call_extern_access_ptr_mask_legalize("w")
+
+
+@tilelang.testing.requires_musa
+def test_call_extern_access_ptr_readwrite_mask_oob():
+    _safe_assert_call_extern_access_ptr_mask_legalize("rw")
+
+
+@tilelang.testing.requires_musa
+def test_call_extern_multiple_access_ptrs_oob():
+    _safe_assert_call_extern_multiple_access_ptrs_legalize()
