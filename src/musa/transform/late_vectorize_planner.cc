@@ -3,6 +3,8 @@
  * \brief Late vectorization planner for MUSA SIMD ops.
  */
 
+#include <numeric>
+
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/op.h>
@@ -115,8 +117,11 @@ private:
   }
 
   bool HasElementwiseAccessPattern(const For &loop,
-                                   const BufferStoreNode *store) const {
-    int vectorize_size = GetVectorizeSize(loop);
+                                   const BufferStoreNode *store,
+                                   int vectorize_size = -1) const {
+    if (vectorize_size <= 0) {
+      vectorize_size = GetVectorizeSize(loop);
+    }
     if (vectorize_size <= 1) {
       return false;
     }
@@ -191,12 +196,53 @@ private:
     return HasElementwiseAccessPattern(loop, store);
   }
 
+  bool MatchesMulVecPattern(const For &loop, int *lanes) const {
+    if (loop->kind == ForKind::kVectorized || !is_zero(loop->min)) {
+      return false;
+    }
+    // Loop-local bindings need their original scalar scope. Do not broadcast
+    // bound values out of that scope when widening the multiplication.
+    const auto *store = loop->body.as<BufferStoreNode>();
+    if (store == nullptr || !store->value.as<MulNode>() ||
+        store->value.dtype() != DataType::Float(32)) {
+      return false;
+    }
+    // FP32 arithmetic helpers support at most four elements per burst.
+    *lanes = std::gcd(GetVectorizeSize(loop, analyzer_), 4);
+    if (*lanes <= 1) {
+      return false;
+    }
+    bool calls_are_safe = true;
+    PostOrderVisit(store->value, [&](const ObjectRef &obj) {
+      if (const auto *call = obj.as<CallNode>()) {
+        PrimExpr producer = GetRef<Call>(call);
+        // Keep opaque calls and lane-varying math in their scalar schedule.
+        calls_are_safe &= SideEffect(producer) <= CallEffectKind::kReadState &&
+                          IsExprInvariantInVectorBoundary(
+                              producer, loop->loop_var, loop->extent, *lanes,
+                              analyzer_, loop->min);
+      }
+    });
+    return calls_are_safe && HasElementwiseAccessPattern(loop, store, *lanes);
+  }
+
   bool ContainsMusaSIMDOpportunity(const For &loop) const {
     return MatchesExp2VecPattern(loop) || MatchesCvtVecPattern(loop);
   }
 
+  Stmt VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key == "musa.scalar_fragment_loop") {
+      return GetRef<AttrStmt>(op);
+    }
+    return IRMutatorWithAnalyzer::VisitStmt_(op);
+  }
+
   Stmt VisitStmt_(const ForNode *op) final {
     For for_node = Downcast<For>(IRMutatorWithAnalyzer::VisitStmt_(op));
+    int mul_lanes = 1;
+    if (MatchesMulVecPattern(for_node, &mul_lanes)) {
+      return VectorizeLoop(for_node, analyzer_, {}, mul_lanes);
+    }
     if (ContainsMusaSIMDOpportunity(for_node)) {
       return VectorizeLoop(for_node);
     }

@@ -100,7 +100,22 @@ def LowerScalarFragmentLoops(func, _mod, _ctx):
 
     def rewrite(node):
         if isinstance(node, tirx.AttrStmt) and node.attr_key == _SCALAR_SCOPE:
-            return tirx.stmt_functor.ir_transform(node.body, None, scalarize)
+            # Retain the scope until late planning so an automatic pass cannot
+            # reintroduce vectors that this policy explicitly removed.
+            body = tirx.stmt_functor.ir_transform(node.body, None, scalarize)
+            return tirx.AttrStmt(node.node, node.attr_key, node.value, body, get_stmt_span(node))
+        return None
+
+    return func.with_body(tirx.stmt_functor.ir_transform(func.body, None, rewrite))
+
+
+@tirx.transform.prim_func_pass(opt_level=0, name="musa.RemoveScalarFragmentScopes")
+def RemoveScalarFragmentScopes(func, _mod, _ctx):
+    """Remove private policy scopes after vectorization decisions are complete."""
+
+    def rewrite(node):
+        if isinstance(node, tirx.AttrStmt) and node.attr_key == _SCALAR_SCOPE:
+            return node.body
         return None
 
     return func.with_body(tirx.stmt_functor.ir_transform(func.body, None, rewrite))

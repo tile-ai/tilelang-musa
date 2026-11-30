@@ -827,3 +827,153 @@ def test_late_vectorize_loop_minimum(start, extent, operation):
     expected = sliced * 2 if operation == "mul" else torch.exp2(sliced) if operation == "exp2" else sliced.bfloat16()
     tolerance = dict(rtol=1e-5, atol=1e-6) if operation == "exp2" else dict(rtol=0, atol=0)
     torch.testing.assert_close(kernel(values), expected, **tolerance)
+
+
+_late_scope_PASS_CONFIGS = {
+    tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
+    tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+    tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
+    tilelang.PassConfigKey.TL_ENABLE_MUSA_BURST: True,
+}
+
+
+@tilelang.jit(target="musa", pass_configs=_late_scope_PASS_CONFIGS)
+def _late_scope_kernel_with_scaled_fragment(A, Scale, group_size=16, divide=False):
+    A: T.Tensor((128,), T.float32)
+    Scale: T.Tensor((128,), T.float32)
+    Out = T.empty((128,), T.float32)
+
+    with T.Kernel(1, threads=1):
+        values = T.alloc_local((128,), T.float32)
+        for i in T.unroll(128):
+            values[i] = A[i]
+        for i in T.unroll(128):
+            if divide:
+                values[i] *= Scale[i // group_size] / Scale[127]
+            else:
+                values[i] *= Scale[i // group_size]
+        for i in T.unroll(128):
+            Out[i] = values[i]
+
+    return Out
+
+
+@tilelang.jit(target="musa", pass_configs=_late_scope_PASS_CONFIGS)
+def _late_scope_kernel_with_local_mul_recurrence(A):
+    A: T.Tensor((1,), T.float32)
+    Out = T.empty((1,), T.float32)
+
+    with T.Kernel(1, threads=1):
+        values = T.alloc_local((5,), T.float32)
+        values[0] = A[0]
+        for i in T.unroll(4):
+            values[i + 1] = values[i] * T.float32(2)
+        Out[0] = values[4]
+
+    return Out
+
+
+@tilelang.jit(target="musa", pass_configs=_late_scope_PASS_CONFIGS)
+def _late_scope_kernel_with_loop_local_softplus_binding(A, Scale):
+    N = T.dynamic("N")
+    A: T.Tensor((N, 4), T.float32)
+    Scale: T.Tensor((1,), T.float32)
+    Out = T.empty((N, 4), T.float32)
+
+    with T.Kernel(1, threads=1):
+        scale = -T.exp2(Scale[0] * T.float32(1.4426950408889634))
+        values = T.alloc_local((4,), T.float32)
+        for step in T.serial(N):
+            for i in T.unroll(4):
+                values[i] = A[step, i]
+            for i in T.unroll(4):
+                x = values[i]
+                softplus_x = T.if_then_else(
+                    x <= 20,
+                    T.log(1 + T.exp2(x * T.float32(1.4426950408889634))),
+                    values[i],
+                )
+                values[i] = scale * softplus_x
+            for i in T.unroll(4):
+                Out[step, i] = values[i]
+
+    return Out
+
+
+@tilelang.testing.requires_musa
+def test_loop_local_softplus_binding_keeps_scalar_scope():
+    kernel = _late_scope_kernel_with_loop_local_softplus_binding.compile()
+    inp = torch.tensor(
+        [[-30, -4, 0, 1], [19, 20, 21, 40]], device="musa", dtype=torch.float32
+    )
+    scale = torch.tensor([0.7], device="musa")
+    expected = -torch.exp(scale) * torch.where(
+        inp <= 20, torch.log1p(torch.exp(inp)), inp
+    )
+    torch.testing.assert_close(kernel(inp, scale), expected, rtol=1e-5, atol=1e-6)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("divide", [False, True])
+def test_row_scaled_fragment_uses_burst_mul(divide):
+    kernel = _late_scope_kernel_with_scaled_fragment.compile(divide=divide)
+    assert "tl::mul4(" in kernel.get_kernel_source()
+
+    inp = torch.linspace(-2, 2, 128, device="musa")
+    scale = torch.linspace(0.25, 1.25, 128, device="musa")
+    expected = inp * scale[torch.arange(128, device="musa") // 16]
+    if divide:
+        expected /= scale[127]
+    torch.testing.assert_close(kernel(inp, scale), expected, rtol=1e-6, atol=1e-6)
+
+
+@tilelang.testing.requires_musa
+def test_mul_scale_boundary_is_preserved():
+    kernel = _late_scope_kernel_with_scaled_fragment.compile(group_size=3)
+    assert "tl::mul4(" not in kernel.get_kernel_source()
+
+    inp = torch.linspace(-2, 2, 128, device="musa")
+    scale = torch.linspace(0.25, 1.25, 128, device="musa")
+    expected = inp * scale[torch.arange(128, device="musa") // 3]
+    torch.testing.assert_close(kernel(inp, scale), expected, rtol=1e-6, atol=1e-6)
+
+
+@tilelang.jit(target="musa", pass_configs=_late_scope_PASS_CONFIGS)
+def _late_scope_kernel_with_lane_varying_call(A, B):
+    A: T.Tensor((128,), T.float32)
+    B: T.Tensor((128,), T.float32)
+    Out = T.empty((128,), T.float32)
+
+    with T.Kernel(1, threads=1):
+        values = T.alloc_local((128,), T.float32)
+        factors = T.alloc_local((128,), T.float32)
+        for i in T.unroll(128):
+            values[i] = A[i]
+            factors[i] = B[i]
+        for i in T.unroll(128):
+            values[i] *= T.sqrt(factors[i])
+        for i in T.unroll(128):
+            Out[i] = values[i]
+
+    return Out
+
+
+@tilelang.testing.requires_musa
+def test_lane_varying_call_keeps_scalar_mul():
+    kernel = _late_scope_kernel_with_lane_varying_call.compile()
+    assert "tl::mul4(" not in kernel.get_kernel_source()
+
+    inp = torch.linspace(-2, 2, 128, device="musa")
+    factors = torch.linspace(0.25, 1.25, 128, device="musa")
+    torch.testing.assert_close(
+        kernel(inp, factors), inp * torch.sqrt(factors), rtol=1e-6, atol=1e-6
+    )
+
+
+@tilelang.testing.requires_musa
+def test_local_mul_recurrence_is_not_late_vectorized():
+    kernel = _late_scope_kernel_with_local_mul_recurrence.compile()
+    assert "tl::mul4(" not in kernel.get_kernel_source()
+
+    inp = torch.tensor([1.5], device="musa")
+    torch.testing.assert_close(kernel(inp), inp * 16, rtol=0, atol=0)

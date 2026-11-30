@@ -17,6 +17,7 @@ from tilelang.musa.target import target_get_arch
 from tilelang.musa.transform.fragment_vectorize import (
     LowerScalarFragmentLoops,
     MarkScalarFragmentLoops,
+    RemoveScalarFragmentScopes,
     disable_fragment_vectorize,
 )
 from tilelang.musa.transform.legacy_sqmma_layout import ResolveLegacySQMMALayouts
@@ -94,6 +95,7 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.Simplify()(mod)
     if pass_ctx.config.get("tl.enable_musa_burst", False):
         mod = tilelang.musa.transform.LateVectorizePlanner()(mod)
+    mod = RemoveScalarFragmentScopes(mod)
     mod = tilelang.transform.HoistNonRestrictParams()(mod)
 
     mod = tilelang.transform.PlanAndUpdateBufferAllocationLocation()(mod)
