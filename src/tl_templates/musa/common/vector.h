@@ -9,6 +9,9 @@
 
 namespace tl {
 
+using int64x8 = long long __attribute__((ext_vector_type(8)));
+using uint64x8 = unsigned long long __attribute__((ext_vector_type(8)));
+
 using int32x16 = int __attribute__((ext_vector_type(16)));
 using int32x32 = int __attribute__((ext_vector_type(32)));
 

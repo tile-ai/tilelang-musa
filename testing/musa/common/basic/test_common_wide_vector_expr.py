@@ -390,3 +390,23 @@ def test_wide_predicate_bool_buffer_storage(lanes):
     module = _build(_function("bool", lanes, "reverse"))
     actual = _run(module, a, b, 0)
     torch.testing.assert_close(actual.cpu(), a.flip(0), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", ["int64", "uint64"])
+@pytest.mark.parametrize("operation", ["ramp", "arithmetic", "reverse", "broadcast"])
+@tilelang.testing.requires_musa
+def test_eight_lane_64bit_index_expressions(dtype, operation):
+    # Keep addresses above 32 bits so truncated index arithmetic is observable.
+    a = torch.arange(8, dtype=torch.int64) + 2**40
+    b = torch.full((8,), 7, dtype=torch.int64)
+    module = _build(_function(dtype, 8, operation))
+    source = module.inspect_source("musa")
+    assert f"tl::{dtype}x8" in source
+    actual = _run(module, a, b, 0).cpu()
+    expected = {
+        "ramp": a[0] + 3 * torch.arange(8, dtype=torch.int64),
+        "arithmetic": a + b,
+        "reverse": a.flip(0),
+        "broadcast": a[0].expand(8),
+    }[operation]
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)

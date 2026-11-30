@@ -245,6 +245,7 @@ bool UsePackedVectorStorage(DataType t) {
          ((t.is_int() || t.is_uint()) && t.bits() == 16 &&
           (lanes == 6 || lanes == 8)) ||
          ((t.is_int() || t.is_uint()) && t.bits() == 32 && lanes == 8) ||
+          ((t.is_int() || t.is_uint()) && t.bits() == 64 && lanes == 8) ||
          (t.is_int() && t.bits() == 32 && (lanes == 16 || lanes == 32)) ||
          (t.is_vector_bool() && (lanes == 6 || lanes == 8 || lanes == 12 ||
                                  lanes == 16 || lanes == 32));
@@ -899,6 +900,11 @@ void CodeGenMUSA::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
   // Do not introduce a MUTLASS numeric type merely to carry these bits.
   if (t.is_tfloat32()) {
     PrintType(DataType::Float(32, lanes), os);
+    return;
+  }
+  if ((t.is_int() || t.is_uint()) && t.bits() == 64 && lanes == 8) {
+    need_vector_h_ = true;
+    os << "tl::" << (t.is_uint() ? "uint64x8" : "int64x8");
     return;
   }
   bool fail = false;
