@@ -309,3 +309,34 @@ T.Ref(bufload: BufferLoad) -> None
 	        i = T.get_thread_binding()
 	        increment(T.Ref(B[i]))
 	```
+
+## `T.has_let_value`
+
+```Python
+T.has_let_value(var: Var) -> bool
+```
+
+* 功能：查询符号变量在当前构造帧中是否有绑定
+* 参数：var 为构造中的符号变量。
+* 返回值：bool。
+* 使用注意：这是 host 构造期元数据查询，不读取设备变量当前运行值；未记录绑定时分别返回 False/None。
+* 使用示例：
+	```Python
+	if T.has_let_value(var):
+	    value = T.get_let_value(var)
+	```
+
+## `T.get_let_value`
+
+```Python
+T.get_let_value(var: Var) -> PrimExpr | None
+```
+
+* 功能：取得当前构造帧记录的符号绑定
+* 参数：var 为构造中的符号变量。
+* 返回值：PrimExpr | None。
+* 使用注意：这是 host 构造期元数据查询，不读取设备变量当前运行值；未记录绑定时分别返回 False/None。
+* 使用示例：
+	```Python
+	value = T.get_let_value(var)
+	```

@@ -191,3 +191,43 @@ T.index_to_coordinates(index, shape) -> list[PrimExpr]
 	row, col = T.index_to_coordinates(T.int32(19), (4, 8))
 	# row=2，col=3，因为 19=2*8+3。
 	```
+
+## `T.any_of`
+
+```Python
+T.any_of(buffer: BufferLikeType) -> PrimExpr
+```
+
+* 功能：判断区域内是否至少有一个元素为真
+* 参数：buffer 为 Buffer 或连续的 BufferRegion，区域形式只允许最后一维具有多元素范围。
+* 返回值：bool 表达式。
+* 使用注意：不是跨线程的 collective。调用线程必须能访问全部元素；shared 数据先完成写入同步，local 数据只属于本线程。
+* 使用示例：
+	```Python
+	@T.prim_func
+	def predicate(A: T.Tensor((8,), "bool"), B: T.Tensor((1,), "int32")):
+	    with T.Kernel(1, threads=32):
+	        if T.get_thread_binding() == 0:
+	            B[0] = T.cast(T.any_of(A), "int32")
+	# 全 True 输入时 B[0]=1。
+	```
+
+## `T.all_of`
+
+```Python
+T.all_of(buffer: BufferLikeType) -> PrimExpr
+```
+
+* 功能：判断区域内是否所有元素都为真
+* 参数：buffer 为 Buffer 或连续的 BufferRegion，区域形式只允许最后一维具有多元素范围。
+* 返回值：bool 表达式。
+* 使用注意：不是跨线程的 collective。调用线程必须能访问全部元素；shared 数据先完成写入同步，local 数据只属于本线程。
+* 使用示例：
+	```Python
+	@T.prim_func
+	def predicate(A: T.Tensor((8,), "bool"), B: T.Tensor((1,), "int32")):
+	    with T.Kernel(1, threads=32):
+	        if T.get_thread_binding() == 0:
+	            B[0] = T.cast(T.all_of(A), "int32")
+	# 全 True 输入时 B[0]=1。
+	```

@@ -1266,3 +1266,33 @@ T.shift_right(
 	r = T.shift_right(T.uint32(6), T.uint32(1))
 	# 对位模式运算，不是浮点数值运算。
 	```
+
+## `tilelang.next_power_of_2`
+
+```Python
+tilelang.next_power_of_2(x: int) -> int
+```
+
+* 功能：计算不小于正整数的最小 2 的幂
+* 参数：host Python 整数；x 应为正，除法 b 应为正。
+* 返回值：Python int。
+* 使用注意：与设备表达式 T.ceildiv 不同，用于 host 侧计算 tile 数和配置。
+* 使用示例：
+	```Python
+	assert tilelang.next_power_of_2(129) == 256
+	```
+
+## `tilelang.cdiv`
+
+```Python
+tilelang.cdiv(a: int, b: int) -> int
+```
+
+* 功能：计算 host 整数的向上整除
+* 参数：host Python 整数；x 应为正，除法 b 应为正。
+* 返回值：Python int。
+* 使用注意：与设备表达式 T.ceildiv 不同，用于 host 侧计算 tile 数和配置。
+* 使用示例：
+	```Python
+	assert tilelang.cdiv(129, 128) == 2
+	```

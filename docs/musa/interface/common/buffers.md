@@ -333,3 +333,21 @@ T.access_ptr(
 	```Python
 	ptr = T.access_ptr(A[0], "r", extent=16)
 	```
+
+## `T.allocate`
+
+```Python
+T.allocate(shape, dtype="float32", scope="global", annotations=None)
+```
+
+* 功能：构造分配于当前 IR 块的缓冲区
+* 参数：shape/dtype 为形状与类型；scope 为存储作用域；annotations 为分配注解。
+* 返回值：Buffer。
+* 使用注意：这是 TVM alloc_buffer 的兼容名称，不是字节数形式的裸内存分配；新代码优先选择 T.alloc_shared/T.alloc_local/T.alloc_fragment 等明确接口。
+* 使用示例：
+	```Python
+	with T.Kernel(1, threads=32):
+	    scratch = T.allocate((4,), "float32", scope="local")
+	    for i in T.serial(4):
+	        scratch[i] = 0.0
+	```

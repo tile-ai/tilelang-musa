@@ -1,12 +1,8 @@
-# TileLang MUSA 文档
+# 接口参考
 
-## 开发指南
+[返回文档首页](../index.md)
 
-[TileLang MUSA 开发指南](tilelang_musa_develop_guide.md)：介绍构建方式、commit 规范、测试用例组织以及 MUSA 后端接口开发约定。
-
-## 接口文档
-
-本目录介绍 TileLang 的 MUSA 接口，按适用范围分为 `common/`（MUSA 公共接口）与 `mp31/`（MP31 特定接口），每个目录内再按接口类别组织。
+本目录介绍面向用户的 TileLang MUSA 能力，包括设备 DSL、host 侧编译与执行、编译选项、环境变量、缓存及调优接口，按适用范围分为 `common/`（MUSA 公共接口）与 `mp31/`（MP31 特定接口），每个目录内再按接口类别组织。
 
 公共接口包含 MP31 专用参数时，仍在 `common/` 中保留完整签名，并在相关参数及使用注意中说明相应能力的适用范围。
 
@@ -42,10 +38,18 @@ import tilelang.language as T
 | 线程同步与内存顺序 | [synchronization.md](common/synchronization.md) | [synchronization.md](mp31/synchronization.md) |
 | Warp 内通信与位操作 | [warp.md](common/warp.md) | [warp.md](mp31/warp.md) |
 | 布局与调度注解 | [annotations.md](common/annotations.md) | — |
-| 编译选项 | — | [compiler_options.md](mp31/compiler_options.md) |
+| 内核编译与 JIT | [compilation.md](common/compilation.md) | — |
+| 执行与编译结果 | [runtime.md](common/runtime.md) | — |
+| 编译选项 | [compiler_options.md](common/compiler_options.md) | [compiler_options.md](mp31/compiler_options.md) |
+| 环境变量与缓存控制 | [environment.md](common/environment.md) | — |
+| 调优、测量与校验 | [tuning.md](common/tuning.md) | — |
+| MUSA 运行时编译 | [mtrtc.md](common/mtrtc.md) | — |
+| 元编程与 tile 调度 | [scheduling.md](common/scheduling.md) | — |
 | 随机数 | [random.md](common/random.md) | — |
 | 调试输出 | [debug.md](common/debug.md) | — |
 | 卷积展开搬运 | — | [im2col.md](mp31/im2col.md) |
 | 逻辑布局与 MP31 矩阵布局 | [layout.md](common/layout.md) | [layout.md](mp31/layout.md) |
 | 底层矩阵接口 | — | [matrix_intrinsics.md](mp31/matrix_intrinsics.md) |
 | 设备间通信接口 | [distributed.md](common/distributed.md) | [distributed.md](mp31/distributed.md) |
+
+编译选项按实际生效路径说明默认值与限制。

@@ -254,3 +254,20 @@ T.c2d_im2col_3d(
 	# 本次搬运 4 个输出位置、每个位置 16 个通道。
 	# 选择核中心偏移，stride=dilation=1 且 pad=1；不传 barrier 使用自动同步。
 	```
+
+## `T.c2d_im2col`
+
+```Python
+T.c2d_im2col(img, col, nhw_step, c_step, kernel, stride, dilation, pad,
+             eviction_policy=None, annotations=None)
+```
+
+* 功能：保留旧版二维 im2col 的兼容入口
+* 参数：逻辑参数与 T.im2col 相同；eviction_policy 为历史参数，不应作为 MP31 的 TME 缓存策略使用；annotations 为附加注解。
+* 返回值：卷积展开搬运表达式。
+* 使用注意：已弃用，新代码使用 T.im2col 或显式 T.c2d_im2col_2d。MP31 的 inner/outer cache policy 见显式接口。
+* 使用示例：
+	```Python
+	T.im2col(A, shared, nhw_step=0, c_step=0,
+	         kernel=3, stride=1, dilation=1, pad=1)
+	```
