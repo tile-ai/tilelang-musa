@@ -1,0 +1,9 @@
+{
+  "gitmodule_updates": {
+    "3rdparty/tvm": "https://github.com/MooreThreads/tvm_musa.git"
+  },
+  "gitmodule_refs": {
+    "3rdparty/tvm": "c1bd6dd28133d55a0b3995d6e39999dd921076ef"
+  },
+  "remove_paths": []
+}
