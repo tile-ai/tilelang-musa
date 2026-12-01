@@ -62,6 +62,14 @@ class MUSATVMFFIKernelAdapter(TVMFFIKernelAdapter):
                 with torch_scope, ffi_scope:
                     token = _manual_dlpack.set(not implicit)
                     try:
+                        # Caller-owned outputs already occupy their native FFI
+                        # argument slots; no allocation or repacking is needed.
+                        if implicit and not self.result_idx:
+                            expected_inputs = len(self.params)
+                            if len(inputs) != expected_inputs:
+                                raise ValueError(f"Kernel expected {expected_inputs} inputs, but {len(inputs)} are provided.")
+                            self._invoke_executable(self._get_executable(device), inputs)
+                            return []
                         return forward(*inputs)
                     finally:
                         _manual_dlpack.reset(token)

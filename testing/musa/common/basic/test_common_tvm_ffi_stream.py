@@ -1,4 +1,4 @@
-"""Per-call MUSA TVM-FFI stream selection and scoped restoration."""
+"""MUSA TVM-FFI stream selection and caller-provided output dispatch."""
 
 import os
 from pathlib import Path
@@ -339,3 +339,147 @@ def test_torch_import_stream(import_order, tmp_path):
     env["TVM_FFI_SKIP_DLPACK_C_EXCHANGE_API"] = "0"
     env.setdefault("TVM_FFI_CACHE_DIR", str(tmp_path / "ffi-cache"))
     subprocess.run([sys.executable, str(script), import_order], env=env, check=True, timeout=300)
+
+
+@tilelang.testing.requires_musa
+def test_tvm_ffi_provided_outputs(tmp_path):
+    # Fresh and disk-cached adapters both skip generic argument repacking.
+    script = tmp_path / "provided_outputs.py"
+    script.write_text(
+        textwrap.dedent(
+            r"""
+            import json
+            import sys
+
+            import pytest
+            import torch
+            import tilelang
+            import tilelang.language as T
+            import tvm_ffi
+            from tilelang.jit.adapter.tvm_ffi import TVMFFIKernelAdapter
+            from testing.musa.common.basic.test_common_tvm_ffi_stream import _program
+
+            tilelang.enable_cache()
+            generic_calls = []
+            original_convert = TVMFFIKernelAdapter._convert_torch_func
+
+            def counted_convert(self):
+                forward = original_convert(self)
+                def call(*args):
+                    generic_calls.append(self)
+                    return forward(*args)
+                return call
+
+            TVMFFIKernelAdapter._convert_torch_func = counted_convert
+
+            @tilelang.jit(target="musa", execution_backend="tvm_ffi")
+            def affine(A, B, scale: T.float32):
+                N = T.const("N")
+                A: T.Tensor[[N], "float32"]
+                B: T.Tensor[[N], "float32"]
+                with T.Kernel(T.ceildiv(N, 128), threads=128) as block:
+                    for i in T.Parallel(128):
+                        B[block * 128 + i] = A[block * 128 + i] * scale + 1
+
+            @tilelang.jit(target="musa", execution_backend="tvm_ffi")
+            def pair(A, B, C):
+                N = T.const("N")
+                A: T.Tensor[[N], "float32"]
+                B: T.Tensor[[N], "float32"]
+                C: T.Tensor[[N], "float32"]
+                with T.Kernel(T.ceildiv(N, 128), threads=128) as block:
+                    for i in T.Parallel(128):
+                        B[block * 128 + i] = A[block * 128 + i] + 1
+                        C[block * 128 + i] = A[block * 128 + i] - 1
+
+            @tilelang.jit(target="musa", execution_backend="tvm_ffi")
+            def allocated(A):
+                N = T.const("N")
+                A: T.Tensor[[N], "float32"]
+                B = T.empty((N,), "float32")
+                with T.Kernel(T.ceildiv(N, 128), threads=128) as block:
+                    for i in T.Parallel(128):
+                        B[block * 128 + i] = A[block * 128 + i] + 1
+                return B
+
+            kernel = affine.compile(N=256)
+            cached = kernel.adapter.executable is not None
+            assert cached == (sys.argv[1] == "cached"), "expected fresh/cache adapter path"
+            stream = torch.musa.Stream()
+            with torch.musa.stream(stream):
+                x = torch.arange(256, dtype=torch.float32, device="musa")
+                output = torch.empty_like(x)
+                assert kernel(x, output, 2.0) == []
+                alias = x.clone()
+                assert kernel(alias, alias, 2.0) == []
+            stream.synchronize()
+            torch.testing.assert_close(output, x * 2 + 1, rtol=0, atol=0)
+            torch.testing.assert_close(alias, x * 2 + 1, rtol=0, atol=0)
+            assert not generic_calls, "provided outputs must bypass argument repacking"
+
+            a_ffi = tvm_ffi.from_dlpack(x)
+            b_ffi = tvm_ffi.from_dlpack(output)
+            assert kernel(a_ffi, output, 3.0) == []
+            torch.musa.synchronize()
+            torch.testing.assert_close(output, x * 3 + 1, rtol=0, atol=0)
+            assert not generic_calls
+
+            # All-FFI inputs and explicit streams retain the scoped fallback.
+            assert kernel(a_ffi, b_ffi, 4.0) == []
+            torch.musa.synchronize()
+            torch.testing.assert_close(output, x * 4 + 1, rtol=0, atol=0)
+            assert generic_calls == [kernel.adapter]
+            assert kernel(x, output, 5.0, stream=int(stream.musa_stream)) == []
+            stream.synchronize()
+            torch.testing.assert_close(output, x * 5 + 1, rtol=0, atol=0)
+            assert generic_calls == [kernel.adapter, kernel.adapter]
+            generic_calls.clear()
+
+            with pytest.raises(ValueError, match="expected 3 inputs"):
+                kernel(x, output)
+            with pytest.raises(TypeError, match="raw integer pointer"):
+                kernel(x, output, 2.0, stream=True)
+            with pytest.raises(ValueError, match="non-negative"):
+                kernel(x, output, 2.0, stream=-1)
+            with pytest.raises(ValueError, match="MUSA kernel expects MUSA tensors"):
+                kernel(x.cpu(), output, 2.0)
+            with pytest.raises((RuntimeError, TypeError, ValueError)):
+                kernel(x.to(torch.float16), output, 2.0)
+            with pytest.raises((RuntimeError, TypeError, ValueError)):
+                kernel(torch.empty(257, device="musa"), output, 2.0)
+
+            outputs = [torch.empty_like(x), torch.empty_like(x)]
+            assert pair.compile(N=256)(x, *outputs) == []
+            dynamic = tilelang.compile(_program(dynamic=True), target="musa", execution_backend="tvm_ffi")
+            for size in (17, 389):
+                values = torch.arange(size, dtype=torch.float32, device="musa")
+                result = torch.empty_like(values)
+                assert dynamic(values, result, 7) == []
+                torch.musa.synchronize()
+                torch.testing.assert_close(result, values + 7, rtol=0, atol=0)
+            assert not generic_calls
+
+            allocated_kernel = allocated.compile(N=256)
+            automatic = allocated_kernel(x)
+            assert generic_calls == [allocated_kernel.adapter]
+            torch.musa.synchronize()
+            torch.testing.assert_close(outputs[0], x + 1, rtol=0, atol=0)
+            torch.testing.assert_close(outputs[1], x - 1, rtol=0, atol=0)
+            torch.testing.assert_close(automatic, x + 1, rtol=0, atol=0)
+            print(json.dumps({"phase": sys.argv[1], "cached": cached,
+                "python": sys.executable, "tilelang": tilelang.__file__,
+                "native_library": tilelang._LIB_PATH}), flush=True)
+            """
+        )
+    )
+    repo = Path(__file__).resolve().parents[4]
+    env = os.environ.copy()
+    env.update(
+        PYTHONPATH=str(repo),
+        TILELANG_DISABLE_CACHE="0",
+        TILELANG_CACHE_DIR=str(tmp_path / "tilelang-cache"),
+        TVM_FFI_CACHE_DIR=str(tmp_path / "ffi-cache"),
+    )
+    for phase in ("fresh", "cached"):
+        result = subprocess.run([sys.executable, str(script), phase], cwd=repo, env=env, text=True, capture_output=True, timeout=300)
+        assert result.returncode == 0, result.stdout + result.stderr
