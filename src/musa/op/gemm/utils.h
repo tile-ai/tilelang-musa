@@ -71,13 +71,29 @@ TryWarpPartition(const GemmWarpPolicyNode &policy, int M, int N, int block_size,
 inline bool MatchMatrixRegion(const tirx::BufferRegion &region, int64_t rows,
                               int64_t columns, bool full,
                               bool require_inbounds = true) {
-  if (!region.defined() || !region->buffer->strides.empty())
+  if (!region.defined())
     return false;
   const auto &shape = region->buffer->shape;
   const auto &ranges = region->region;
   if (shape.size() < 2 || ranges.size() != shape.size())
     return false;
   arith::Analyzer analyzer;
+  const auto &strides = region->buffer->strides;
+  if (!strides.empty()) {
+    if ((region->buffer.scope() != "shared" &&
+         region->buffer.scope() != "shared.dyn") ||
+        strides.size() != shape.size())
+      return false;
+    // Shared reshape views record compact strides explicitly. They have the
+    // same addressing as an implicit compact buffer; pitched views still
+    // require an implementation that understands their physical strides.
+    PrimExpr expected_stride = IntImm(shape.back().dtype(), 1);
+    for (size_t axis = shape.size(); axis-- > 0;) {
+      if (!analyzer.CanProveEqual(strides[axis], expected_stride))
+        return false;
+      expected_stride = expected_stride * shape[axis];
+    }
+  }
   auto equal = [&](const PrimExpr &value, int64_t expected) {
     return analyzer.CanProveEqual(value, IntImm(value.dtype(), expected));
   };

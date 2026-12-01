@@ -67,8 +67,16 @@ class GemmMP31WMMA(GemmBase):
             raise ValueError("MP31 WMMA shared/shared requires a full 2D C fragment")
         if self.is_gemm_ss():
             for region in (self.ARegion, self.BRegion):
-                if region.buffer.strides:
-                    raise ValueError("MP31 WMMA shared/shared requires dense operand buffers")
+                buffer = region.buffer
+                if buffer.strides:
+                    if len(buffer.strides) != len(buffer.shape):
+                        raise ValueError("MP31 WMMA shared/shared requires dense operand buffers")
+                    analyzer = tvm.arith.Analyzer()
+                    expected_stride = 1
+                    for extent, stride in reversed(list(zip(buffer.shape, buffer.strides))):
+                        if not analyzer.can_prove_equal(stride, expected_stride):
+                            raise ValueError("MP31 WMMA shared/shared requires dense operand buffers")
+                        expected_stride = expected_stride * extent
                 if any(_as_int(r.extent, "leading region extent") != 1 for r in region.region[:-2]):
                     raise ValueError("MP31 WMMA shared/shared requires singleton leading regions")
 
