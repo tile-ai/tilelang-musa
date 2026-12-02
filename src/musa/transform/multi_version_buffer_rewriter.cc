@@ -79,7 +79,7 @@ Layout ExpandAnnotatedLayoutForMultiVersionedBuffer(const Layout &layout,
 
 bool UpdateExpandedLayoutMapForRemappedAllocs(
     const std::vector<std::pair<Buffer, Buffer>> &remapped_allocs,
-    Map<String, Any> *annotations) {
+    const Map<Buffer, Buffer> &buffer_remap, Map<String, Any> *annotations) {
   if (remapped_allocs.empty() || !annotations->count(attr::kLayoutMap)) {
     return false;
   }
@@ -104,6 +104,45 @@ bool UpdateExpandedLayoutMapForRemappedAllocs(
     Layout layout = updated_layout_map[old_buffer->data];
     Layout expanded = ExpandAnnotatedLayoutForMultiVersionedBuffer(
         layout, old_buffer, new_buffer);
+    if (!expanded.defined() && old_buffer->strides.empty()) {
+      // The annotation can describe a full reshape view of the allocation.
+      // Extend that view's input dimensions rather than treating its layout
+      // as though it had the allocation's original rank.
+      auto storage_bits = [](const Buffer &buffer) {
+        PrimExpr bits = Integer(buffer->dtype.bits() * buffer->dtype.lanes());
+        for (const PrimExpr &extent : buffer->shape) {
+          bits = bits * extent;
+        }
+        return bits;
+      };
+      arith::Analyzer analyzer;
+      for (const auto &[view, replacement] : buffer_remap) {
+        if (!view->data.same_as(old_buffer->data) ||
+            !analyzer.CanProveEqual(view->elem_offset, 0) ||
+            !analyzer.CanProveEqual(storage_bits(view),
+                                    storage_bits(old_buffer))) {
+          continue;
+        }
+        bool compact =
+            view->strides.empty() || view->strides.size() == view->shape.size();
+        PrimExpr expected_stride = Integer(1);
+        for (size_t axis = view->shape.size(); axis > 0 && compact; --axis) {
+          if (!view->strides.empty()) {
+            compact = analyzer.CanProveEqual(view->strides[axis - 1],
+                                             expected_stride);
+          }
+          expected_stride = expected_stride * view->shape[axis - 1];
+        }
+        if (!compact) {
+          continue;
+        }
+        expanded = ExpandAnnotatedLayoutForMultiVersionedBuffer(layout, view,
+                                                                replacement);
+        if (expanded.defined()) {
+          break;
+        }
+      }
+    }
     if (!expanded.defined()) {
       continue;
     }
@@ -324,13 +363,36 @@ public:
     for (auto [buffer, _] : rewriter.buffer_lca_) {
       Var buffer_var = buffer->data;
       rewriter.buffer_data_to_buffer_.Set(buffer_var, buffer);
+      rewriter.buffer_views_.push_back(buffer);
     }
+    // A reshape is a distinct Buffer over the same allocation. Prefer the
+    // allocation when identifying dependencies and sizing pipeline stages.
+    PostOrderVisit(f->body, [&](const ObjectRef &obj) {
+      auto record_allocation = [&](const Buffer &buffer) {
+        rewriter.allocated_buffers_.Set(buffer->data, buffer);
+        rewriter.buffer_data_to_buffer_.Set(buffer->data, buffer);
+      };
+      if (const auto *block = obj.as<SBlockNode>()) {
+        for (const Buffer &buffer : block->alloc_buffers) {
+          record_allocation(buffer);
+        }
+      } else if (const auto *alloc = obj.as<AllocBufferNode>()) {
+        record_allocation(alloc->buffer);
+      } else if (const auto *decl = obj.as<DeclBufferNode>()) {
+        rewriter.buffer_views_.push_back(decl->buffer);
+      }
+    });
     f.CopyOnWrite()->body = rewriter(f->body);
+    f.CopyOnWrite()->body = rewriter.RewriteDeclarations(f->body);
     return f;
   }
 
 private:
   explicit MultiVersionBufferRewriter() = default;
+
+  Buffer CanonicalBuffer(const Buffer &view) const {
+    return allocated_buffers_.Get(view->data).value_or(view);
+  }
 
   Array<Buffer> GetVersionedBuffers(const Array<Stmt> &seq_stmt,
                                     const Array<Buffer> &scoped_buffers) {
@@ -444,26 +506,31 @@ private:
                          (roles[i] == Role::kBoth && !copy_stage);
       if (is_producer) {
         for (BufferRegion br : writes[i]) {
-          producer_used.insert(br->buffer.get());
+          producer_used.insert(CanonicalBuffer(br->buffer).get());
         }
       }
       if (is_consumer) {
         for (BufferRegion br : reads[i]) {
-          consumer_used.insert(br->buffer.get());
+          consumer_used.insert(CanonicalBuffer(br->buffer).get());
         }
       }
       for (BufferRegion br : writes[i]) {
-        const BufferNode *buf = br->buffer.get();
+        const BufferNode *buf = CanonicalBuffer(br->buffer).get();
         if (!first_write_index.count(buf)) {
           first_write_index[buf] = i;
         }
       }
       for (BufferRegion br : reads[i]) {
-        last_read_index[br->buffer.get()] = i;
+        last_read_index[CanonicalBuffer(br->buffer).get()] = i;
       }
     }
     Array<Buffer> versioned_buffers;
-    for (Buffer buffer : scoped_buffers) {
+    std::unordered_set<const BufferNode *> visited;
+    for (const Buffer &view : scoped_buffers) {
+      Buffer buffer = CanonicalBuffer(view);
+      if (!visited.insert(buffer.get()).second) {
+        continue;
+      }
       if (consumer_used.count(buffer.get()) &&
           producer_used.count(buffer.get())) {
         versioned_buffers.push_back(buffer);
@@ -611,6 +678,77 @@ private:
         buffer_data_to_buffer_.Set(buffer_var, buffer);
       }
     }
+    VersionAliasViews();
+  }
+
+  void VersionAliasViews() {
+    arith::Analyzer analyzer;
+    for (const Buffer &view : buffer_views_) {
+      if (buffer_remap_.count(view)) {
+        continue;
+      }
+      Buffer root = CanonicalBuffer(view);
+      auto replacement = buffer_remap_.Get(root);
+      if (!replacement || root.same_as(view) ||
+          root.scope() == "shared.barrier") {
+        continue;
+      }
+      const Buffer &storage = replacement.value();
+      auto node = make_object<BufferNode>(*view.get());
+      Array<PrimExpr> strides = view->strides;
+      if (strides.empty()) {
+        PrimExpr stride = Integer(1);
+        for (size_t axis = view->shape.size(); axis > 0; --axis) {
+          strides.insert(strides.begin(), stride);
+          stride *= view->shape[axis - 1];
+        }
+      }
+      PrimExpr stage_stride =
+          storage->strides.empty()
+              ? foldl([](PrimExpr a, PrimExpr b, Span) { return a * b; },
+                      Integer(1), root->shape)
+              : storage->strides[0];
+      PrimExpr stage_bits =
+          stage_stride * Integer(root->dtype.bits() * root->dtype.lanes());
+      int view_bits = view->dtype.bits() * view->dtype.lanes();
+      ICHECK(
+          analyzer.CanProveEqual(floormod(stage_bits, Integer(view_bits)), 0))
+          << "Pipeline alias stage stride must align to its element size";
+      strides.insert(strides.begin(), floordiv(stage_bits, Integer(view_bits)));
+      node->strides = std::move(strides);
+      node->shape.insert(node->shape.begin(), storage->shape[0]);
+      buffer_remap_.Set(view, Buffer(node));
+    }
+  }
+
+  Stmt RewriteDeclarations(const Stmt &body) const {
+    class DeclarationRewriter : public StmtExprMutator {
+    public:
+      explicit DeclarationRewriter(const Map<Buffer, Buffer> &replacements)
+          : replacements_(replacements) {}
+
+    private:
+      Stmt VisitStmt_(const DeclBufferNode *op) final {
+        if (auto replacement = replacements_.Get(op->buffer)) {
+          auto node = make_object<DeclBufferNode>(*op);
+          node->buffer = replacement.value();
+          return DeclBuffer(node);
+        }
+        return GetRef<Stmt>(op);
+      }
+
+      Stmt VisitStmt_(const AllocBufferNode *op) final {
+        if (auto replacement = replacements_.Get(op->buffer)) {
+          auto node = make_object<AllocBufferNode>(*op);
+          node->buffer = replacement.value();
+          return AllocBuffer(node);
+        }
+        return GetRef<Stmt>(op);
+      }
+
+      Map<Buffer, Buffer> replacements_;
+    };
+    return DeclarationRewriter(buffer_remap_)(body);
   }
 
   PrimExpr CurrentVersionIndex() const { return version_index_; }
@@ -636,7 +774,8 @@ private:
 
     if (!remapped_allocs.empty()) {
       auto ann = block->annotations;
-      if (UpdateExpandedLayoutMapForRemappedAllocs(remapped_allocs, &ann)) {
+      if (UpdateExpandedLayoutMapForRemappedAllocs(remapped_allocs,
+                                                   buffer_remap_, &ann)) {
         block.CopyOnWrite()->annotations = std::move(ann);
       }
     }
@@ -922,6 +1061,8 @@ private:
   // loop.
   std::vector<const StmtNode *> stmt_stack_;
   Map<Var, Buffer> buffer_data_to_buffer_;
+  Map<Var, Buffer> allocated_buffers_;
+  Array<Buffer> buffer_views_;
   Map<Buffer, Optional<Stmt>> buffer_lca_;
   Map<Buffer, Buffer> buffer_remap_;
   // Remember each block's alloc list so the loop can see buffers defined in

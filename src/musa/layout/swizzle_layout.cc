@@ -35,10 +35,8 @@ bool HasSamePhysicalMapping(const Layout &layout, const Layout &candidate) {
                                 candidate->ForwardLinearized(indices));
 }
 
-
 PrimExpr MakeSwizzledLinearIndex(PrimExpr row, PrimExpr col, int rows, int cols,
-                                 int element_size,
-                                 const SwizzleLayout &swizzle,
+                                 int element_size, const SwizzleLayout &swizzle,
                                  PrimExpr plane_byte_offset) {
   const int element_bytes = element_size / 8;
   const int sg = static_cast<int>(swizzle.swizzle_granularity);
@@ -244,6 +242,30 @@ SwizzleLayout AnalyzeSwizzleLayout(const tirx::Buffer &buffer,
       Layout candidate(buffer->shape, input_vars, output);
       if (HasSamePhysicalMapping(layout, candidate))
         return {sg, SwizzleStride::k256B, SwizzleLine::k256B, panel};
+    }
+  }
+  // A compact reshape can put singleton axes between the matrix dimensions.
+  // Analyze the equivalent matrix shape instead of treating every short row
+  // as a separate swizzle plane. Keep the physical-address equivalence check.
+  Array<PrimExpr> compact_shape;
+  for (const PrimExpr &extent : buffer->shape) {
+    if (!is_one(extent))
+      compact_shape.push_back(extent);
+  }
+  if (buffer->strides.empty() && compact_shape.size() >= 2 &&
+      compact_shape.size() < buffer->shape.size()) {
+    auto product = [](const Array<PrimExpr> &shape) {
+      PrimExpr size = Integer(1);
+      for (const PrimExpr &extent : shape)
+        size = size * extent;
+      return size;
+    };
+    arith::Analyzer analyzer;
+    if (analyzer.CanProveEqual(product(layout->InputShape()),
+                               product(compact_shape))) {
+      auto node = make_object<BufferNode>(*buffer.get());
+      node->shape = compact_shape;
+      return AnalyzeSwizzleLayout(Buffer(node), layout->Reshape(compact_shape));
     }
   }
   return {SwizzleGranularity::kNone, SwizzleStride::k256B, SwizzleLine::k256B};
