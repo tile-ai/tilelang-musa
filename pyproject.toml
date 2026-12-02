@@ -129,6 +129,7 @@ cmake.args = ["-G", "Ninja"]
 [tool.scikit-build.sdist]
 include = [
     "./VERSION",
+    "./VERSION_PATCH",
     ".git_commit.txt",
     "./LICENSE",
     "THIRDPARTYNOTICES.txt",

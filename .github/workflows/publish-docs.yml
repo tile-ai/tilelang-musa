@@ -13,7 +13,7 @@ jobs:
   docs:
     name: Build and Publish Docs
     if: |
-      github.repository_owner == 'tile-ai' &&
+      github.repository == 'tile-ai/tilelang' &&
       (
         (
           github.event_name == 'pull_request_target' &&

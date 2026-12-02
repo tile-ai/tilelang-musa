@@ -50,11 +50,12 @@ env:
   PIP_CACHE_DIR: "${{ github.workspace }}/.cache/pip" # to be updated
   UV_CACHE_DIR: "${{ github.workspace }}/.cache/uv" # to be updated
 
+# These distributions and publication targets belong to upstream TileLang.
 jobs:
   build-sdist:
     name: Build SDist
     if: |
-      github.repository_owner == 'tile-ai' &&
+      github.repository == 'tile-ai/tilelang' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: macos-latest
     timeout-minutes: 30
@@ -113,7 +114,7 @@ jobs:
   build-wheels:
     name: Build wheels for Python ${{ matrix.target.python_version }} on ${{ matrix.target.runner }} with ${{ matrix.target.toolkit }}
     if: |
-      github.repository_owner == 'tile-ai' &&
+      github.repository == 'tile-ai/tilelang' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     strategy:
       matrix:
@@ -462,7 +463,7 @@ jobs:
     # not in the needs-chain of publish-pypi: an offline self-hosted runner
     # must not be able to block a release.
     if: |
-      github.repository_owner == 'tile-ai' &&
+      github.repository == 'tile-ai/tilelang' &&
       (github.event_name != 'pull_request' || contains(github.event.pull_request.title, '[Release]'))
     needs: [build-wheels]
     strategy:
@@ -607,7 +608,7 @@ jobs:
     # GitHub publication; publish-obs and publish-pypi are deliberately not
     # gated on the (offline) self-hosted runners.
     if: |
-      github.repository_owner == 'tile-ai' &&
+      github.repository == 'tile-ai/tilelang' &&
       (github.event_name != 'pull_request' || contains(github.event.pull_request.title, '[Release]'))
     needs: [build-wheels]
     runs-on: linux-amd64-a5-4
@@ -774,7 +775,9 @@ jobs:
   list-artifacts:
     name: List artifacts
     # Not PR to save artifact storage, as artifacts are only needed for releases.
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.title, '[Release]')
+    if: |
+      github.repository == 'tile-ai/tilelang' &&
+      (github.event_name != 'pull_request' || contains(github.event.pull_request.title, '[Release]'))
     runs-on: ubuntu-latest
     needs: [build-sdist, build-wheels]
     timeout-minutes: 15
@@ -806,7 +809,9 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    if: github.event_name == 'release' && github.event.action == 'published'
+    if: |
+      github.repository == 'tile-ai/tilelang' &&
+      github.event_name == 'release' && github.event.action == 'published'
     runs-on: ubuntu-latest
     needs: [list-artifacts]
     timeout-minutes: 15
@@ -848,7 +853,7 @@ jobs:
     # mirror. publish-pypi is deliberately NOT gated on the (offline)
     # self-hosted runners, so a release cannot be blocked.
     if: |
-      github.repository_owner == 'tile-ai' &&
+      github.repository == 'tile-ai/tilelang' &&
       (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
     needs: [build-wheels]
     runs-on: ubuntu-latest
@@ -1076,7 +1081,7 @@ jobs:
     # Runs in parallel with publish-obs so an outage on one mirror does not
     # block the other.
     if: |
-      github.repository_owner == 'tile-ai' &&
+      github.repository == 'tile-ai/tilelang' &&
       (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
     needs: [test-wheels-gpu, test-wheels-ascend]
     runs-on: ubuntu-latest

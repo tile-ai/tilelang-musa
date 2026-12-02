@@ -11,18 +11,22 @@ TileLang MUSA adapts [TileLang](https://github.com/tile-ai/tilelang) for Moore T
 
 This source version is based on TileLang **0.1.16**. The Python package is named `tilelang_musa` and is imported as `tilelang`. Use `target="musa"` when compiling kernels, import `torch_musa` to register the PyTorch backend, and create tensors with `device="musa"`.
 
+By default, builds from a Git checkout use versions such as `0.1.16+musa.1.git<hash>`: `musa.1` identifies the MUSA package revision and `git<hash>` records the first eight characters of the source commit. The base version is maintained in `VERSION` and the MUSA revision in `VERSION_PATCH`. See [wheel packaging](./docs/musa/guides/installation.md#构建-wheel) for version-label options.
+
 MUSA-specific interfaces cover memory access, synchronization, layouts, and math operations. MP31-specific interfaces include TME transfers and SQMMA matrix operations; see the [API reference](./docs/musa/interface/index.md) for their supported types, layouts, and synchronization requirements.
 
 ## Installation
 
 Prepare a Linux environment with Python 3.10 or newer, a compatible MUSA driver and SDK, and matching PyTorch and `torch_musa` packages. Check that `mcc` is available and `torch.musa.is_available()` returns `True`. See the [installation guide](./docs/musa/guides/installation.md) for SDK and PyTorch setup, custom SDK paths, Debug builds, and wheel packaging.
 
-From the root of this source checkout, initialize its public dependencies:
+Clone the `v0.1.16` source branch and its pinned public dependencies:
 
 ```bash
-git submodule sync --recursive
-git submodule update --init --recursive
+git clone --recursive --branch v0.1.16 https://github.com/tile-ai/tilelang-musa.git
+cd tilelang-musa
 ```
+
+For an existing checkout of this branch, run `git submodule sync --recursive` and `git submodule update --init --recursive` from the repository root.
 
 Install the prebuilt MUSA TVM-FFI package and the TileLang dependencies in the same Python environment:
 
@@ -92,9 +96,14 @@ def main():
     a = torch.randn((M, K), dtype=torch.float16, device="musa")
     b = torch.randn((K, N), dtype=torch.float16, device="musa")
     kernel = matmul.compile(
-        M=M, N=N, K=K,
-        block_M=256, block_N=256, block_K=64,
-        num_stages=3, threads=512,
+        M=M,
+        N=N,
+        K=K,
+        block_M=256,
+        block_N=256,
+        block_K=64,
+        num_stages=3,
+        threads=512,
     )
     c = kernel(a, b)
     torch.musa.synchronize()

@@ -94,10 +94,11 @@ jobs:
             exit 1
           fi
 
+  # Keep upstream GPU jobs out of the MUSA repository; the lint job is shared.
   tests:
     name: Test for Python ${{ matrix.python-version }} with ${{ matrix.runner.toolkit }} (on ${{ matrix.runner.name }})
     if: |
-      github.repository_owner == 'tile-ai' &&
+      github.repository == 'tile-ai/tilelang' &&
       needs.lint.outputs.run_tests == 'true' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     needs: [lint]
@@ -494,7 +495,7 @@ jobs:
   ascend:
     name: Test for ${{ matrix.backend.name }}
     if: |
-      github.repository_owner == 'tile-ai' &&
+      github.repository == 'tile-ai/tilelang' &&
       needs.lint.outputs.run_tests == 'true' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     needs: [lint]
@@ -687,7 +688,7 @@ jobs:
   cutedsl:
     name: Test for CuTeDSL with Python 3.12 and CUDA-auto (on self-hosted-nvidia)
     if: |
-      github.repository_owner == 'tile-ai' &&
+      github.repository == 'tile-ai/tilelang' &&
       needs.lint.outputs.run_tests == 'true' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     needs: [lint]

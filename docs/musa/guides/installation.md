@@ -12,9 +12,29 @@ MUSA SDK 从[摩尔线程开发者平台](https://developer.mthreads.com/resourc
 
 使用自定义 SDK 路径时设置 `MUSA_HOME`、`MUSA_PATH`，并将 SDK 的工具目录加入 `PATH`。
 
+本分支 MP31 验证使用以下环境组合。该记录用于复现，不代表最低版本要求或其他架构的验证结论。
+
+| 组件 | 验证环境 |
+| --- | --- |
+| GPU | MP31（MTT S5000） |
+| 系统和 Python | Linux x86_64、Python 3.10 |
+| MUSA 驱动 | 3.3.5-server |
+| MUSA 编译器 | MCC 5.3.0 |
+| PyTorch / torch_musa | 2.9.1 / 2.9.1 |
+| MUSA TVM-FFI | 0.1.11.post1+musa.1 |
+
+SDK、驱动及 PyTorch / `torch_musa` 需按对应发布说明配套安装；仅版本名称相同不代表不同构建之间完全兼容。
+
 ## 准备源码
 
-从 [TileLang MUSA 公开源码仓库](https://github.com/tile-ai/tilelang-musa)获取需要安装的源码版本，在源码根目录初始化第三方依赖：
+从 [TileLang MUSA 公开源码仓库](https://github.com/tile-ai/tilelang-musa)克隆 `v0.1.16` 分支及其固定的公开依赖：
+
+```Shell
+git clone --recursive --branch v0.1.16 https://github.com/tile-ai/tilelang-musa.git
+cd tilelang-musa
+```
+
+已有该分支的源码检出时，在源码根目录同步并初始化依赖：
 
 ```Shell
 git submodule sync --recursive
@@ -94,6 +114,8 @@ python -m build --wheel --no-isolation \
 ```
 
 构建结果写入 `dist/`。上述命令使用当前 Python 环境中已安装的构建依赖。
+
+从 Git 源码构建时，默认版本格式为 `0.1.16+musa.1.git<hash>`，其中 `musa.1` 是 MUSA 包修订号，`<hash>` 是源码 commit 的前八位。维护修订号时修改根目录的 `VERSION_PATCH`。设置 `NO_GIT_VERSION=ON` 可省略 Git hash；设置 `NO_VERSION_LABEL=ON` 则省略整个 `+` 后缀，仅保留基础版本号。需要同时保留修订号和 Git hash 时，不要开启这两个选项。
 
 安装生成的 wheel：
 

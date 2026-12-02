@@ -8,7 +8,7 @@ on:
 jobs:
   remind:
     runs-on: ubuntu-latest
-    if: github.repository_owner == 'tile-ai'
+    if: github.repository == 'tile-ai/tilelang'
     steps:
       - name: Remind
         uses: actions/github-script@v9

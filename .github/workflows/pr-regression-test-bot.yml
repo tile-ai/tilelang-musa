@@ -34,7 +34,7 @@ jobs:
   permissions-check:
     name: Check bot permissions
     if: |
-      github.repository_owner == 'tile-ai' &&
+      github.repository == 'tile-ai/tilelang' &&
       github.event.issue.pull_request &&
       (contains(github.event.comment.body, '@regression-perf'))
     runs-on: ubuntu-latest
@@ -56,6 +56,7 @@ jobs:
           exit 1
 
   pr-regression:
+    if: github.repository == 'tile-ai/tilelang'
     name: Performance regression test between PR and main
     needs: [permissions-check]
     runs-on: ${{ matrix.runner.tags }}
