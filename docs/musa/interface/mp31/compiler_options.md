@@ -118,3 +118,24 @@ pass_configs = {"tl.enable_musa_tma_prefetch": True}
 	kernel = tilelang.compile(func, target="musa",
 	    pass_configs={"tl.enable_musa_tma_prefetch": True})
 	```
+
+## `tl.musa_conjugate_bridge`
+
+```Python
+pass_configs = {"tl.musa_conjugate_bridge": True}
+```
+
+* 功能：在 MP31 上为级联 GEMM（如 FlashAttention / Causal GQA）自动启用片上共轭列置换桥接、向量化 `P_shared` 写回、在线 `reduce_max` 向量化归约及掩码场景消费者同步优化
+* 参数：bool；默认 False。
+* 返回值：不单独返回值。
+* 使用注意：不修改外部张量排布，仅在检测到合法的列置换等变级联 GEMM 模式时生效；其余算子保持原样。支持 `tl.disable_warp_specialized=True` 非 WS 回退。
+* 使用示例：
+	```Python
+	kernel = tilelang.compile(func, target="musa",
+	    pass_configs={
+	        "tl.enable_fast_math": True,
+	        "tl.enable_musa_burst": True,
+	        "tl.enable_reduce_burst": True,
+	        "tl.musa_conjugate_bridge": True,
+	    })
+	```

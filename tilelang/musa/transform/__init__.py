@@ -1,6 +1,12 @@
 """MUSA-specific transformation frontends."""
 
 from .. import _ffi_api
+from .conjugate_bridge import (
+    ConjugateBridge,
+    LowerMaskedConsumerBarrier,
+    PruneDisjointSharedSync,
+    VectorizeLocalMaxMerge,
+)
 from .prepare_wmma_layouts import PrepareWmmaLayouts
 from .decouple_type_cast import DecoupleTypeCast
 
@@ -91,9 +97,13 @@ def MergeAsyncCopy():
 
 
 __all__ = [
+    "ConjugateBridge",
     "DecoupleTypeCast",
     "LowerLDGSTG",
+    "LowerMaskedConsumerBarrier",
     "PrepareWmmaLayouts",
+    "PruneDisjointSharedSync",
+    "VectorizeLocalMaxMerge",
     "LowerLSUCopyHints",
     "PrepareLSUCacheHint",
     "LowerLSUCacheHint",
