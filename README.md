@@ -48,48 +48,73 @@ TVM is built from the pinned [MooreThreads/tvm_musa](https://github.com/MooreThr
 
 ## Quick Start
 
-The following example compiles a vector-add kernel, runs it on MUSA tensors, checks the result against PyTorch, and prints the generated MUSA source. The final tile is incomplete, so the kernel guards its memory accesses.
+The following FP16 GEMM example uses the MP31 (MTT S5000) configuration from the [dense GEMM benchmark](./testing/musa/mp31/benchmark/test_dense_fp16_gemm.py): 256 x 256 x 64 tiles, three pipeline stages, 512 threads, and FP32 accumulation. It computes `C = A @ B`, checks the result against `torch.mm`, and compares their execution times.
+
+The default matrices use approximately 592 MiB for A, B, and C; allow additional memory for the reference output, runtime, and profiler. The tile settings are an MP31 preset. See the [API reference](./docs/musa/interface/index.md) for architecture-specific requirements.
 
 ```python
 import torch
 import torch_musa  # Register the MUSA backend.
 import tilelang
 import tilelang.language as T
+from tilelang.profiler import do_bench
 
 
-@tilelang.jit(target="musa", execution_backend="tvm_ffi")
-def vector_add(A, B, block=256):
-    N = T.const("N")
-    A: T.Tensor((N,), "float32")
-    B: T.Tensor((N,), "float32")
-    C = T.empty((N,), "float32")
-    with T.Kernel(T.ceildiv(N, block), threads=128) as bx:
-        for i in T.Parallel(block):
-            index = bx * block + i
-            if index < N:
-                C[index] = A[index] + B[index]
+@tilelang.jit(
+    target="musa",
+    execution_backend="cython",
+    pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: False},
+)
+def matmul(A, B, block_M, block_N, block_K, num_stages, threads):
+    M, N, K = T.const("M N K")
+    A: T.Tensor((M, K), "float16")
+    B: T.Tensor((K, N), "float16")
+    C = T.empty((M, N), "float16")
+
+    with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads) as (bx, by):
+        T.use_swizzle(panel_size=4, order="column")
+        A_shared = T.alloc_shared((block_M, block_K), "float16")
+        B_shared = T.alloc_shared((block_K, block_N), "float16")
+        C_local = T.alloc_fragment((block_M, block_N), "float32")
+        T.clear(C_local)
+        for k in T.Pipelined(T.ceildiv(K, block_K), num_stages=num_stages):
+            T.copy(A[by * block_M, k * block_K], A_shared)
+            T.copy(B[k * block_K, bx * block_N], B_shared)
+            T.gemm(A_shared, B_shared, C_local, policy=T.GemmWarpPolicy.Square)
+        T.copy(C_local, C[by * block_M, bx * block_N])
+
     return C
 
 
 def main():
     torch.manual_seed(0)
-    n = 4097
-    a = torch.randn(n, dtype=torch.float32, device="musa")
-    b = torch.randn_like(a)
-
-    kernel = vector_add.compile(N=n, block=256)
+    M, N, K = 8192, 7168, 16384
+    a = torch.randn((M, K), dtype=torch.float16, device="musa")
+    b = torch.randn((K, N), dtype=torch.float16, device="musa")
+    kernel = matmul.compile(
+        M=M, N=N, K=K,
+        block_M=256, block_N=256, block_K=64,
+        num_stages=3, threads=512,
+    )
     c = kernel(a, b)
     torch.musa.synchronize()
-    torch.testing.assert_close(c, a + b, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(c, torch.mm(a, b), rtol=1e-2, atol=1e-2)
     print("correctness: pass")
-    print(kernel.get_kernel_source())
+
+    torch_ms = do_bench(lambda: torch.mm(a, b), warmup=25, rep=150, return_mode="median", device="musa:0")
+    tilelang_ms = do_bench(lambda: kernel(a, b), warmup=25, rep=150, return_mode="median", device="musa:0")
+    print(f"torch.mm: {torch_ms:.3f} ms, {2 * M * N * K / (torch_ms * 1e9):.1f} TFLOPS")
+    print(f"TileLang: {tilelang_ms:.3f} ms, {2 * M * N * K / (tilelang_ms * 1e9):.1f} TFLOPS")
+    print(f"speedup (torch / TileLang): {torch_ms / tilelang_ms:.3f}x")
 
 
 if __name__ == "__main__":
     main()
 ```
 
-Save the example as `vector_add.py` and run `python vector_add.py` after installation. Continue with the [quick-start guide](./docs/musa/guides/quick_start.md) for compilation and invocation details, or the [programming model](./docs/musa/guides/programming_model.md) for GEMM, shared memory, and pipelines.
+Save the example as `matmul.py` and run `python matmul.py` after installation. Compilation happens before timing; both timed callables allocate an FP16 output. The event-based profiler flushes L2 before each sample. A speedup above 1 means TileLang is faster for the measured shape; results depend on hardware, software versions, and matrix dimensions. Run on an otherwise idle GPU.
+
+Use `kernel.get_kernel_source()` to inspect the generated MUSA code. Continue with the [quick-start guide](./docs/musa/guides/quick_start.md) for compilation and invocation details, or the [programming model](./docs/musa/guides/programming_model.md) for shared memory and pipelines.
 
 ## Documentation and Examples
 
