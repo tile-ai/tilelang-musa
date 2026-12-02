@@ -1980,6 +1980,15 @@ void CodeGenMUSA::PrintCallExtern(Type ret_type, ffi::String global_symbol,
     CodeGenC::PrintCallExtern(ret_type, global_symbol, args, skip_first_arg, os);
     return;
   }
+  if (global_symbol == "tl::exp2_f1") {
+    const size_t arg_begin = static_cast<size_t>(skip_first_arg);
+    ICHECK(ret_dtype == DataType::Float(32));
+    ICHECK_EQ(args.size(), arg_begin + 1U);
+    ICHECK(args[arg_begin].dtype() == ret_dtype);
+    need_math_h_ = true;
+    CodeGenC::PrintCallExtern(ret_type, global_symbol, args, skip_first_arg, os);
+    return;
+  }
   if (global_symbol == "tl::vec_exp2_f2" ||
       global_symbol == "tl::vec_exp2_f4") {
     const int lanes = global_symbol == "tl::vec_exp2_f2" ? 2 : 4;

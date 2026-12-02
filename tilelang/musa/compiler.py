@@ -87,10 +87,13 @@ def run_compiler(command, code, target, *, verbose=False):
 def _run_compiler(command, code, target):
     # JIT merges compile_flags into this backend-neutral pass config. Match
     # the MUSA Cython compiler path rather than dropping the device flags.
-    configured = tvm.transform.PassContext.current().config.get("tl.device_compile_flags", [])
+    pass_cfg = tvm.transform.PassContext.current().config
+    configured = pass_cfg.get("tl.device_compile_flags", [])
     if isinstance(configured, str):
         configured = [configured]
     flags = [argument for flag in configured for argument in shlex.split(str(flag))]
+    if pass_cfg.get("tl.enable_fast_math", False) and "-ffast-math" not in flags:
+        flags.append("-ffast-math")
     command = [str(argument) for argument in command]
     output_index = command.index("-o") if "-o" in command else len(command)
     command[output_index:output_index] = flags
