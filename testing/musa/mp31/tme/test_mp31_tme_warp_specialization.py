@@ -641,33 +641,43 @@ def _manual_two_stage_gemm(dtype="float16", reduction=256, use_tme=False):
                 T.copy(c, C[by * 128, bx * 128], prefer_instruction="sync")
 
     config = {"tl.disable_warp_specialized": True, "tl.disable_thread_storage_sync": True}
-    return tilelang.compile(program, target={"kind": "musa", "arch": "mp_31"}, out_idx=[2], pass_configs=config)
+    return tilelang.compile(program, target="musa", out_idx=[2], pass_configs=config)
 
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)
-def test_manual_two_stage_producer_consumer_barriers():
-    kernel = _manual_two_stage_gemm()
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("reduction", [256, 2368])
+@pytest.mark.parametrize("use_tme", [False, True])
+def test_manual_two_stage_producer_consumer_barriers(dtype, reduction, use_tme):
+    # The 37-tile case wraps the two-stage storage ring and barrier parity,
+    # ending on an odd phase. SQMMA completion releases each stage directly.
+    kernel = _manual_two_stage_gemm(dtype=dtype, reduction=reduction, use_tme=use_tme)
     source = kernel.get_kernel_source()
-    assert "tl::cp_async_gs" in source and "tl::tme_barrier_wait(" in source
+    assert ("tl::tme_load(" if use_tme else "tl::cp_async_gs") in source
+    assert "tl::tme_barrier_wait(" in source
     assert "tl::sqmma_ss<" in source and "__launch_bounds__(256, 1)" in source
-    a, b = [torch.randn((256, 256), dtype=torch.float16, device="musa") for _ in range(2)]
-    expected = a @ b
-    for _ in range(3):
-        torch.testing.assert_close(kernel(a, b).cpu(), expected.cpu(), atol=1e-2, rtol=1e-2)
+    for seed in (92465, 92466, 92467):
+        generator = torch.Generator().manual_seed(seed)
+        a = torch.randint(-1, 2, (256, reduction), generator=generator).to(getattr(torch, dtype))
+        b = torch.randint(-1, 2, (reduction, 256), generator=generator).to(getattr(torch, dtype))
+        expected = (a.float() @ b.float()).to(a.dtype)
+        torch.testing.assert_close(kernel(a.to("musa"), b.to("musa")).cpu(), expected, atol=0, rtol=0)
 
 
 @tilelang.testing.requires_musa_compute_version_eq(3, 1)
 @pytest.mark.parametrize("use_tme", [False, True])
-def test_manual_two_stage_fp32_fma_barriers(use_tme):
-    # Reuse each buffer across eight barrier phases without a block-wide sync.
-    kernel = _manual_two_stage_gemm(dtype="float32", reduction=1024, use_tme=use_tme)
+@pytest.mark.parametrize("reduction", [1024, 1088])
+def test_manual_two_stage_fp32_fma_barriers(use_tme, reduction):
+    # FMA remains a separate LSU consumer. Exercise both even and odd final
+    # phases without imposing its synchronization on the SQMMA implementation.
+    kernel = _manual_two_stage_gemm(dtype="float32", reduction=reduction, use_tme=use_tme)
     source = kernel.get_kernel_source()
     assert "tl::tme_barrier_wait(" in source and "tl::tme_barrier_arrive(" in source
     assert "tl::sqmma_ss<" not in source and "tl::wmma_rr<" not in source
     assert ("tl::tme_load(" if use_tme else "tl::cp_async_gs") in source
     for _ in range(10):
-        a = torch.randn((256, 1024), dtype=torch.float32)
-        b = torch.randn((1024, 256), dtype=torch.float32)
+        a = torch.randn((256, reduction), dtype=torch.float32)
+        b = torch.randn((reduction, 256), dtype=torch.float32)
         expected = (a.double() @ b.double()).float()
         result = kernel(a.to("musa"), b.to("musa")).cpu()
         torch.testing.assert_close(result, expected, atol=1e-4, rtol=1e-4)

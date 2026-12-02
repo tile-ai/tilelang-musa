@@ -103,21 +103,27 @@ constexpr int panel_extent(int contiguous_extent, int element_bytes) {
              : kMaxLeadingStrideBytes / element_bytes;
 }
 
-TL_DEVICE int panelized_offset(int outer, int contiguous, int outer_extent,
-                               int contiguous_extent, int panel_size) {
-  const int panel = contiguous / panel_size;
-  const int in_panel = contiguous % panel_size;
+TL_DEVICE unsigned panelized_offset(unsigned outer, unsigned contiguous,
+                                    unsigned outer_extent,
+                                    unsigned contiguous_extent,
+                                    unsigned panel_size) {
+  const unsigned panel = contiguous / panel_size;
+  const unsigned in_panel = contiguous % panel_size;
   return panel * outer_extent * panel_size + outer * panel_size + in_panel;
 }
 
 // Linear logical storage addresses can include alias offsets, leading
 // dimensions, subregions and pipeline stages. Panel pitch belongs to the
 // backing allocation, not the smaller GEMM region.
-TL_DEVICE int storage_offset(int logical, int rows, int cols, int panel) {
+// Valid descriptor offsets are nonnegative and relative to the shared backing
+// allocation. Preserve that range in the arithmetic so power-of-two pitches
+// become shifts/masks instead of signed division correction sequences.
+TL_DEVICE unsigned storage_offset(unsigned logical, unsigned rows, unsigned cols,
+                                  unsigned panel) {
   if (cols == panel) return logical;
-  const int plane_size = rows * cols;
-  const int plane = logical / plane_size;
-  const int within = logical % plane_size;
+  const unsigned plane_size = rows * cols;
+  const unsigned plane = logical / plane_size;
+  const unsigned within = logical % plane_size;
   return plane * plane_size +
          panelized_offset(within / cols, within % cols, rows, cols, panel);
 }
@@ -253,10 +259,10 @@ sqmma_ss(const void *a, const void *b, void *c, unsigned stride_a,
       const int atom_index = inst_n * kInstCountM + inst_m;
       CElement *atom_c = c_base + atom_index * kCElementsPerThread;
       Accumulator accum;
-#pragma unroll
-      for (int i = 0; i < kCElementsPerThread; ++i) {
-        accum.x[i] = atom_c[i];
-      }
+      // Preserve the SDK accumulator as one vector across SQMMA calls.
+      // Element-wise copies scalarize the loop-carried value and introduce
+      // register moves that prevent MCC from optimizing the pipeline loop.
+      __builtin_memcpy(accum.x, atom_c, kCElementsPerThread * sizeof(CElement));
 
 #pragma unroll
       for (int inst_k = 0; inst_k < kInstCountK; ++inst_k) {
@@ -283,10 +289,7 @@ sqmma_ss(const void *a, const void *b, void *c, unsigned stride_a,
                      mt::positive, mt::positive, scale_out);
       }
 
-#pragma unroll
-      for (int i = 0; i < kCElementsPerThread; ++i) {
-        atom_c[i] = accum.x[i];
-      }
+      __builtin_memcpy(atom_c, accum.x, kCElementsPerThread * sizeof(CElement));
     }
   }
   if constexpr (WGWait == 0) {

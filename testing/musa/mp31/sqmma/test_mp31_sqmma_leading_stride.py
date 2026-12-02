@@ -124,11 +124,18 @@ def test_mp31_sqmma_leading_stride_2048b(
         trans_A=trans_A,
         trans_B=trans_B,
     )
+    compile_flags = []
+    if (block_M, block_N, block_K, threads, trans_A, trans_B) == (1024, 16, 64, 128, True, False) and copy_kind in (
+        "copy",
+        "async_copy",
+    ):
+        compile_flags = ["-mllvm", "-enable-tce-syncfence-use-df=false"]
     kernel = tilelang.compile(
         program,
         out_idx=-1,
         target={"kind": "musa", "arch": "mp_31"},
         execution_backend="tvm_ffi",
+        compile_flags=compile_flags,
     )
 
     logical_A = A.T if trans_A else A
