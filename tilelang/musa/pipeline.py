@@ -161,6 +161,9 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.MakePackedAPI()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.musa.transform.LowerDeviceKernelLaunch()(mod)
+    if target_get_arch(target) == "mp_31" and pass_ctx.config.get("tl.musa_smem_budget_guard", True):
+        strict_smem = bool(pass_ctx.config.get("tl.musa_smem_budget_strict", False))
+        mod = tilelang.musa.transform.CheckMP31SmemBudget(strict=strict_smem)(mod)
     return mod
 
 
