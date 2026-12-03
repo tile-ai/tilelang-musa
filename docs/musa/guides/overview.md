@@ -4,6 +4,8 @@ TileLang 是嵌入 Python 的 GPU 编程语言。开发者以 tile 为单位表�
 
 它适合编写需要定制数据流的 GPU 算子，例如把矩阵乘、归约和逐元素计算放在同一内核中，或为特定形状调整 shared 复用、线程分工及搬运与计算的重叠。输入和输出可以使用 PyTorch 的 MUSA tensor，内核定义、编译、调用与结果校验均可在 Python 中组织。
 
+社区功能在 MUSA 上的支持情况、使用限制和 MT 扩展见[功能对比](../comparison/feature_differences.md)；MUSA 相比社区的编译与执行机制变化见[实现对比](../comparison/implementation_differences.md)。
+
 ## 能力与使用场景
 
 | 要解决的问题 | 编程方式 | 阅读入口 |

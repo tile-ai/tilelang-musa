@@ -15,6 +15,15 @@ TileLang MUSA 使用 Python 表达 GPU 内核中的 tile、并行循环、数据
 
 首次使用可以按“安装 → 快速开始 → 编程模型”的顺序阅读；遇到具体问题时查阅调试或性能指南。
 
+从社区 TileLang 迁移时，先阅读[特性差异与扩展说明](comparison/feature_differences.md)，确认所需能力及修改范围。
+
+## 社区对比
+
+[MUSA 与社区 TileLang 对比](comparison/index.md)分为功能和实现两个角度，社区侧覆盖共用的语言、编译基础能力及 CUDA 后端。
+
+- [MUSA 与社区 TileLang 的功能对比](comparison/feature_differences.md)：社区功能在 MUSA 上的支持情况、使用限制、迁移方法和 MT 新增能力。
+- [MUSA 与社区 TileLang 的实现对比](comparison/implementation_differences.md)：对应能力在 MUSA 中如何编译和执行，以及相比社区的复用、改动与替代机制。
+
 ## 接口参考
 
 [接口分类索引](interface/index.md)按类别链接所有接口文档。

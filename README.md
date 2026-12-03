@@ -4,6 +4,7 @@
 [Installation](./docs/musa/guides/installation.md) ·
 [Quick Start](./docs/musa/guides/quick_start.md) ·
 [API Reference](./docs/musa/interface/index.md) ·
+[Community Comparison](./docs/musa/comparison/index.md) ·
 [Development Guide](./docs/musa/guides/development.md) ·
 [Issues](https://github.com/tile-ai/tilelang-musa/issues)
 
@@ -130,6 +131,8 @@ Use `kernel.get_kernel_source()` to inspect the generated MUSA code. Continue wi
 | Topic | Reference |
 | --- | --- |
 | Capabilities and operator entry points | [Overview](./docs/musa/guides/overview.md) |
+| Community feature differences, MT extensions, and migration | [Feature comparison](./docs/musa/comparison/feature_differences.md) |
+| Common-layer and CUDA implementation mechanisms | [Implementation comparison](./docs/musa/comparison/implementation_differences.md) |
 | Compilation, tensors, memory, and pipelines | [Programming model](./docs/musa/guides/programming_model.md) |
 | MUSA and MP31 interfaces | [API reference](./docs/musa/interface/index.md) |
 | Compiler diagnostics, generated source, and caches | [Debugging](./docs/musa/guides/debugging.md) |
