@@ -938,7 +938,17 @@ private:
     if (copy == nullptr) {
       return false;
     }
-    return CheckPipelineManagedCPAsyncCopy(copy, target_);
+    if (CheckPipelineManagedCPAsyncCopy(copy, target_)) {
+      return true;
+    }
+    if (auto explicit_async = copy->annotations.Get("is_async_copy")) {
+      if (const auto *flag = explicit_async.value().as<IntImmNode>();
+          flag && flag->value != 0) {
+        return false;
+      }
+    }
+    musa::CopyInstSelection sel = ClassifyWarpSpecializedCopy(copy, target_);
+    return sel.supported && musa::CopyInstIsAsync(sel.inst);
   }
 
   Target target_;
@@ -1228,6 +1238,99 @@ static Optional<Var> ExtractProducerWriteBufferData(const Stmt &stmt) {
   }
   return Optional<Var>();
 }
+
+static bool IsExplicitAsyncCopyStmt(const Stmt &stmt) {
+  Optional<Call> call = GetEvaluateCallInSimpleWrapper(stmt);
+  if (!call.defined()) {
+    return false;
+  }
+  auto tile_op = ParseOperator(call.value());
+  const auto *copy = tile_op.as<CopyNode>();
+  if (copy == nullptr) {
+    return false;
+  }
+  if (auto val = copy->annotations.Get("is_async_copy")) {
+    if (const auto *flag = val.value().as<IntImmNode>()) {
+      return flag->value != 0;
+    }
+  }
+  return false;
+}
+
+static bool IsSplitEligibleAsyncProducerStmt(const Stmt &stmt,
+                                             TileStmtKind kind) {
+  if (kind == TileStmtKind::kSimtProducer) {
+    return true;
+  }
+  if (kind != TileStmtKind::kCpAsyncProducer) {
+    return false;
+  }
+  // Only split high-level tile-op copies; keep raw ptx_cp_async / commit / wait
+  // sequences on the legacy merged producer barrier path.
+  Optional<Call> call = GetEvaluateCallInSimpleWrapper(stmt);
+  if (!call.defined()) {
+    return false;
+  }
+  auto tile_op = ParseOperator(call.value());
+  return tile_op.defined() && tile_op.as<CopyNode>() != nullptr;
+}
+
+static std::vector<Var>
+CollectProducerWriteBufferDatas(const Stmt &stmt,
+                                const BufferDataToBufferMap &buffer_map) {
+  std::vector<Var> result;
+  VarSet seen;
+  auto add_var = [&](const Var &v) {
+    if (seen.insert(v).second) {
+      result.push_back(v);
+    }
+  };
+  if (Optional<Var> dst = ExtractProducerWriteBufferData(stmt)) {
+    add_var(dst.value());
+  }
+  PostOrderVisit(stmt, [&](const ObjectRef &obj) {
+    if (const auto *store = obj.as<BufferStoreNode>()) {
+      if (IsSharedBuffer(store->buffer)) {
+        add_var(store->buffer->data);
+      }
+      return;
+    }
+    const auto *call = obj.as<CallNode>();
+    if (!call || !(call->op.same_as(builtin::ptx_cp_async()) ||
+                   call->op.same_as(tl::ptx_cp_async()))) {
+      return;
+    }
+    PostOrderVisit(call->args[0], [&](const ObjectRef &ptr_obj) {
+      if (const auto *load = ptr_obj.as<BufferLoadNode>()) {
+        if (IsSharedBuffer(load->buffer)) {
+          add_var(load->buffer->data);
+        }
+        return;
+      }
+      const auto *ptr_call = ptr_obj.as<CallNode>();
+      if (!ptr_call || !ptr_call->op.same_as(builtin::tvm_access_ptr())) {
+        return;
+      }
+      const auto *var = ptr_call->args[1].as<VarNode>();
+      if (!var) {
+        return;
+      }
+      auto it = buffer_map.find(ffi::GetRef<Var>(var));
+      if (it != buffer_map.end() && IsSharedBuffer(it->second)) {
+        add_var(it->second->data);
+      }
+    });
+  });
+  return result;
+}
+
+struct MixedProducerGroup {
+  bool is_pure_tme{true};
+  int wait_pos{0};
+  int arrive_pos{0};
+  std::vector<size_t> stmt_indices;
+  VarSet write_buffers;
+};
 
 static int
 FindFirstAsyncProducerConsumerRead(const Stmt &producer_stmt,
@@ -1610,6 +1713,133 @@ private:
       prelude_tma_plans.push_back({stmt, first_read});
     }
 
+    // --- Analyze split producer groups for mixed TMA + SIMT/cp.async loops ---
+    // When a mixed producer loop feeds operands with distinct consumer
+    // lifetimes (e.g., K via cp.async consumed by GEMM0 and V via TME consumed
+    // by GEMM1), assign independent forward/back-pressure barrier rings per
+    // distinct (wait_pos, arrive_pos) group so:
+    //   1. Earlier operands release immediately after their last consumer use,
+    //      enabling full single-stage producer/consumer overlap.
+    //   2. Pure-TME groups keep arrive_count=1 + emit_arrive=1 instead of
+    //      blocking on unrelated async copies.
+    // Mixed operands consumed at the same consumer window (e.g., MoE Grouped
+    // GEMM A+B) collapse into one group and retain the merged barrier path.
+    std::vector<MixedProducerGroup> mixed_groups;
+    bool use_split_mixed_groups = false;
+    if (has_simt_producer || has_cp_async_producer) {
+      bool split_eligible = true;
+      for (size_t i = 0; i < flat_stmts.size(); ++i) {
+        if (!IsProducer(kinds[i])) {
+          continue;
+        }
+        if (kinds[i] != TileStmtKind::kTmaProducer &&
+            !IsSplitEligibleAsyncProducerStmt(flat_stmts[i], kinds[i])) {
+          split_eligible = false;
+          break;
+        }
+        std::vector<Var> write_bufs =
+            CollectProducerWriteBufferDatas(flat_stmts[i], buffer_data_to_buffer_);
+        if (write_bufs.empty()) {
+          split_eligible = false;
+          break;
+        }
+        BufferDataLifetimeInfo combined;
+        for (const Var &buf_data : write_bufs) {
+          BufferDataLifetimeInfo lt = AnalyzeBufferDataLifetime(
+              consumer_compute_stmts, buf_data, buffer_data_to_buffer_);
+          if (lt.first_read >= 0) {
+            combined.first_read =
+                (combined.first_read < 0)
+                    ? lt.first_read
+                    : std::min(combined.first_read, lt.first_read);
+          }
+          if (lt.last_use >= 0) {
+            combined.last_use = std::max(combined.last_use, lt.last_use);
+          }
+        }
+        int w_pos = 0;
+        int a_pos = static_cast<int>(consumer_compute_stmts.size());
+        if (combined.first_read >= 0) {
+          w_pos = combined.first_read;
+          a_pos = combined.last_use + 1;
+        } else if (combined.last_use >= 0) {
+          w_pos = 0;
+          a_pos = combined.last_use + 1;
+        } else {
+          split_eligible = false;
+          break;
+        }
+
+        const bool is_tma = (kinds[i] == TileStmtKind::kTmaProducer);
+        int matched_group = -1;
+        for (size_t g = 0; g < mixed_groups.size(); ++g) {
+          if (mixed_groups[g].wait_pos == w_pos &&
+              mixed_groups[g].arrive_pos == a_pos) {
+            matched_group = static_cast<int>(g);
+            break;
+          }
+        }
+        if (matched_group >= 0) {
+          mixed_groups[matched_group].is_pure_tme =
+              mixed_groups[matched_group].is_pure_tme && is_tma;
+          mixed_groups[matched_group].stmt_indices.push_back(i);
+          for (const Var &buf_data : write_bufs) {
+            mixed_groups[matched_group].write_buffers.insert(buf_data);
+          }
+        } else {
+          MixedProducerGroup grp;
+          grp.is_pure_tme = is_tma;
+          grp.wait_pos = w_pos;
+          grp.arrive_pos = a_pos;
+          grp.stmt_indices.push_back(i);
+          for (const Var &buf_data : write_bufs) {
+            grp.write_buffers.insert(buf_data);
+          }
+          mixed_groups.push_back(std::move(grp));
+        }
+      }
+
+      // Ensure distinct groups write pairwise-disjoint shared buffers.
+      if (split_eligible && mixed_groups.size() > 1) {
+        VarSet all_seen;
+        for (const auto &grp : mixed_groups) {
+          for (const Var &buf_data : grp.write_buffers) {
+            if (!all_seen.insert(buf_data).second) {
+              split_eligible = false;
+              break;
+            }
+          }
+          if (!split_eligible) {
+            break;
+          }
+        }
+      }
+
+      if (split_eligible && mixed_groups.size() > 1) {
+        std::stable_sort(
+            mixed_groups.begin(), mixed_groups.end(),
+            [](const MixedProducerGroup &a, const MixedProducerGroup &b) {
+              if (a.wait_pos != b.wait_pos) {
+                return a.wait_pos < b.wait_pos;
+              }
+              return a.arrive_pos < b.arrive_pos;
+            });
+        int needed_barriers =
+            static_cast<int>(mixed_groups.size()) * 2 * barrier_ring_size +
+            static_cast<int>(prelude_tma_plans.size());
+        // Stay comfortably within MP31's 31 usable hardware mbarriers (1..31).
+        if (needed_barriers <= 31) {
+          use_split_mixed_groups = true;
+        }
+      }
+    }
+
+    if (use_split_mixed_groups) {
+      num_producer_groups = static_cast<int>(mixed_groups.size());
+      num_fwd = num_producer_groups * barrier_ring_size;
+      num_bp = num_producer_groups * barrier_ring_size;
+    }
+
     int total_barriers = num_fwd + num_bp + prelude_tma_plans.size();
     Buffer barrier_buf =
         CreateMBarrierBuffer(injected_mbarrier_name_, total_barriers);
@@ -1618,46 +1848,56 @@ private:
     std::vector<int> wait_insert_pos(num_producer_groups, 0);
     std::vector<int> arrive_insert_pos(
         num_producer_groups, static_cast<int>(consumer_compute_stmts.size()));
-    int access_group_idx = 0;
-    for (size_t i = 0; i < flat_stmts.size(); ++i) {
-      if (kinds[i] != TileStmtKind::kTmaProducer) {
-        continue;
+    if (use_split_mixed_groups) {
+      for (int g = 0; g < num_producer_groups; ++g) {
+        wait_insert_pos[g] = mixed_groups[g].wait_pos;
+        arrive_insert_pos[g] = mixed_groups[g].arrive_pos;
       }
-      Optional<Var> write_buffer_data =
-          ExtractProducerWriteBufferData(flat_stmts[i]);
-      if (write_buffer_data.defined()) {
-        BufferDataLifetimeInfo lifetime = AnalyzeBufferDataLifetime(
-            consumer_compute_stmts, write_buffer_data.value(),
-            buffer_data_to_buffer_);
-        if (lifetime.first_read >= 0) {
-          wait_insert_pos[access_group_idx] = lifetime.first_read;
-          arrive_insert_pos[access_group_idx] = lifetime.last_use + 1;
-        } else if (lifetime.last_use >= 0) {
-          wait_insert_pos[access_group_idx] = 0;
-          arrive_insert_pos[access_group_idx] = lifetime.last_use + 1;
-        }
-      }
-      ++access_group_idx;
-    }
-
-    // --- Adjust wait positions for SIMT/cp.async producers ---
-    // SIMT and cp.async producers tie their completion to all forward barriers.
-    // If a consumer reads any such shared destination before the first TMA
-    // read, pull all waits earlier so the async producer is also covered.
-    if (has_simt_producer || has_cp_async_producer) {
-      int earliest_async_read = static_cast<int>(consumer_compute_stmts.size());
+    } else {
+      int access_group_idx = 0;
       for (size_t i = 0; i < flat_stmts.size(); ++i) {
-        if (kinds[i] != TileStmtKind::kSimtProducer &&
-            kinds[i] != TileStmtKind::kCpAsyncProducer) {
+        if (kinds[i] != TileStmtKind::kTmaProducer) {
           continue;
         }
-        int first_read = FindFirstAsyncProducerConsumerRead(
-            flat_stmts[i], consumer_compute_stmts, buffer_data_to_buffer_);
-        earliest_async_read = std::min(earliest_async_read, first_read);
+        Optional<Var> write_buffer_data =
+            ExtractProducerWriteBufferData(flat_stmts[i]);
+        if (write_buffer_data.defined()) {
+          BufferDataLifetimeInfo lifetime = AnalyzeBufferDataLifetime(
+              consumer_compute_stmts, write_buffer_data.value(),
+              buffer_data_to_buffer_);
+          if (lifetime.first_read >= 0) {
+            wait_insert_pos[access_group_idx] = lifetime.first_read;
+            arrive_insert_pos[access_group_idx] = lifetime.last_use + 1;
+          } else if (lifetime.last_use >= 0) {
+            wait_insert_pos[access_group_idx] = 0;
+            arrive_insert_pos[access_group_idx] = lifetime.last_use + 1;
+          }
+        }
+        ++access_group_idx;
       }
-      // Pull all wait positions earlier if needed.
-      for (int g = 0; g < num_producer_groups; ++g) {
-        wait_insert_pos[g] = std::min(wait_insert_pos[g], earliest_async_read);
+
+      // --- Adjust wait positions for SIMT/cp.async producers ---
+      // SIMT and cp.async producers tie their completion to all forward
+      // barriers. If a consumer reads any such shared destination before the
+      // first TMA read, pull all waits earlier so the async producer is also
+      // covered.
+      if (has_simt_producer || has_cp_async_producer) {
+        int earliest_async_read =
+            static_cast<int>(consumer_compute_stmts.size());
+        for (size_t i = 0; i < flat_stmts.size(); ++i) {
+          if (kinds[i] != TileStmtKind::kSimtProducer &&
+              kinds[i] != TileStmtKind::kCpAsyncProducer) {
+            continue;
+          }
+          int first_read = FindFirstAsyncProducerConsumerRead(
+              flat_stmts[i], consumer_compute_stmts, buffer_data_to_buffer_);
+          earliest_async_read = std::min(earliest_async_read, first_read);
+        }
+        // Pull all wait positions earlier if needed.
+        for (int g = 0; g < num_producer_groups; ++g) {
+          wait_insert_pos[g] =
+              std::min(wait_insert_pos[g], earliest_async_read);
+        }
       }
     }
 
@@ -1665,7 +1905,8 @@ private:
     // When all pure-TMA producers wait at the same consumer position and
     // release at the same position, forward and back-pressure barriers can
     // be shared across all TMA copies, reducing from 2*G*S to 2*S barriers.
-    bool can_merge_tma_barriers = (num_producer_groups > 1) &&
+    bool can_merge_tma_barriers = !use_split_mixed_groups &&
+                                  (num_producer_groups > 1) &&
                                   !has_simt_producer && !has_cp_async_producer;
     if (can_merge_tma_barriers) {
       for (int g = 1; g < num_producer_groups; ++g) {
@@ -1798,16 +2039,28 @@ private:
     }
 
     // --- Compute arrive_counts (after producer_extent is finalized) ---
-    // Pure TME uses one software arrival from the issuing leader, matching
-    // develop. Mixed producers still wait for all producer-side copies.
+    // Pure TME groups use one software arrival from the issuing leader;
+    // groups containing SIMT/cp.async copies wait for all producer threads.
     const bool pure_tme = !has_simt_producer && !has_cp_async_producer;
-    PrimExpr fwd_arrive_count =
-        pure_tme ? PrimExpr(Integer(1)) : producer_extent;
     Array<PrimExpr> arrive_counts;
     Array<PrimExpr> barrier_init_phases;
-    for (int i = 0; i < num_fwd; ++i) {
-      arrive_counts.push_back(fwd_arrive_count);
-      barrier_init_phases.push_back(Integer(0));
+    if (use_split_mixed_groups) {
+      for (int g = 0; g < num_producer_groups; ++g) {
+        PrimExpr group_fwd_count = mixed_groups[g].is_pure_tme
+                                       ? PrimExpr(Integer(1))
+                                       : producer_extent;
+        for (int r = 0; r < barrier_ring_size; ++r) {
+          arrive_counts.push_back(group_fwd_count);
+          barrier_init_phases.push_back(Integer(0));
+        }
+      }
+    } else {
+      PrimExpr fwd_arrive_count =
+          pure_tme ? PrimExpr(Integer(1)) : producer_extent;
+      for (int i = 0; i < num_fwd; ++i) {
+        arrive_counts.push_back(fwd_arrive_count);
+        barrier_init_phases.push_back(Integer(0));
+      }
     }
     for (int i = 0; i < num_bp; ++i) {
       arrive_counts.push_back(consumer_extent);
@@ -1845,36 +2098,39 @@ private:
     }
 
     // --- Build producer body ---
-    // Producer structure (mixed TMA + SIMT/cp.async):
-    //   bp_wait → SIMT copies (all threads, async) → TMA copies (leader) →
-    //   commit + cp_async_barrier_noinc.
-    // SIMT copies are placed after bp_wait but before TMA so cp.async
-    // and TMA can overlap.
-
-    // First pass: collect SIMT/cp.async producer stmts separately.
-    Array<Stmt> simt_producer_stmts;
-    for (size_t i = 0; i < flat_stmts.size(); ++i) {
-      if (kinds[i] == TileStmtKind::kSimtProducer) {
-        // Annotate ForNodes with kParallelAsyncWithoutAsyncCommitWait so
-        // InjectPTXAsyncCopy (called from LowerTileOp) does not insert
-        // commit+wait — the WS pass will emit its own commit+barrier_noinc.
-        simt_producer_stmts.push_back(
-            SimtProducerAnnotator::Annotate(flat_stmts[i], target_));
-      } else if (kinds[i] == TileStmtKind::kCpAsyncProducer) {
-        simt_producer_stmts.push_back(flat_stmts[i]);
-      }
-    }
-
-    // Second pass: build the producer body with correct ordering.
     Array<Stmt> producer_stmts;
-    int tma_idx = 0;
-    int last_tma_idx = num_producer_groups - 1;
-    bool simt_stmts_emitted = false;
-    for (size_t i = 0; i < flat_stmts.size(); ++i) {
-      if (kinds[i] == TileStmtKind::kTmaProducer) {
-        int barrier_group = can_merge_tma_barriers ? 0 : tma_idx;
-        int fwd_base = barrier_group * barrier_ring_size;
-        int bp_base = num_fwd + barrier_group * barrier_ring_size;
+    auto emit_tma_stmt = [&](const Stmt &stmt, const PrimExpr &fwd_id,
+                             bool set_emit_arrive) {
+      const auto *eval = stmt.as<EvaluateNode>();
+      ICHECK(eval);
+      Call tile_call = Downcast<Call>(eval->value);
+      auto tile_op = ParseOperator(tile_call);
+      PrimExpr tma_call;
+      if (tile_op.defined() && tile_op.as<CopyNode>()) {
+        tma_call = RewriteCopyToTmaCopy(tile_call, barrier_buf, fwd_id);
+      } else {
+        // Non-copy TMA producer (e.g. Im2ColOp): annotate with barrier so
+        // Lower() uses the WS barrier instead of allocating its own.
+        tma_call = AnnotateTileOpBarrier(tile_call, barrier_buf, fwd_id);
+      }
+      if (set_emit_arrive) {
+        Call call = Downcast<Call>(tma_call);
+        auto annotations = call->annotations;
+        annotations.Set("emit_arrive", Integer(1));
+        tma_call =
+            Call(call->dtype, call->op, call->args, annotations, call->span);
+      }
+      producer_stmts.push_back(Evaluate(tma_call));
+    };
+
+    if (use_split_mixed_groups) {
+      // Split mixed producer groups: each distinct consumer-lifetime group
+      // owns its own forward/back-pressure barrier ring and producer arrival
+      // mode (pure 1-thread TME arrive vs producer-warpgroup cp.async arrive).
+      for (int g = 0; g < num_producer_groups; ++g) {
+        const auto &grp = mixed_groups[g];
+        int fwd_base = g * barrier_ring_size;
+        int bp_base = num_fwd + g * barrier_ring_size;
         PrimExpr fwd_id =
             IntImm(DataType::Int(32), fwd_base) + p_barrier_slot_expr;
         PrimExpr bp_wait_slot =
@@ -1882,78 +2138,123 @@ private:
                      IntImm(DataType::Int(32), barrier_ring_size));
         PrimExpr bp_id = IntImm(DataType::Int(32), bp_base) + bp_wait_slot;
 
-        // Back-pressure wait (only once when barriers are merged)
-        if (!can_merge_tma_barriers || tma_idx == 0) {
-          producer_stmts.push_back(MakeParityWait(
-              barrier_buf, bp_id,
-              bitwise_xor(p_parity_expr, IntImm(DataType::Int(32), 1))));
+        producer_stmts.push_back(MakeParityWait(
+            barrier_buf, bp_id,
+            bitwise_xor(p_parity_expr, IntImm(DataType::Int(32), 1))));
+
+        for (const auto &stmt : producer_loop_prefix_stmts[g]) {
+          producer_stmts.push_back(stmt);
         }
 
-        // After the first bp_wait, emit all SIMT/cp.async producers
-        // followed immediately by commit_group so the hardware can start
-        // the async transfers as early as possible, overlapping with TMA.
-        if (!simt_stmts_emitted && !simt_producer_stmts.empty()) {
-          for (const auto &s : simt_producer_stmts) {
-            producer_stmts.push_back(s);
+        if (grp.is_pure_tme) {
+          for (size_t k = 0; k < grp.stmt_indices.size(); ++k) {
+            bool is_last = (k + 1 == grp.stmt_indices.size());
+            emit_tma_stmt(flat_stmts[grp.stmt_indices[k]], fwd_id, is_last);
           }
-          // Commit cp.async group right after issuing — the earlier the
-          // commit, the more overlap with subsequent TMA loads.
-          if (has_simt_producer || has_cp_async_producer) {
+        } else {
+          bool needs_commit = false;
+          std::vector<size_t> group_tma_indices;
+          for (size_t idx : grp.stmt_indices) {
+            if (kinds[idx] == TileStmtKind::kTmaProducer) {
+              group_tma_indices.push_back(idx);
+            } else {
+              producer_stmts.push_back(
+                  SimtProducerAnnotator::Annotate(flat_stmts[idx], target_));
+              if (!IsExplicitAsyncCopyStmt(flat_stmts[idx])) {
+                needs_commit = true;
+              }
+            }
+          }
+          if (needs_commit) {
             producer_stmts.push_back(Evaluate(
                 Call(DataType::Handle(), builtin::ptx_commit_group(), {})));
           }
-          simt_stmts_emitted = true;
+          for (size_t idx : group_tma_indices) {
+            emit_tma_stmt(flat_stmts[idx], fwd_id, /*set_emit_arrive=*/false);
+          }
+          producer_stmts.push_back(Evaluate(
+              Call(DataType::Handle(), builtin::ptx_wait_group(),
+                   {Integer(0)})));
+          producer_stmts.push_back(MakeArriveBarrier(barrier_buf, fwd_id));
         }
+      }
+    } else {
+      // Legacy merged producer structure (pure-TMA or single-window mixed):
+      //   bp_wait -> SIMT/cp.async copies -> commit -> TMA copies ->
+      //   wait_group(0) + arrive.
+      Array<Stmt> simt_producer_stmts;
+      bool needs_simt_commit = false;
+      for (size_t i = 0; i < flat_stmts.size(); ++i) {
+        if (kinds[i] == TileStmtKind::kSimtProducer ||
+            kinds[i] == TileStmtKind::kCpAsyncProducer) {
+          simt_producer_stmts.push_back(
+              SimtProducerAnnotator::Annotate(flat_stmts[i], target_));
+          if (!IsExplicitAsyncCopyStmt(flat_stmts[i])) {
+            needs_simt_commit = true;
+          }
+        }
+      }
 
-        for (const auto &stmt : producer_loop_prefix_stmts[tma_idx]) {
-          producer_stmts.push_back(stmt);
+      int tma_idx = 0;
+      int last_tma_idx = num_producer_groups - 1;
+      bool simt_stmts_emitted = false;
+      for (size_t i = 0; i < flat_stmts.size(); ++i) {
+        if (kinds[i] == TileStmtKind::kTmaProducer) {
+          int barrier_group = can_merge_tma_barriers ? 0 : tma_idx;
+          int fwd_base = barrier_group * barrier_ring_size;
+          int bp_base = num_fwd + barrier_group * barrier_ring_size;
+          PrimExpr fwd_id =
+              IntImm(DataType::Int(32), fwd_base) + p_barrier_slot_expr;
+          PrimExpr bp_wait_slot =
+              FloorMod(p_barrier_slot_expr + barrier_ring_size - num_stages,
+                       IntImm(DataType::Int(32), barrier_ring_size));
+          PrimExpr bp_id = IntImm(DataType::Int(32), bp_base) + bp_wait_slot;
+
+          // Back-pressure wait (only once when barriers are merged)
+          if (!can_merge_tma_barriers || tma_idx == 0) {
+            producer_stmts.push_back(MakeParityWait(
+                barrier_buf, bp_id,
+                bitwise_xor(p_parity_expr, IntImm(DataType::Int(32), 1))));
+          }
+
+          // After the first bp_wait, emit all SIMT/cp.async producers
+          // followed immediately by commit_group so the hardware can start
+          // the async transfers as early as possible, overlapping with TMA.
+          if (!simt_stmts_emitted && !simt_producer_stmts.empty()) {
+            for (const auto &s : simt_producer_stmts) {
+              producer_stmts.push_back(s);
+            }
+            if (needs_simt_commit) {
+              producer_stmts.push_back(Evaluate(
+                  Call(DataType::Handle(), builtin::ptx_commit_group(), {})));
+            }
+            simt_stmts_emitted = true;
+          }
+
+          for (const auto &stmt : producer_loop_prefix_stmts[tma_idx]) {
+            producer_stmts.push_back(stmt);
+          }
+          bool set_emit_arrive =
+              pure_tme && (!can_merge_tma_barriers || tma_idx == last_tma_idx);
+          emit_tma_stmt(flat_stmts[i], fwd_id, set_emit_arrive);
+          ++tma_idx;
         }
-        // Convert copy → tma_copy with barrier, or annotate non-copy
-        // TMA tile-ops (e.g. im2col) with barrier reference.
-        const auto *eval = flat_stmts[i].as<EvaluateNode>();
-        ICHECK(eval);
-        Call tile_call = Downcast<Call>(eval->value);
-        auto tile_op = ParseOperator(tile_call);
-        PrimExpr tma_call;
-        if (tile_op.defined() && tile_op.as<CopyNode>()) {
-          tma_call = RewriteCopyToTmaCopy(tile_call, barrier_buf, fwd_id);
-        } else {
-          // Non-copy TMA producer (e.g. Im2ColOp): annotate with
-          // barrier so Lower() uses the WS barrier instead of its own.
-          tma_call = AnnotateTileOpBarrier(tile_call, barrier_buf, fwd_id);
-        }
-        if (pure_tme && (!can_merge_tma_barriers || tma_idx == last_tma_idx)) {
-          Call call = Downcast<Call>(tma_call);
-          auto annotations = call->annotations;
-          annotations.Set("emit_arrive", Integer(1));
-          tma_call =
-              Call(call->dtype, call->op, call->args, annotations, call->span);
-        }
-        producer_stmts.push_back(Evaluate(tma_call));
-        ++tma_idx;
       }
-      // SIMT/cp.async producers are handled above (after first bp_wait).
-      // Consumer/Other statements are skipped in producer.
-    }
-    // Fallback: if there were no TMA producers to anchor the bp_wait,
-    // emit SIMT stmts now (shouldn't happen in the mixed path).
-    if (!simt_stmts_emitted && !simt_producer_stmts.empty()) {
-      for (const auto &s : simt_producer_stmts) {
-        producer_stmts.push_back(s);
+      if (!simt_stmts_emitted && !simt_producer_stmts.empty()) {
+        for (const auto &s : simt_producer_stmts) {
+          producer_stmts.push_back(s);
+        }
       }
-    }
-    // MUSA has no cp.async-to-mbarrier binding instruction.  Complete the
-    // async-copy group first, then let the producer warp-group arrive on the
-    // forward TME barrier.  This preserves the develop MP31 synchronization
-    // protocol while keeping the newer producer grouping/rewrite structure.
-    if (has_simt_producer || has_cp_async_producer) {
-      producer_stmts.push_back(Evaluate(
-          Call(DataType::Handle(), builtin::ptx_wait_group(), {Integer(0)})));
-      for (int g = 0; g < num_producer_groups; ++g) {
-        int fwd_base = g * barrier_ring_size;
-        PrimExpr fwd_id =
-            IntImm(DataType::Int(32), fwd_base) + p_barrier_slot_expr;
-        producer_stmts.push_back(MakeArriveBarrier(barrier_buf, fwd_id));
+      if (has_simt_producer || has_cp_async_producer) {
+        producer_stmts.push_back(Evaluate(
+            Call(DataType::Handle(), builtin::ptx_wait_group(),
+                 {Integer(0)})));
+        for (int g = 0; g < num_producer_groups; ++g) {
+          int fwd_base = g * barrier_ring_size;
+          PrimExpr fwd_id =
+              IntImm(DataType::Int(32), fwd_base) + p_barrier_slot_expr;
+          producer_stmts.push_back(MakeArriveBarrier(barrier_buf, fwd_id));
+        }
       }
     }
     // Phase counter increment at end of producer guarded iteration
