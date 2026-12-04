@@ -5,7 +5,10 @@
 
 #include "musa/op/builtin.h"
 
+#include <tvm/ir/transform.h>
 #include <tvm/tirx/op_attr_types.h>
+
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.musa_dual_role_shared_relayout", tvm::Bool);
 
 namespace tvm {
 namespace tl {
