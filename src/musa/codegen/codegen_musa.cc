@@ -161,6 +161,119 @@ FindValueLocalBuffers(const Stmt &body) {
   return buffers;
 }
 
+bool IsPackedVectorLocalElementType(DataType t) {
+  return t.is_scalar() &&
+         ((t.is_float() && (t.bits() == 16 || t.bits() == 32)) ||
+          t.is_bfloat16() || t.is_float8() ||
+          ((t.is_int() || t.is_uint()) &&
+           (t.bits() == 8 || t.bits() == 16 || t.bits() == 32)));
+}
+
+// Local arrays accessed exclusively via aligned 64/128-bit vector ramps can be
+// declared directly as native packed vector arrays (e.g. `uint4 buf[N]`).
+// Avoiding element-array pointer casts (`*(uint4*)(buf + offset)`) allows MCC's
+// LLVM SROA to keep register-staging buffers (such as Sparse MLA KV tiles) in
+// registers instead of spilling them into HBM local-memory stack frames.
+std::unordered_map<const VarNode *, int> FindPackedVectorLocalBuffers(
+    const Stmt &body,
+    const std::unordered_map<const VarNode *, Buffer> &value_local_buffers) {
+  struct Candidate {
+    Buffer buffer;
+    int64_t total_elems{0};
+    int lanes{0};
+  };
+  std::unordered_map<const VarNode *, Candidate> candidates;
+  PostOrderVisit(body, [&](const ffi::ObjectRef &node) {
+    const auto *alloc = node.as<AllocBufferNode>();
+    if (!alloc)
+      return;
+    const Buffer &buffer = alloc->buffer;
+    if (value_local_buffers.count(buffer->data.get()))
+      return;
+    DataType dtype = buffer->dtype;
+    auto size = ffi::GetRef<AllocBuffer>(alloc).ConstantAllocationSize();
+    if (buffer.scope() == "local" && buffer->shape.size() == 1 &&
+        buffer->strides.empty() && is_zero(buffer->elem_offset) &&
+        alloc->annotations.empty() && IsPackedVectorLocalElementType(dtype) &&
+        size.has_value() && size.value() > 0) {
+      candidates.emplace(buffer->data.get(),
+                         Candidate{buffer, size.value(), 0});
+    }
+  });
+  if (candidates.empty())
+    return {};
+
+  auto same_view = [](const Buffer &buffer, const Buffer &allocated) {
+    return buffer->dtype == allocated->dtype &&
+           buffer.scope() == allocated.scope() && buffer->shape.size() == 1 &&
+           is_const_int(buffer->shape[0],
+                        Downcast<IntImm>(allocated->shape[0])->value) &&
+           buffer->strides.empty() && is_zero(buffer->elem_offset);
+  };
+  arith::Analyzer analyzer;
+  auto check_access = [&](const Buffer &buffer,
+                          const ffi::Array<PrimExpr> &indices, DataType dtype,
+                          bool predicated) {
+    auto it = candidates.find(buffer->data.get());
+    if (it == candidates.end())
+      return;
+    bool valid = same_view(buffer, it->second.buffer) && indices.size() == 1 &&
+                 !predicated && dtype.element_of() == buffer->dtype;
+    if (valid) {
+      const auto *ramp = indices[0].as<RampNode>();
+      int lanes = dtype.lanes();
+      int vec_bits = lanes * buffer->dtype.bits();
+      if (!ramp || !is_one(ramp->stride) || lanes <= 1 ||
+          ramp->dtype.lanes() != lanes ||
+          (vec_bits != 64 && vec_bits != 128) ||
+          (it->second.total_elems % lanes != 0) ||
+          (it->second.lanes != 0 && it->second.lanes != lanes) ||
+          !analyzer.CanProveEqual(
+              FloorMod(ramp->base, IntImm(ramp->base.dtype(), lanes)), 0)) {
+        valid = false;
+      } else {
+        it->second.lanes = lanes;
+      }
+    }
+    if (!valid)
+      candidates.erase(it);
+  };
+  PostOrderVisit(body, [&](const ffi::ObjectRef &node) {
+    if (const auto *var = node.as<VarNode>()) {
+      candidates.erase(var);
+    } else if (const auto *load = node.as<BufferLoadNode>()) {
+      check_access(load->buffer, load->indices, load->dtype,
+                   load->predicate.defined());
+    } else if (const auto *store = node.as<BufferStoreNode>()) {
+      check_access(store->buffer, store->indices, store->value.dtype(),
+                   store->predicate.defined());
+    } else if (const auto *decl = node.as<DeclBufferNode>()) {
+      auto it = candidates.find(decl->buffer->data.get());
+      if (it != candidates.end() && !same_view(decl->buffer, it->second.buffer))
+        candidates.erase(it);
+    } else if (const auto *attr = node.as<AttrStmtNode>()) {
+      if (const auto *var = attr->node.as<VarNode>())
+        candidates.erase(var);
+      if (const auto *buffer = attr->node.as<BufferNode>())
+        candidates.erase(buffer->data.get());
+    } else if (const auto *call = node.as<CallNode>()) {
+      if (call->op.same_as(builtin::address_of())) {
+        PostOrderVisit(ffi::GetRef<Call>(call), [&](const ffi::ObjectRef &arg) {
+          if (const auto *load = arg.as<BufferLoadNode>())
+            candidates.erase(load->buffer->data.get());
+        });
+      }
+    }
+  });
+  std::unordered_map<const VarNode *, int> result;
+  for (const auto &[var, cand] : candidates) {
+    if (cand.lanes > 1) {
+      result.emplace(var, cand.lanes);
+    }
+  }
+  return result;
+}
+
 class ClampArgumentBinder : public ExprMutator {
   PrimExpr VisitExpr_(const BroadcastNode *op) final {
     auto broadcast = Downcast<Broadcast>(ExprMutator::VisitExpr_(op));
@@ -424,6 +537,8 @@ void CodeGenMUSA::PrintFunctionSignature(const ffi::String &function_name,
                                          std::ostream &os) {
   unit_float_vars_.clear();
   value_local_buffers_ = FindValueLocalBuffers(func->body);
+  packed_vector_local_buffers_ =
+      FindPackedVectorLocalBuffers(func->body, value_local_buffers_);
   need_value_vector_h_ |= !value_local_buffers_.empty();
   // Pools are allocated per device function, not per generated source module.
   barrier_count_ = -1;
@@ -1587,6 +1702,17 @@ void CodeGenMUSA::VisitExpr_(const BufferLoadNode *op, std::ostream &os) {
     return;
   }
 
+  if (auto it = packed_vector_local_buffers_.find(op->buffer->data.get());
+      it != packed_vector_local_buffers_.end()) {
+    const auto *ramp = op->indices[0].as<RampNode>();
+    ICHECK(ramp != nullptr);
+    arith::Analyzer analyzer;
+    PrimExpr vec_idx = analyzer.Simplify(
+        FloorDiv(ramp->base, IntImm(ramp->base.dtype(), it->second)));
+    os << GetVarID(op->buffer->data.get()) << '[' << PrintExpr(vec_idx) << ']';
+    return;
+  }
+
   if (op->buffer.scope() == "global" && op->buffer->dtype.is_float4_e2m1fn() &&
       op->buffer->dtype.is_scalar() && op->dtype.is_scalar()) {
     ICHECK_EQ(op->indices.size(), 1)
@@ -1626,6 +1752,21 @@ void CodeGenMUSA::VisitStmt_(const BufferStoreNode *op) {
              << ">(" << value << ")";
     }
     stream << ";\n";
+    return;
+  }
+
+  if (auto it = packed_vector_local_buffers_.find(op->buffer->data.get());
+      it != packed_vector_local_buffers_.end()) {
+    const auto *ramp = op->indices[0].as<RampNode>();
+    ICHECK(ramp != nullptr);
+    arith::Analyzer analyzer;
+    PrimExpr vec_idx = analyzer.Simplify(
+        FloorDiv(ramp->base, IntImm(ramp->base.dtype(), it->second)));
+    std::string value = PrintExpr(op->value);
+    std::string index = PrintExpr(vec_idx);
+    PrintIndent();
+    stream << GetVarID(op->buffer->data.get()) << '[' << index
+           << "] = " << value << ";\n";
     return;
   }
 
@@ -3814,6 +3955,16 @@ void CodeGenMUSA::VisitStmt_(const AllocBufferNode *op) {
     stream << GetValueLocalVectorType(dtype.with_lanes(lanes)) << ' ' << vid
            << ";\n";
     RegisterHandleType(buffer, dtype);
+    return;
+  }
+
+  if (auto it = packed_vector_local_buffers_.find(buffer);
+      it != packed_vector_local_buffers_.end()) {
+    int lanes = it->second;
+    int64_t count = Downcast<IntImm>(op->buffer->shape[0])->value / lanes;
+    PrintType(dtype.with_lanes(lanes), stream);
+    stream << ' ' << vid << '[' << count << "];\n";
+    RegisterHandleType(buffer, dtype.with_lanes(lanes));
     return;
   }
 
