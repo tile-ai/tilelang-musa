@@ -45,12 +45,19 @@ def MUSAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
 
 
 def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
+    pass_ctx = tilelang.transform.get_pass_context()
+    enable_conjugate_bridge = (
+        target_get_arch(target) == "mp_31" and bool(pass_ctx.config.get("tl.musa_conjugate_bridge", False))
+    )
+    cb_state = {}
+    if enable_conjugate_bridge:
+        mod = tilelang.musa.transform.ConjugateBridge(cb_state)(mod)
+
     mod = LegalizeTF32Constants(mod)
     mod = tirx.transform.BindTarget(target)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
     mod = PreserveRandomScopes(mod)
     mod = tilelang.musa.transform.AnnotateRuntimePointerTMECopies()(mod)
-    pass_ctx = tilelang.transform.get_pass_context()
 
     if should_force_let_inline():
         mod = tilelang.transform.LetInline()(mod)
@@ -151,6 +158,8 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
 
     mod = tilelang.transform.ThreadSync("shared")(mod)
     mod = tilelang.transform.ThreadSync("shared.dyn")(mod)
+    if enable_conjugate_bridge:
+        mod = tilelang.musa.transform.PruneDisjointSharedSync(cb_state)(mod)
     if target_get_arch(target) == "mp_31":
         mod = tilelang.musa.transform.LowerPartialThreadSync()(mod)
     mod = tilelang.musa.transform.LowerAsyncCopy()(mod)
@@ -161,6 +170,9 @@ def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.MakePackedAPI()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.musa.transform.LowerDeviceKernelLaunch()(mod)
+    if enable_conjugate_bridge:
+        mod = tilelang.musa.transform.VectorizeLocalMaxMerge()(mod)
+        mod = tilelang.musa.transform.LowerMaskedConsumerBarrier(cb_state)(mod)
     return mod
 
 
