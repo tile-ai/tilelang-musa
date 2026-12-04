@@ -175,6 +175,14 @@ TL_DEVICE float4 fma4_rz(float4 a, float b, float4 c) {
 #endif
 }
 
+TL_DEVICE float exp2_f1(float a) {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
+  return __exp2f(make_float2(a, 0.0f)).x;
+#else
+  return exp2f(a);
+#endif
+}
+
 TL_DEVICE float2 vec_exp2_f2(float2 a) {
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
   return __exp2f(a);
