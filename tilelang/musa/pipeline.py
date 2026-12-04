@@ -41,16 +41,18 @@ def MUSAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     # vectorization planners query Target.current(), so bind it for the full
     # MUSA pipeline and restore the caller's context on return.
     with target:
-        return _lower_musa_module(mod, target)
+        return tilelang.musa.transform.lower_with_adaptive_ws_demotion(_lower_musa_module, mod, target)
 
 
 def _lower_musa_module(mod: IRModule, target: Target) -> IRModule:
+    pass_ctx = tilelang.transform.get_pass_context()
+    if target_get_arch(target) == "mp_31" and pass_ctx.config.get("tl.musa_lpt_grid_schedule", False):
+        mod = tilelang.musa.transform.TriangularLPTGridSchedule()(mod)
     mod = LegalizeTF32Constants(mod)
     mod = tirx.transform.BindTarget(target)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
     mod = PreserveRandomScopes(mod)
     mod = tilelang.musa.transform.AnnotateRuntimePointerTMECopies()(mod)
-    pass_ctx = tilelang.transform.get_pass_context()
 
     if should_force_let_inline():
         mod = tilelang.transform.LetInline()(mod)
