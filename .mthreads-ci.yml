@@ -1,0 +1,9 @@
+include:
+  - project: 'mthreads-ci-templates'
+    ref: 'cc885e948636f1f0a3ff59278012358ade439332'
+    files:
+      - '.base.yml'
+  - '.ci/mp31/.mthreads-ci.yml'
+
+smoke-ci-test:
+  extends: '.mp31-release-test'

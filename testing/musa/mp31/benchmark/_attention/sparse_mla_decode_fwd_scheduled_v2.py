@@ -118,12 +118,12 @@ def get_mla_metadata_pytorch(
         tilelang.PassConfigKey.TL_DISABLE_SAFE_MEMORY_ACCESS: True,
         "tl.disable_index_type_promotion": True,
     },
+    # Keep the default instruction scheduler for this asynchronous pipeline.
+    # Forcing mtgpu-max-ilp makes the split outputs nondeterministic on MP31.
     compile_flags=[
         "-fmusa-flush-denormals-to-zero",
         "-fno-signed-zeros",
         "-fno-strict-aliasing",
-        "-mllvm",
-        "-misched=mtgpu-max-ilp",
         "-mllvm",
         "-mtgpu-tiny-offset-hint=1",
         "-mllvm",
