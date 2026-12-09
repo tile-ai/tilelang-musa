@@ -14,15 +14,11 @@ unset PIP_INDEX_URL PIP_EXTRA_INDEX_URL PYTHONPATH TVM_LIBRARY_PATH TVM_IMPORT_P
 
 # Each job starts in a fresh container from the pinned dependency image.
 # The image venv contains fixed dependencies, never a TileLang installation.
-set +u
-source /home/user/miniforge/etc/profile.d/conda.sh
-conda activate py310
-set -u
 source /opt/tilelang-ci/venv/bin/activate
 export MUSA_CI_PYTHON="$VIRTUAL_ENV/bin/python"
 export MUSA_HOME=/usr/local/musa MUSA_PATH=/usr/local/musa USE_MUSA=1
 export PATH="$MUSA_HOME/bin:$PATH"
-export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:$MUSA_HOME/lib:/home/user/miniforge/envs/py310/lib:$MUSA_HOME/lib/stubs:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:$MUSA_HOME/lib:/home/user/miniforge/envs/py312/lib:$MUSA_HOME/lib/stubs:${LD_LIBRARY_PATH:-}"
 cp /opt/tilelang-ci/provenance/* "$reports/"
 python - <<'PY'
 import importlib.metadata as metadata

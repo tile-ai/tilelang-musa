@@ -8,9 +8,9 @@
     nodeSelector:
       GPU_CHIP: 'ph1'
       GPU_TYPE: 's5000'
-      DDK_VERSION: 'master'
+      DDK_VERSION: '5.3.0'
   variables:
-    K8S_IMAGE: "sh-harbor.mthreads.com/tilelang-musa-ci/tilelang-musa-release_v0.1.16-mp31-ci@sha256:adcc0a5d5bc4cfb9d11f1677966e5723b8a2ae93202c99fa450e0dfe0b009e04"
+    K8S_IMAGE: "sh-harbor.mthreads.com/tilelang-musa-ci/tilelang-musa-release_v0.1.16-mp31-ci@sha256:b90f23462bff620f579c6bf8e73d3b8550b5e616c392f34770b8aef1d8d7e202"
     GIT_SUBMODULE_STRATEGY: none
     GPU_NUM: "4"
     K8S_MEMORY_REQUEST: "32Gi"
