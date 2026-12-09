@@ -48,7 +48,7 @@ def flashattn(batch, heads, seq_q, seq_kv, dim, is_causal, block_M=256, block_N=
         if is_causal:
             for i, j in T.Parallel(block_M, block_N):
                 q_idx = bx * block_M + i + past_len
-                k_idx = k * block_N + j
+                k_idx = k * block_N + (j % 8) * L + j // 8
                 acc_s[i, j] = T.if_then_else(q_idx >= k_idx, 0, -T.infinity(acc_s.dtype))
         else:
             pass
@@ -76,7 +76,7 @@ def flashattn(batch, heads, seq_q, seq_kv, dim, is_causal, block_M=256, block_N=
         T.copy(scores_max, scores_max_prev)
         T.reduce_max(acc_s, scores_max, dim=1, clear=True)
         for i in T.Parallel(block_M):
-            scores_max[i] *= scale
+            scores_max[i] = T.max(scores_max_prev[i], scores_max[i] * scale)
         for i in T.Parallel(block_M):
             scores_scale[i] = T.exp2(scores_max_prev[i] - scores_max[i])
         for i, j in T.Parallel(block_M, block_N):
