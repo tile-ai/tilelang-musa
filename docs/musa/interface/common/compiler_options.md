@@ -97,6 +97,46 @@ pass_configs = {"tl.disable_data_race_check": False}
 	```
 
 
+## `tl.enable_fma_contraction`
+
+```Python
+pass_configs = {"tl.enable_fma_contraction": False}
+# 等价枚举：tilelang.PassConfigKey.TL_ENABLE_FMA_CONTRACTION
+```
+
+* 功能：允许将向量表达式中的乘法与加减法合成为融合乘加。
+* 参数：bool；默认值 `False`。设为 True 时，支持 FP16/BF16 x2、x4、x8、x12、x16 以及 FP32 x2、x4、x6、x8 向量的 `a * b + c` 和 `c + a * b`，以及 FP32 x4 的 `a * b - c`。已有宽向量可按 x2/x4 分组执行，不会因此改变循环的向量化宽度。
+* 返回值：不单独返回值，影响生成的 kernel。
+* 使用注意：融合运算只在最终结果处舍入，与先计算并舍入乘积、再执行加减法的结果可能不同。融合沿用对应 `T.fma2`、`T.fma4` 的舍入规则；不是启用 fast math，也不保证所有标量或跨语句的乘加都会融合。显式 `T.fma2`、`T.fma4` 和 GEMM 的 FMA 实现不受该开关影响。未设置或设置 False 时，TileLang 不主动将这些表达式改为 FMA；设备编译器自身的融合行为不由该开关控制。
+* 使用示例：下面的 FP32 输入中，分开的乘加结果为 0，融合结果为 `-2**-46`。输入与输出均由各线程独立访问，无需额外线程同步。
+	```Python
+	import torch
+	import torch_musa
+	import tilelang
+	import tilelang.language as T
+
+	@T.prim_func
+	def multiply_add(A: T.Tensor((512,), "float32"),
+	                 B: T.Tensor((512,), "float32"),
+	                 C: T.Tensor((512,), "float32"),
+	                 D: T.Tensor((512,), "float32")):
+	    with T.Kernel(1, threads=128):
+	        tx = T.get_thread_binding()
+	        idx = T.Ramp(tx * 4, 1, 4)
+	        D[idx] = A[idx] * B[idx] + C[idx]
+
+	a = torch.full((512,), 1 + 2**-23, device="musa", dtype=torch.float32)
+	b = torch.full_like(a, 1 - 2**-23)
+	c = torch.full_like(a, -1)
+	separate = tilelang.compile(multiply_add, out_idx=[3], target="musa",
+	    pass_configs={"tl.enable_fma_contraction": False})
+	fused = tilelang.compile(multiply_add, out_idx=[3], target="musa",
+	    pass_configs={tilelang.PassConfigKey.TL_ENABLE_FMA_CONTRACTION: True})
+	torch.testing.assert_close(separate(a, b, c), torch.zeros_like(a), rtol=0, atol=0)
+	torch.testing.assert_close(fused(a, b, c), torch.full_like(a, -2**-46),
+	                           rtol=0, atol=0)
+	```
+
 ## `tl.device_compile_flags`
 
 ```Python

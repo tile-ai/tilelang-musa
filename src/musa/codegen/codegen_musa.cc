@@ -27,6 +27,7 @@
 #include <tvm/ffi/extra/module.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/transform.h>
 #include <tvm/s_tir/stmt.h>
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/index_map.h>
@@ -64,6 +65,8 @@ namespace tvm {
 namespace codegen {
 
 namespace {
+
+constexpr const char *kEnableFMAContraction = "tl.enable_fma_contraction";
 
 // Enforce clamp's single-evaluation contract without changing other intrinsic
 // lowering (in particular the existing per-lane RNG draw path).
@@ -375,7 +378,10 @@ std::string MUSAGetFP4Type(DataType type) {
   return stream.str();
 }
 
-CodeGenMUSA::CodeGenMUSA() { restrict_keyword_ = "__restrict__"; }
+CodeGenMUSA::CodeGenMUSA(bool enable_fma_contraction)
+    : enable_fma_contraction_(enable_fma_contraction) {
+  restrict_keyword_ = "__restrict__";
+}
 
 void CodeGenMUSA::Init(bool output_ssa) { CodeGenC::Init(output_ssa); }
 
@@ -1212,8 +1218,8 @@ void CodeGenMUSA::PrintVecConstructor(DataType t, std::ostream &os) {
 void CodeGenMUSA::PrintVecBinaryOp(const std::string &op, DataType t,
                                    PrimExpr lhs, PrimExpr rhs,
                                    std::ostream &os) { // NOLINT(*)
-  // Consume existing expressions only: no vectorization policy, min/max
-  // substitution, or multiply-add contraction is introduced here.
+  // Consume existing vector expressions without changing vectorization policy.
+  // Multiply-add contraction is opt-in because it changes rounding.
   const int lanes = t.lanes();
   if (op == "/" && t.is_float() && t.bits() == 32 &&
       (lanes == 2 || lanes == 4)) {
@@ -1245,6 +1251,28 @@ void CodeGenMUSA::PrintVecBinaryOp(const std::string &op, DataType t,
                        : op == "*" ? "mul"
                                    : nullptr;
     if (name != nullptr) {
+      std::vector<PrimExpr> args = {lhs, rhs};
+      bool subtract_addend = false;
+      auto try_contract = [&](const PrimExpr &product, const PrimExpr &addend) {
+        const auto *mul = product.as<MulNode>();
+        if (!mul || mul->dtype != t || mul->a.dtype() != t ||
+            mul->b.dtype() != t || addend.dtype() != t) {
+          return false;
+        }
+        args = {mul->a, mul->b, addend};
+        name = "fma";
+        return true;
+      };
+      if (enable_fma_contraction_ && !(lowp && lanes == 6)) {
+        if (op == "+") {
+          if (!try_contract(lhs, rhs))
+            try_contract(rhs, lhs);
+        } else if (op == "-" && !lowp && lanes == 4) {
+          // Multiply-subtract contraction is supported for packed FP32 x4.
+          subtract_addend = try_contract(lhs, rhs);
+        }
+      }
+      const bool use_fma = args.size() == 3;
       need_math_h_ = true;
       const int chunk_lanes = lanes % 4 == 0 ? 4 : 2;
       DataType chunk_dtype = t.with_lanes(chunk_lanes);
@@ -1255,12 +1283,30 @@ void CodeGenMUSA::PrintVecBinaryOp(const std::string &op, DataType t,
       if (lowp && chunk_lanes == 4) {
         callee += t.is_float16() ? "<__half4>" : "<__mt_bfloat164>";
       }
-      // Preserve a scalar FP32 multiply source instead of materializing a
-      // broadcast vector. Other operations retain their vector operands.
-      const auto *lhs_bcast = lhs.as<BroadcastNode>();
-      const auto *rhs_bcast = rhs.as<BroadcastNode>();
-      const bool scalar_lhs = !lowp && op == "*" && lhs_bcast && !rhs_bcast;
-      const bool scalar_rhs = !lowp && op == "*" && rhs_bcast && !lhs_bcast;
+      std::vector<bool> scalar(args.size(), false);
+      if (use_fma && !lowp && lanes == 4) {
+        const bool a_scalar = args[0].as<BroadcastNode>();
+        const bool b_scalar = args[1].as<BroadcastNode>();
+        if (a_scalar != b_scalar) {
+          if (args[2].as<BroadcastNode>()) {
+            // Native scalar/vector/scalar form.
+            if (b_scalar)
+              std::swap(args[0], args[1]);
+            scalar[0] = scalar[2] = true;
+          } else {
+            // Native vector/scalar/vector form, independent of factor order.
+            if (a_scalar)
+              std::swap(args[0], args[1]);
+            scalar[1] = true;
+          }
+        }
+      } else if (!use_fma && !lowp && op == "*") {
+        // Preserve the existing scalar FP32 multiply forms.
+        const bool a_scalar = args[0].as<BroadcastNode>();
+        const bool b_scalar = args[1].as<BroadcastNode>();
+        scalar[0] = a_scalar && !b_scalar;
+        scalar[1] = b_scalar && !a_scalar;
+      }
       std::string result = name_supply_->FreshName("packed_result");
       PrintIndent();
       PrintType(t, stream);
@@ -1287,26 +1333,59 @@ void CodeGenMUSA::PrintVecBinaryOp(const std::string &op, DataType t,
         }
         return SSAGetID(PrintExpr(value), value.dtype());
       };
-      std::string a = operand(lhs, scalar_lhs);
-      std::string b = operand(rhs, scalar_rhs);
+      std::vector<std::string> values;
+      for (size_t i = 0; i < args.size(); ++i) {
+        std::string value = operand(args[i], scalar[i]);
+        if (subtract_addend && i == 2) {
+          if (scalar[i]) {
+            value = "-(" + value + ")";
+          } else {
+            // SDK float4 is an aggregate: negate each lane explicitly rather
+            // than relying on an unavailable vector unary-minus operator.
+            std::ostringstream negative;
+            PrintVecConstructor(t, negative);
+            negative << "(";
+            for (int lane = 0; lane < lanes; ++lane) {
+              if (lane != 0)
+                negative << ", ";
+              negative << "-(";
+              PrintVecElemLoad(value, t, lane, negative);
+              negative << ")";
+            }
+            negative << ")";
+            value = SSAGetID(negative.str(), t);
+          }
+        }
+        values.push_back(value);
+      }
+      auto print_call = [&](int index) {
+        stream << callee << "(";
+        for (size_t i = 0; i < values.size(); ++i) {
+          if (i != 0)
+            stream << ", ";
+          if (scalar[i] || lanes == chunk_lanes) {
+            stream << values[i];
+          } else {
+            stream << "tl::vector_get<" << chunk_type.str() << ">(" << values[i]
+                   << ", " << index << ")";
+          }
+        }
+        stream << ")";
+      };
       if (lanes == chunk_lanes) {
         PrintIndent();
-        stream << result << " = " << callee << "(" << a << ", " << b << ");\n";
-        EndScope(scope);
-        os << result;
-        return;
-      }
-      need_vector_h_ = true;
-      auto chunk = [&](const std::string &value, bool scalar, int index) {
-        return scalar ? value
-                      : "tl::vector_get<" + chunk_type.str() + ">(" + value +
-                            ", " + std::to_string(index) + ")";
-      };
-      for (int i = 0; i < lanes / chunk_lanes; ++i) {
-        PrintIndent();
-        stream << "tl::vector_set<" << chunk_type.str() << ">(" << result
-               << ", " << i << ", " << callee << "(" << chunk(a, scalar_lhs, i)
-               << ", " << chunk(b, scalar_rhs, i) << "));\n";
+        stream << result << " = ";
+        print_call(0);
+        stream << ";\n";
+      } else {
+        need_vector_h_ = true;
+        for (int i = 0; i < lanes / chunk_lanes; ++i) {
+          PrintIndent();
+          stream << "tl::vector_set<" << chunk_type.str() << ">(" << result
+                 << ", " << i << ", ";
+          print_call(i);
+          stream << ");\n";
+        }
       }
       EndScope(scope);
       os << result;
@@ -4522,7 +4601,11 @@ ExtractMUSAFunctionInfo(const IRModule &mod) {
 
 ffi::Module BuildMUSA(IRModule mod, Target target, bool compile) {
   bool output_ssa = false;
-  CodeGenMUSA cg;
+  const bool enable_fma_contraction =
+      tvm::transform::PassContext::Current()
+          ->GetConfig<Bool>(kEnableFMAContraction, Bool(false))
+          .value();
+  CodeGenMUSA cg(enable_fma_contraction);
   cg.Init(output_ssa);
 
   ffi::Map<GlobalVar, PrimFunc> functions;
@@ -4591,6 +4674,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 }
 
 TVM_REGISTER_PASS_CONFIG_OPTION("musa.kernels_output_dir", ffi::String);
+TVM_REGISTER_PASS_CONFIG_OPTION(kEnableFMAContraction, Bool);
 
 } // namespace codegen
 } // namespace tvm

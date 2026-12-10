@@ -98,6 +98,14 @@ class PassConfigKey(str, Enum):
     """Name of the automatic warp-specialization scheduler to run (e.g.
     "role_based"). Default: unset (disabled)."""
 
+    TL_ENABLE_FMA_CONTRACTION = "tl.enable_fma_contraction"
+    """Enable implicit multiply-add/subtract contraction in codegen. Default: False.
+
+    Supported packed floating-point expressions may use fused FMA instructions
+    when enabled, changing rounding relative to separate multiply and add.
+    Explicit FMA intrinsics and GEMM FMA implementations are unaffected.
+    """
+
     TL_ENABLE_FAST_MATH = "tl.enable_fast_math"
     """
         Enable fast math optimization. Default: False

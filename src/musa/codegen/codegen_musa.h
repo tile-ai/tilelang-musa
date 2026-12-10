@@ -39,7 +39,7 @@ namespace codegen {
 
 class CodeGenMUSA final : public CodeGenC {
 public:
-  CodeGenMUSA();
+  explicit CodeGenMUSA(bool enable_fma_contraction = false);
   void Init(bool output_ssa);
   std::string Finish();
   bool need_include_path() {
@@ -154,6 +154,7 @@ private:
   bool need_mp31_cvt_h_{false};
   bool need_mp31_mixed_math_h_{false};
   bool need_math_h_{false};
+  bool enable_fma_contraction_{false};
   // whether need common MUSA C builtin wrappers
   bool need_register_reduce_h_{false};
   bool need_bit_cast_h_{false};

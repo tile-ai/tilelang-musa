@@ -562,3 +562,217 @@ def test_packed_float4_subtraction_special_values():
     zeros = expected == 0
     assert zeros.any()
     torch.testing.assert_close(actual[zeros].view(torch.int32), expected[zeros].view(torch.int32), rtol=0, atol=0)
+
+
+def _compile_contraction(func, out_idx=(3,), configs=None):
+    # Keep compiler-level contraction separate from TileLang's packed rewrite.
+    # Explicit FMA must remain fused even with this flag.
+    configs = {**(configs or {}), "tl.device_compile_flags": ["-ffp-contract=off"]}
+    return _compile(func, out_idx=out_idx, configs=configs)
+
+
+def _contraction_kernel(dtype, lanes, scalar_operands=(False, False, False), expression="add", addend_first=False, sdk_reference=False):
+    a_scalar, b_scalar, c_scalar = scalar_operands
+    size = 128 * lanes
+    output_shape = (2, size) if sdk_reference else (size,)
+
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((128 if a_scalar else size,), dtype),
+        B: T.Tensor((128 if b_scalar else size,), dtype),
+        C: T.Tensor((128 if c_scalar else size,), dtype),
+        D: T.Tensor(output_shape, dtype),
+    ):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding()
+            idx = T.Ramp(tx * lanes, 1, lanes)
+            a = A[tx] if a_scalar else A[idx]
+            b = B[tx] if b_scalar else B[idx]
+            c = C[tx] if c_scalar else C[idx]
+            if expression == "explicit":
+                if lanes == 2:
+                    value = T.fma2(a, b, c)
+                else:
+                    value = T.fma4(a, b, c)
+            elif expression == "sub":
+                value = a * b - c
+            elif expression == "reverse_sub":
+                value = c - a * b
+            elif addend_first:
+                value = c + a * b
+            else:
+                value = a * b + c
+            if a_scalar and b_scalar and c_scalar:
+                value = T.Broadcast(value, lanes)
+            if sdk_reference:
+                D[0, idx] = value
+                T.import_source(sdk_math(dtype, lanes, "mul_add"))
+                T.call_extern("handle", "packed_math_sdk", A.data, B.data, C.data, D.data, tx * lanes, 1, size)
+            else:
+                D[idx] = value
+
+    return kernel
+
+
+def _contraction_inputs(dtype, lanes, scalar_operands, pattern):
+    sizes = [128 if scalar else 128 * lanes for scalar in scalar_operands]
+    if pattern == "cancellation":
+        # Exactly representable operands distinguish fused and separate rounding.
+        values = {
+            "float32": (1 + 2**-23, 1 - 2**-23, -1.0),
+            "float16": (32.03125, 32.03125, -1026.0),
+            "bfloat16": (1 + 2**-7, 1 + 2**-7, -(1 + 2**-6)),
+        }[dtype]
+        return [torch.full((size,), value, dtype=getattr(torch, dtype)) for size, value in zip(sizes, values)]
+    generator = torch.Generator().manual_seed(91078)
+    return [(torch.rand(size, generator=generator) * 4 - 2).to(getattr(torch, dtype)) for size in sizes]
+
+
+def _contraction_reference(inputs, dtype, lanes, scalar_operands, fused, expression="add"):
+    a, b, c = [value.double().repeat_interleave(lanes) if scalar else value.double() for value, scalar in zip(inputs, scalar_operands)]
+    product = a * b if fused else (a * b).to(getattr(torch, dtype)).double()
+    exact = product - c if expression == "sub" else c - product if expression == "reverse_sub" else product + c
+    rounded = exact.to(getattr(torch, dtype))
+    if fused and dtype == "float16" and lanes != 2 and torch.musa.get_device_capability() >= (3, 1):
+        # Packed half4 FMA uses the existing SDK RTZ semantics.
+        toward_zero = torch.nextafter(rounded, torch.zeros_like(rounded))
+        rounded = torch.where(rounded.double().abs() > exact.abs(), toward_zero, rounded)
+    return rounded
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "dtype,lanes",
+    [(dtype, lanes) for dtype, widths in _PACKED_WIDTHS.items() for lanes in widths],
+)
+@pytest.mark.parametrize("contraction", [None, False, True], ids=["default", "disabled", "enabled"])
+def test_fma_contraction_config_and_rounding(dtype, lanes, contraction):
+    key = tilelang.PassConfigKey.TL_ENABLE_FMA_CONTRACTION
+    assert key.value == "tl.enable_fma_contraction"
+    # Exercise both public enum keys and their string spelling.
+    configs = {} if contraction is None else {key if contraction else key.value: contraction}
+    compiled = _compile_contraction(_contraction_kernel(dtype, lanes, sdk_reference=not bool(contraction)), out_idx=(3,), configs=configs)
+    source = compiled.get_kernel_source()
+    assert bool(_packed_calls(source, "fma")) == bool(contraction)
+    if contraction:
+        assert _packed_calls(source, "fma") == lanes // (4 if lanes % 4 == 0 else 2)
+        assert not _packed_calls(source, "mul") and not _packed_calls(source, "add")
+    for pattern in ("random", "cancellation"):
+        values = _contraction_inputs(dtype, lanes, (False,) * 3, pattern)
+        actual = compiled(*[value.to("musa") for value in values])
+        if contraction:
+            expected = _contraction_reference(values, dtype, lanes, (False,) * 3, True)
+            _assert_bits(actual, expected)
+        else:
+            # Preserve the existing SDK composition, including any SDK-side
+            # contraction, rather than imposing new rounding on default code.
+            _assert_bits(actual[0], actual[1])
+        if pattern == "cancellation":
+            separate = _contraction_reference(values, dtype, lanes, (False,) * 3, False)
+            fused = _contraction_reference(values, dtype, lanes, (False,) * 3, True)
+            assert not torch.equal(separate, fused)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "scalar_operands",
+    [(a, b, c) for a in (False, True) for b in (False, True) for c in (False, True)],
+)
+@pytest.mark.parametrize("expression,addend_first", [("add", False), ("add", True), ("sub", False)])
+@pytest.mark.parametrize("contraction", [False, True])
+def test_fma_contraction_fp32_broadcasts(scalar_operands, expression, addend_first, contraction):
+    kernel = _contraction_kernel("float32", 4, scalar_operands, expression, addend_first)
+    compiled = _compile_contraction(kernel, out_idx=(3,), configs={"tl.enable_fma_contraction": contraction})
+    source = compiled.get_kernel_source()
+    # A scalar*scalar product is evaluated before its broadcast, so the packed
+    # matcher must not fuse across that separate scalar expression.
+    fused = contraction and not (scalar_operands[0] and scalar_operands[1])
+    assert bool(_packed_calls(source, "fma")) == fused
+    values = _contraction_inputs("float32", 4, scalar_operands, "cancellation")
+    if expression == "sub":
+        values[2].neg_()
+    expected = _contraction_reference(values, "float32", 4, scalar_operands, fused, expression)
+    _assert_bits(compiled(*[value.to("musa") for value in values]), expected)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype,lanes", [(dtype, lanes) for dtype in _DTYPES for lanes in (2, 4)])
+@pytest.mark.parametrize("contraction", [False, True])
+def test_explicit_fma_independent_of_contraction(dtype, lanes, contraction):
+    compiled = _compile_contraction(
+        _contraction_kernel(dtype, lanes, expression="explicit"),
+        out_idx=(3,),
+        configs={"tl.enable_fma_contraction": contraction},
+    )
+    assert _packed_calls(compiled.get_kernel_source(), "fma") == 1
+    values = _contraction_inputs(dtype, lanes, (False,) * 3, "cancellation")
+    expected = _contraction_reference(values, dtype, lanes, (False,) * 3, True)
+    _assert_bits(compiled(*[value.to("musa") for value in values]), expected)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize(
+    "dtype,lanes,expression",
+    [
+        ("float32", 2, "sub"),
+        ("float32", 8, "sub"),
+        ("float16", 4, "sub"),
+        ("bfloat16", 4, "sub"),
+        ("float32", 4, "reverse_sub"),
+    ],
+)
+def test_fma_contraction_preserves_other_subtractions(dtype, lanes, expression):
+    compiled = _compile_contraction(
+        _contraction_kernel(dtype, lanes, expression=expression),
+        out_idx=(3,),
+        configs={"tl.enable_fma_contraction": True},
+    )
+    assert not _packed_calls(compiled.get_kernel_source(), "fma")
+    values = _contraction_inputs(dtype, lanes, (False,) * 3, "random")
+    expected = _contraction_reference(values, dtype, lanes, (False,) * 3, False, expression)
+    _assert_bits(compiled(*[value.to("musa") for value in values]), expected)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_fma_contraction_parallel(dtype):
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((128, 4), dtype),
+        B: T.Tensor((128, 4), dtype),
+        C: T.Tensor((128, 4), dtype),
+        D: T.Tensor((128, 4), dtype),
+    ):
+        with T.Kernel(1, threads=128):
+            for i, j in T.Parallel(128, 4):
+                D[i, j] = A[i, j] * B[i, j] + C[i, j]
+
+    compiled = _compile_contraction(
+        kernel,
+        out_idx=(3,),
+        configs={tilelang.PassConfigKey.TL_ENABLE_FMA_CONTRACTION: True},
+    )
+    assert _packed_calls(compiled.get_kernel_source(), "fma") > 0
+    values = _contraction_inputs(dtype, 4, (False,) * 3, "cancellation")
+    expected = _contraction_reference(values, dtype, 4, (False,) * 3, True).reshape(128, 4)
+    _assert_bits(compiled(*[value.reshape(128, 4).to("musa") for value in values]), expected)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["int32", "float64"])
+def test_fma_contraction_preserves_other_dtypes(dtype):
+    compiled = _compile_contraction(_contraction_kernel(dtype, 4), configs={"tl.enable_fma_contraction": True})
+    assert not _packed_calls(compiled.get_kernel_source(), "fma")
+    values = _contraction_inputs(dtype, 4, (False,) * 3, "random")
+    expected = _contraction_reference(values, dtype, 4, (False,) * 3, False)
+    _assert_bits(compiled(*[value.to("musa") for value in values]), expected)
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_fma_contraction_preserves_lowp_x6(dtype):
+    compiled = _compile_contraction(_contraction_kernel(dtype, 6, sdk_reference=True), configs={"tl.enable_fma_contraction": True})
+    assert not _packed_calls(compiled.get_kernel_source(), "fma")
+    values = _contraction_inputs(dtype, 6, (False,) * 3, "random")
+    actual = compiled(*[value.to("musa") for value in values])
+    _assert_bits(actual[0], actual[1])
