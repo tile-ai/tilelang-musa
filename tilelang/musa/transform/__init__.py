@@ -3,6 +3,7 @@
 from .. import _ffi_api
 from .prepare_wmma_layouts import PrepareWmmaLayouts
 from .decouple_type_cast import DecoupleTypeCast
+from .dual_role_shared import DualRoleSharedRelayout, DeduplicateDualRoleSharedSync
 
 
 def LowerLDGSTG():
@@ -92,6 +93,8 @@ def MergeAsyncCopy():
 
 __all__ = [
     "DecoupleTypeCast",
+    "DualRoleSharedRelayout",
+    "DeduplicateDualRoleSharedSync",
     "LowerLDGSTG",
     "PrepareWmmaLayouts",
     "LowerLSUCopyHints",
