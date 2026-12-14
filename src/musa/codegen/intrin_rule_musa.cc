@@ -21,9 +21,11 @@
  * \file intrin_rule_musa.cc
  * \brief MUSA intrinsic rules.
  */
+#include <tvm/ir/transform.h>
 #include <tvm/tirx/builtin.h>
 #include <tvm/tirx/op_attr_types.h>
 
+#include "op/builtin.h"
 #include "target/intrin_rule.h"
 
 #include "support/check.h"
@@ -172,12 +174,30 @@ static PrimExpr DispatchMUSAExp2(const PrimExpr &e) {
   ICHECK(call != nullptr);
   ICHECK_EQ(call->args.size(), 1U);
   DataType dtype = call->dtype;
-  if (dtype.is_float() && dtype.bits() == 32 &&
-      (dtype.lanes() == 2 || dtype.lanes() == 4)) {
-    const char *name =
-        dtype.lanes() == 2 ? "tl::vec_exp2_f2" : "tl::vec_exp2_f4";
-    return Call(dtype, builtin::call_pure_extern(),
-                {StringImm(name), call->args[0]}, call->annotations);
+  if (dtype.is_float() && dtype.bits() == 32) {
+    if (dtype.lanes() == 1) {
+      auto pass_ctx = tvm::transform::PassContext::Current();
+      bool enable_fast_math =
+          pass_ctx.defined() &&
+          pass_ctx->GetConfig<Bool>(tl::kEnableFastMath, Bool(false)).value();
+      // Keep scalar exp2f when tl.enable_musa_burst is active so MTCC's
+      // burst combiner can pack adjacent scalar calls into 4-wide SFU
+      // instructions without extra float2 register pairs.
+      bool enable_musa_burst =
+          pass_ctx.defined() &&
+          pass_ctx->GetConfig<Bool>("tl.enable_musa_burst", Bool(false))
+              .value();
+      if (enable_fast_math && !enable_musa_burst) {
+        return Call(dtype, builtin::call_pure_extern(),
+                    {StringImm("tl::exp2_f1"), call->args[0]},
+                    call->annotations);
+      }
+    } else if (dtype.lanes() == 2 || dtype.lanes() == 4) {
+      const char *name =
+          dtype.lanes() == 2 ? "tl::vec_exp2_f2" : "tl::vec_exp2_f4";
+      return Call(dtype, builtin::call_pure_extern(),
+                  {StringImm(name), call->args[0]}, call->annotations);
+    }
   }
   return DispatchPureExtern<MUSAMath>(e);
 }

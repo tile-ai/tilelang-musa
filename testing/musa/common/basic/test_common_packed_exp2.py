@@ -346,3 +346,35 @@ def test_exp2_and_pure_extern_vector_values(operation):
     if operation == "native_mix":
         expected += torch.tanh(values)
     torch.testing.assert_close(kernel(values.to("musa")).cpu(), expected, atol=1e-6, rtol=1e-5)
+
+
+@tilelang.testing.requires_musa
+def test_scalar_exp2_fast_math_lowers_to_sfu_and_forwards_flag(monkeypatch):
+    import tilelang.musa.compiler as musa_compiler
+
+    seen_cmds = []
+    orig_run = musa_compiler.run_compiler
+
+    def _spy(command, code, target, *, verbose=False):
+        seen_cmds.append([str(a) for a in command])
+        return orig_run(command, code, target, verbose=verbose)
+
+    monkeypatch.setattr(musa_compiler, "run_compiler", _spy)
+    tilelang.disable_cache()
+    compiled = tilelang.compile(
+        _kernel(1, form="ramp", dtype="float32"),
+        target={"kind": "musa"},
+        execution_backend="tvm_ffi",
+        out_idx=[1],
+        pass_configs={"tl.enable_fast_math": True},
+    )
+    source = compiled.get_kernel_source()
+    assert source.count("#include <tl_templates/musa/common/math.h>") == 1
+    assert "tl::exp2_f1(" in source
+    assert "exp2f(" not in source
+    assert seen_cmds and "-ffast-math" in seen_cmds[-1]
+
+    src = torch.linspace(-10, 10, 3 * 128)
+    actual = compiled(src.to("musa")).cpu()
+    expected = torch.exp2(src.double()).float()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=1e-5)
