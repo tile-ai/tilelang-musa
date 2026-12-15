@@ -1,6 +1,8 @@
 """MUSA-specific transformation frontends."""
 
 from .. import _ffi_api
+from .adaptive_ws import lower_with_adaptive_ws_demotion
+from .lpt_grid import TriangularLPTGridSchedule
 from .prepare_wmma_layouts import PrepareWmmaLayouts
 from .decouple_type_cast import DecoupleTypeCast
 
@@ -94,6 +96,8 @@ __all__ = [
     "DecoupleTypeCast",
     "LowerLDGSTG",
     "PrepareWmmaLayouts",
+    "TriangularLPTGridSchedule",
+    "lower_with_adaptive_ws_demotion",
     "LowerLSUCopyHints",
     "PrepareLSUCacheHint",
     "LowerLSUCacheHint",

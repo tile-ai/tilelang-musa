@@ -118,3 +118,54 @@ pass_configs = {"tl.enable_musa_tma_prefetch": True}
 	kernel = tilelang.compile(func, target="musa",
 	    pass_configs={"tl.enable_musa_tma_prefetch": True})
 	```
+
+## `tl.musa_lpt_grid_schedule`
+
+```Python
+pass_configs = {"tl.musa_lpt_grid_schedule": True}
+```
+
+* 功能：在 MP31 上对具有单调三角循环（如 Causal Attention / Causal GQA）的内核自动执行最长处理时间优先（LPT）的 CTA 网格轴重排
+* 参数：bool；默认 False。
+* 返回值：不单独返回值。
+* 使用注意：将三角维双射映射到最慢变化的网格轴并逆序发射，缓解尾波负载不均；对非三角网格保持原样，不改变外部张量排布。
+* 使用示例：
+	```Python
+	kernel = tilelang.compile(func, target="musa",
+	    pass_configs={"tl.musa_lpt_grid_schedule": True})
+	```
+
+## `tl.musa_adaptive_ws_demotion`
+
+```Python
+pass_configs = {"tl.musa_adaptive_ws_demotion": True}
+```
+
+* 功能：在 MP31 自动 warp specialization 发生明显寄存器溢出时，自动探测非 WS 方案并仅在确实降低溢出时执行 fail-closed 降级
+* 参数：bool；默认 False。
+* 返回值：不单独返回值。
+* 使用注意：当用户显式设置 `tl.disable_warp_specialized`（无论 True 或 False）时遵循用户显式配置，不做自动覆盖；可通过 `tl.musa_ws_demotion_min_spill_bytes` 调整触发阈值。
+* 使用示例：
+	```Python
+	kernel = tilelang.compile(func, target="musa",
+	    pass_configs={"tl.musa_adaptive_ws_demotion": True})
+	```
+
+## `tl.musa_ws_demotion_min_spill_bytes`
+
+```Python
+pass_configs = {"tl.musa_ws_demotion_min_spill_bytes": 32}
+```
+
+* 功能：设置 `tl.musa_adaptive_ws_demotion` 触发非 WS 探测所需的最小自动 WS 寄存器溢出字节数（Spill load）
+* 参数：int；默认 32。
+* 返回值：不单独返回值。
+* 使用注意：仅在 `tl.musa_adaptive_ws_demotion` 为 True 时生效。
+* 使用示例：
+	```Python
+	kernel = tilelang.compile(func, target="musa",
+	    pass_configs={
+	        "tl.musa_adaptive_ws_demotion": True,
+	        "tl.musa_ws_demotion_min_spill_bytes": 32,
+	    })
+	```
