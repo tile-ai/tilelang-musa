@@ -1,12 +1,225 @@
 """MCC process control; command construction remains owned by MUSA codegen."""
 
+import os
+import re
 import shlex
 import subprocess
-import os
+import tempfile
 from pathlib import Path
 
 from tilelang import tvm
 from tilelang.env import env
+from .target import target_get_arch
+
+_MP31_TIER1_MAX_ILP_FLAGS = (
+    "-fmusa-flush-denormals-to-zero",
+    "-fno-signed-zeros",
+    "-fno-strict-aliasing",
+    "-mllvm",
+    "-mtgpu-combine-instr-with-burst=1",
+    "-mllvm",
+    "-mtgpu-combine-fop-instr=1",
+    "-mllvm",
+    "-mtgpu-load-cluster-mutation=1",
+    "-mllvm",
+    "--num-dwords-of-load-in-mutation=64",
+    "-mllvm",
+    "-mtgpu-if-convert=1",
+    "-mllvm",
+    "-mtgpu-tiny-offset-hint=1",
+    "-mllvm",
+    "-misched=mtgpu-max-ilp",
+    "-mllvm",
+    "-mtgpu-enable-postra-sched=0",
+    "-mllvm",
+    "-misched-recompute-slotindex=1",
+)
+
+_MP31_TIER2_BALANCED_FLAGS = (
+    "-fmusa-flush-denormals-to-zero",
+    "-fno-signed-zeros",
+    "-fno-strict-aliasing",
+    "-mllvm",
+    "-mtgpu-combine-instr-with-burst=1",
+    "-mllvm",
+    "-mtgpu-combine-fop-instr=1",
+    "-mllvm",
+    "-mtgpu-load-cluster-mutation=1",
+    "-mllvm",
+    "--num-dwords-of-load-in-mutation=64",
+    "-mllvm",
+    "-mtgpu-if-convert=1",
+    "-mllvm",
+    "-mtgpu-tiny-offset-hint=1",
+    "-mllvm",
+    "-mtgpu-enable-postra-sched=0",
+)
+
+_MP31_OPT_O2_FLAGS = ("-Od3", "-O2")
+
+
+def parse_mcc_res_usage(log_text: str) -> dict:
+    """Parse register and local-memory spill counters from `mcc -res-usage` output."""
+    kernels = []
+    for blk in re.split(r"(?=Compiling entry function)", log_text or ""):
+        name_m = re.search(r"Compiling entry function '([^']+)'", blk)
+        temp_m = re.search(r"Temp\s+(\d+)", blk)
+        if not name_m or not temp_m:
+            continue
+
+        def _int(pat: str) -> int:
+            m = re.search(pat, blk)
+            return int(m.group(1)) if m else 0
+
+        kernels.append(
+            {
+                "name": name_m.group(1),
+                "registers_dword": int(temp_m.group(1)),
+                "spill_load_bytes": _int(r"Spill load:\s*(\d+)"),
+                "spill_store_bytes": _int(r"Spill store:\s*(\d+)"),
+                "local_memory_bytes": _int(r"Local memory:\s*(\d+)"),
+            }
+        )
+    if not kernels:
+        return {"ok": False, "registers_max": None, "spill_load_bytes": None, "spill_store_bytes": None, "spill_zero": False}
+    sl = max(k["spill_load_bytes"] for k in kernels)
+    ss = max(k["spill_store_bytes"] for k in kernels)
+    return {
+        "ok": True,
+        "registers_max": max(k["registers_dword"] for k in kernels),
+        "spill_load_bytes": sl,
+        "spill_store_bytes": ss,
+        "spill_zero": (sl == 0 and ss == 0),
+    }
+
+
+def query_mcc_res_usage(command, code: str) -> dict:
+    """Probe `mcc -res-usage` on `code` using `command` without touching the final output path."""
+    with tempfile.NamedTemporaryFile(suffix=".mu", mode="w", encoding="utf-8", delete=False) as tf_mu:
+        tf_mu.write(code)
+        mu_path = tf_mu.name
+    out_path = mu_path + ".mubin"
+    try:
+        cmd = [str(a) for a in command]
+        if "-o" in cmd:
+            oi = cmd.index("-o")
+            if oi + 1 < len(cmd):
+                cmd[oi + 1] = out_path
+        else:
+            cmd.extend(["-o", out_path])
+        if cmd and cmd[-1].endswith((".mu", ".cu")):
+            cmd[-1] = mu_path
+        else:
+            cmd.append(mu_path)
+        if "-res-usage" not in cmd:
+            cmd.insert(cmd.index("-o"), "-res-usage")
+        proc = subprocess.run(
+            cmd,
+            timeout=env.get_compile_timeout_seconds(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        res = parse_mcc_res_usage(proc.stdout or "")
+        res["returncode"] = proc.returncode
+        return res
+    finally:
+        for p in (mu_path, out_path):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+
+def _is_eligible_for_spill_aware_profile(code: str) -> bool:
+    """Apply aggressive ILP scheduling only to fused SQMMA + ALU/softmax/reduce kernels."""
+    if "tl::sqmma_ss<" not in code:
+        return False
+    return any(
+        tok in code
+        for tok in (
+            "tl::vec_exp2_",
+            "tl::exp2_f1",
+            "exp2f(",
+            "__exp2f(",
+            "tl::reduce_burst_",
+            "tl::shfl_xor_sync",
+            "tl::AllReduce<",
+            "tl::cvt_float_to_half",
+            "tl::cvt_float_to_bfloat16",
+        )
+    )
+
+
+def _inject_flags_before_o(command, extra_flags) -> list:
+    cmd = [str(a) for a in command]
+    oi = cmd.index("-o") if "-o" in cmd else len(cmd)
+    to_add = []
+    extra = list(extra_flags)
+    i = 0
+    while i < len(extra):
+        if extra[i] == "-mllvm" and i + 1 < len(extra):
+            if extra[i + 1] not in cmd:
+                to_add.extend(["-mllvm", extra[i + 1]])
+            i += 2
+        else:
+            if extra[i] not in cmd:
+                to_add.append(extra[i])
+            i += 1
+    cmd[oi:oi] = to_add
+    return cmd
+
+
+def _select_spill_aware_command(command, code: str, target) -> list:
+    """Select the highest-tier MP31 MCC flag profile that compiles with strictly 0B register spill.
+
+    Fail-closed contract:
+      1. Pure GEMM or caller-specified `-misched=mtgpu-max-ilp` kernels keep `command` unchanged.
+      2. If baseline spills and lacks `-Od3 -O2`, probes `command + ["-Od3", "-O2"]` first.
+      3. Only promotes to Tier 1 (Max-ILP) -> Tier 2 (Balanced) -> Tier 2b -> Tier 3 (`-Od3 -O2`)
+         when `mcc -res-usage` verifies `returncode == 0` and `spill_load == spill_store == 0`.
+      4. Any spill or compiler error falls back cleanly to the untouched baseline `command`.
+    """
+    base_cmd = [str(a) for a in command]
+    if target_get_arch(target) != "mp_31":
+        return base_cmd
+    if not _is_eligible_for_spill_aware_profile(code):
+        return base_cmd
+    if any("-misched=mtgpu-max-ilp" in a for a in base_cmd):
+        return base_cmd
+
+    base_res = query_mcc_res_usage(base_cmd, code)
+    if not base_res.get("ok"):
+        return base_cmd
+
+    o2_rescued = False
+    if not base_res.get("spill_zero") and ("-Od3" not in base_cmd or "-O2" not in base_cmd):
+        o2_cmd = _inject_flags_before_o(base_cmd, _MP31_OPT_O2_FLAGS)
+        o2_res = query_mcc_res_usage(o2_cmd, code)
+        if o2_res.get("ok") and o2_res.get("returncode", 1) == 0 and o2_res.get("spill_zero"):
+            base_cmd = o2_cmd
+            base_res = o2_res
+            o2_rescued = True
+
+    if not base_res.get("spill_zero"):
+        return base_cmd
+
+    tiers = [
+        list(_MP31_TIER1_MAX_ILP_FLAGS) + list(_MP31_OPT_O2_FLAGS),
+        list(_MP31_TIER2_BALANCED_FLAGS) + list(_MP31_OPT_O2_FLAGS),
+        list(_MP31_TIER2_BALANCED_FLAGS),
+    ]
+    if o2_rescued:
+        tiers.append(list(_MP31_OPT_O2_FLAGS))
+
+    for tier_flags in tiers:
+        cand_cmd = _inject_flags_before_o(base_cmd, tier_flags)
+        cand_res = query_mcc_res_usage(cand_cmd, code)
+        if cand_res.get("ok") and cand_res.get("returncode", 1) == 0 and cand_res.get("spill_zero"):
+            return cand_cmd
+    return base_cmd
 
 
 def _asm_command(command):
@@ -87,13 +300,18 @@ def run_compiler(command, code, target, *, verbose=False):
 def _run_compiler(command, code, target):
     # JIT merges compile_flags into this backend-neutral pass config. Match
     # the MUSA Cython compiler path rather than dropping the device flags.
-    configured = tvm.transform.PassContext.current().config.get("tl.device_compile_flags", [])
+    pass_cfg = tvm.transform.PassContext.current().config
+    configured = pass_cfg.get("tl.device_compile_flags", [])
     if isinstance(configured, str):
         configured = [configured]
     flags = [argument for flag in configured for argument in shlex.split(str(flag))]
     command = [str(argument) for argument in command]
     output_index = command.index("-o") if "-o" in command else len(command)
     command[output_index:output_index] = flags
+    if pass_cfg.get("tl.musa_spill_aware_compile", False):
+        if pass_cfg.get("tl.enable_fast_math", False) and "-ffast-math" not in command:
+            command = _inject_flags_before_o(command, ["-ffast-math"])
+        command = _select_spill_aware_command(command, code, target)
     run_compiler(command, code, target, verbose=env.get_default_verbose())
 
 
