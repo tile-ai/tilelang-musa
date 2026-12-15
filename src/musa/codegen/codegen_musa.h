@@ -150,6 +150,7 @@ private:
   std::unordered_set<const VarNode *> unit_float_vars_;
   bool need_value_vector_h_{false};
   std::unordered_map<const VarNode *, Buffer> value_local_buffers_;
+  std::unordered_map<const VarNode *, int> packed_vector_local_buffers_;
   std::string GetValueLocalVectorType(DataType dtype);
   bool need_mp31_cvt_h_{false};
   bool need_mp31_mixed_math_h_{false};
