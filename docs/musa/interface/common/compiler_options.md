@@ -629,12 +629,23 @@ pass_configs = {"tl.enable_fast_math": True}
 * 功能：请求设备编译器启用快速数学优化
 * 参数：bool；默认 False。
 * 返回值：不单独返回值。
-* 使用注意：适用于 MUSA Cython 和 MTRTC 路径。需要直接指定设备编译参数时使用 compile_flags，并检查精度。快速数学可能改变 NaN、无穷、舍入及特殊值行为。
-* 使用示例：
+* 使用注意：适用于 MUSA 的 TVM FFI、Cython 和 MTRTC 路径。三条路径均可通过 `compile_flags` 或 `tl.device_compile_flags` 显式指定 `-fno-fast-math` 来覆盖该开关。TVM FFI 和 Cython 也支持通过 [`TVM_MUSA_FLAGS`](environment.md#tvm_musa_flags) 传入该参数，MTRTC 不读取此环境变量。命中缓存时，单独修改环境变量不会触发重新编译，建议使用 `compile_flags` 显式覆盖。快速数学可能改变舍入方式以及对 NaN 和无穷值的处理，请检查计算精度。
+* 使用示例：输入为 32 个 1，输出应为 32 个 2。
 	```Python
-	kernel = tilelang.compile(func, target="musa",
-	    execution_backend="cython",
-	    pass_configs={"tl.enable_fast_math": True})
+	import tilelang
+	import tilelang.language as T
+	import torch
+
+	@T.prim_func
+	def func(x: T.Tensor((32,), "float32"), y: T.Tensor((32,), "float32")):
+	    with T.Kernel(1, threads=32):
+	        for i in T.Parallel(32):
+	            y[i] = T.exp2(x[i])
+
+	kernel = tilelang.compile(func, target="musa", out_idx=[1],
+	                          pass_configs={"tl.enable_fast_math": True})
+	x = torch.ones(32, device="musa", dtype=torch.float32)
+	torch.testing.assert_close(kernel(x), torch.full_like(x, 2.0))
 	```
 
 ## `tirx.Simplify`

@@ -4670,6 +4670,12 @@ std::string MTCompile(const std::string &code, const Target &target) {
   args.push_back("-mllvm");
   args.push_back("-mtgpu-alloc-shared-memory-from-zero=1");
 
+  if (auto pass_ctx = tvm::transform::PassContext::Current();
+      pass_ctx.defined() &&
+      pass_ctx->GetConfig<Bool>(tl::kEnableFastMath, Bool(false)).value()) {
+    args.push_back("-ffast-math");
+  }
+
   if (const char *extra_env = std::getenv("TVM_MUSA_FLAGS")) {
     std::istringstream flags_stream(extra_env);
     std::string flag;
