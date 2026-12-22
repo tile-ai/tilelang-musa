@@ -120,6 +120,100 @@ __device__ __forceinline__ int musa_test_device_flag_value() {
 
 @tilelang.testing.requires_musa
 @pytest.mark.parametrize("backend", ["tvm_ffi", "cython"])
+@pytest.mark.parametrize(
+    "enable_fast_math,device_flags,compile_flags,env_flags,expected",
+    [
+        (False, None, None, None, 0),
+        (True, None, None, None, 1),
+        (True, ["-fno-fast-math"], None, None, 0),
+        (True, None, ["-fno-fast-math"], None, 0),
+        (True, None, None, "-fno-fast-math", 0),
+        (False, ["-ffast-math"], None, None, 1),
+    ],
+    ids=[
+        "default-off",
+        "fast-math-on",
+        "device-flags-override-off",
+        "compile-flags-override-off",
+        "env-flags-override-off",
+        "device-flags-override-on",
+    ],
+)
+def test_fast_math_flag_forwarding_and_precedence(
+    monkeypatch,
+    backend,
+    enable_fast_math,
+    device_flags,
+    compile_flags,
+    env_flags,
+    expected,
+):
+    from tilelang.musa import compiler
+
+    prelude = """
+__device__ __forceinline__ int musa_test_fast_math_enabled() {
+#ifdef __FAST_MATH__
+  return 1;
+#else
+  return 0;
+#endif
+}
+"""
+
+    @T.prim_func
+    def program(output: T.Tensor((1,), T.int32)):
+        with T.Kernel(1, threads=32):
+            T.import_source(prelude)
+            if T.get_thread_binding() == 0:
+                output[0] = T.call_extern("int32", "musa_test_fast_math_enabled")
+
+    if env_flags is None:
+        monkeypatch.delenv("TVM_MUSA_FLAGS", raising=False)
+    else:
+        monkeypatch.setenv("TVM_MUSA_FLAGS", env_flags)
+
+    seen_commands = []
+    if backend == "tvm_ffi":
+        orig_run = compiler.run_compiler
+
+        def _spy(command, code, target, *, verbose=False):
+            seen_commands.append([str(arg) for arg in command])
+            return orig_run(command, code, target, verbose=verbose)
+
+        monkeypatch.setattr(compiler, "run_compiler", _spy)
+
+    pass_configs = {"tl.enable_fast_math": enable_fast_math}
+    if device_flags is not None:
+        pass_configs["tl.device_compile_flags"] = device_flags
+
+    kwargs = {"pass_configs": pass_configs}
+    if compile_flags is not None:
+        kwargs["compile_flags"] = compile_flags
+
+    with tilelang.testing.without_kernel_cache():
+        kernel = tilelang.compile(
+            program,
+            target="musa",
+            out_idx=[0],
+            execution_backend=backend,
+            **kwargs,
+        )
+
+    if backend == "tvm_ffi":
+        assert seen_commands
+        cmd = seen_commands[-1]
+        if enable_fast_math:
+            assert "-ffast-math" in cmd
+            if "-fno-fast-math" in cmd:
+                assert cmd.index("-ffast-math") < cmd.index("-fno-fast-math")
+        elif device_flags is None and compile_flags is None and env_flags is None:
+            assert "-ffast-math" not in cmd
+
+    assert kernel().item() == expected
+
+
+@tilelang.testing.requires_musa
+@pytest.mark.parametrize("backend", ["tvm_ffi", "cython"])
 def test_profiler_uses_backend_supply_sync_and_timing(backend):
     @T.prim_func
     def program(A: T.Tensor((256,), T.float32), B: T.Tensor((256,), T.float32)):
