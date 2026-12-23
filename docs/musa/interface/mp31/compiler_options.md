@@ -118,3 +118,24 @@ pass_configs = {"tl.enable_musa_tma_prefetch": True}
 	kernel = tilelang.compile(func, target="musa",
 	    pass_configs={"tl.enable_musa_tma_prefetch": True})
 	```
+
+## `tl.musa_dual_role_shared_relayout`
+
+```Python
+pass_configs = {"tl.musa_dual_role_shared_relayout": True}
+```
+
+* 功能：在 MP31 上自动将 `T.gemm(local.fragment, shared, ...)` 的左操作数暂存至 `shared.dyn`，并为同一循环内以不兼容 swizzle 角色（如 `k_major=True` 与 `k_major=False`）复用的 2D 16-bit 共享内存缓冲（例如 Sparse MLA 的 `KV_shared`）自动插入基于有序 layout epoch 的片上寄存器原地重排、行归属间接 gather 融合、共轭列置换与向量化 `P_shared` 写回。
+* 参数：bool；默认 False。
+* 返回值：不单独返回值。
+* 使用注意：不增加额外共享内存开销（保持单份共享缓冲与 1× 全局访存），不覆盖用户显式 `T.annotate_layout` 标注，且仅作用于检测到 Fragment-A 或双角色共享缓冲的算子；普通单角色 GEMM/算子不受影响。配合 packed vector local buffers 代码生成可避免 128-bit 临时寄存器数组的本地内存溢出。
+* 使用示例：
+	```Python
+	kernel = tilelang.compile(func, target="musa",
+	    pass_configs={
+	        "tl.enable_fast_math": True,
+	        "tl.enable_musa_burst": True,
+	        "tl.enable_reduce_burst": True,
+	        "tl.musa_dual_role_shared_relayout": True,
+	    })
+	```
