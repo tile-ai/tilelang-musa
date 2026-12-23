@@ -5,7 +5,13 @@
 
 #include "musa/op/builtin.h"
 
+#include <tvm/ir/transform.h>
 #include <tvm/tirx/op_attr_types.h>
+
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.musa_lpt_grid_schedule", tvm::Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.musa_adaptive_ws_demotion", tvm::Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.musa_ws_demotion_min_spill_bytes",
+                                tvm::Integer);
 
 namespace tvm {
 namespace tl {
