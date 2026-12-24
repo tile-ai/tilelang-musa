@@ -115,9 +115,6 @@ class MTRTCLibraryGenerator(LibraryGenerator):
             raise RuntimeError("Host function is not set, please call update_host_func() first.")
 
         target_arch = str(normalize_musa_target(self.target).attrs["arch"])
-        src = tempfile.NamedTemporaryFile(mode="w", suffix=".mu", delete=False)
-        libpath = src.name.replace(".mu", ".fatbin")
-
         result = compile_musa(
             self.lib_code,
             arch=target_arch,
@@ -126,17 +123,22 @@ class MTRTCLibraryGenerator(LibraryGenerator):
             name_expressions=self.function_names,
         )
 
-        src.write(self.lib_code)
-        src.flush()
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".mu", delete=False) as src:
+            src_path = src.name
+            src.write(self.lib_code)
+        base_path = osp.splitext(src_path)[0]
+        libpath = base_path + ".fatbin"
+        pypath = base_path + ".py"
+
         with open(libpath, "wb") as fatbin_file:
             fatbin_file.write(result.fatbin)
-
-        self.srcpath = src.name
-        self.libpath = libpath
-        self.pypath = src.name.replace(".mu", ".py")
-        self.lowered_names = result.lowered_names
-        with open(self.pypath, "w") as launcher_file:
+        with open(pypath, "w") as launcher_file:
             launcher_file.write(self.host_func)
+
+        self.srcpath = src_path
+        self.libpath = libpath
+        self.pypath = pypath
+        self.lowered_names = result.lowered_names
 
     def load_lib(self, lib_path: str | None = None):
         """Load the fatbin and import the generated launcher module."""

@@ -86,7 +86,8 @@ class _MusaDriver:
     def __init__(self):
         self._lib: ctypes.CDLL | None = None
         self._lock = threading.Lock()
-        self._smem_attrs: set[tuple[int, int]] = set()
+        self._smem_limits: dict[int, int] = {}
+        self._module_functions: dict[int, set[int]] = {}
         self._smem_lock = threading.Lock()
 
     def _load(self) -> ctypes.CDLL:
@@ -228,6 +229,13 @@ class _MusaDriver:
 
     def unload_module(self, module: int) -> None:
         if module:
+            # Evict cached per-function dynamic smem limits before unloading so
+            # a later module reusing the same MUfunction address cannot skip
+            # muFuncSetAttribute and fail to launch.
+            with self._smem_lock:
+                functions = self._module_functions.pop(module, ())
+                for function in functions:
+                    self._smem_limits.pop(function, None)
             result = self.lib.muModuleUnload(ctypes.c_void_p(module))
             if result != MUSA_SUCCESS:
                 logger.warning("muModuleUnload failed with error code %d", result)
@@ -236,24 +244,27 @@ class _MusaDriver:
         function = ctypes.c_void_p()
         result = self.lib.muModuleGetFunction(ctypes.byref(function), ctypes.c_void_p(module), name.encode("utf-8"))
         self.raise_error(result, f"muModuleGetFunction({name})")
-        return int(function.value or 0)
+        handle = int(function.value or 0)
+        if module and handle:
+            with self._smem_lock:
+                self._module_functions.setdefault(module, set()).add(handle)
+        return handle
 
     def ensure_max_dynamic_shared_memory(self, function: int, size: int) -> None:
-        """Raise the dynamic shared-memory limit of a kernel once per size."""
+        """Raise the dynamic shared-memory limit of a kernel when needed."""
+        size = int(size)
         if size <= 0:
             return
-        key = (function, size)
         with self._smem_lock:
-            if key in self._smem_attrs:
+            if self._smem_limits.get(function, 0) >= size:
                 return
-        result = self.lib.muFuncSetAttribute(
-            ctypes.c_void_p(function),
-            MU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-            int(size),
-        )
-        self.raise_error(result, "muFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)")
-        with self._smem_lock:
-            self._smem_attrs.add(key)
+            result = self.lib.muFuncSetAttribute(
+                ctypes.c_void_p(function),
+                MU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                size,
+            )
+            self.raise_error(result, "muFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)")
+            self._smem_limits[function] = size
 
     def encode_tensor_descriptor(
         self,

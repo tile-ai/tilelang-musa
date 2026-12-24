@@ -1,6 +1,6 @@
 """Python launcher for MTRTC, using the same lowered ABI as MUSA Cython."""
 
-import json
+import math
 
 from tvm import tirx
 
@@ -26,14 +26,28 @@ class _PythonHostLauncher(_HostLauncher):
             return f"_address({name})" if name in self.pointer_names else name
         if isinstance(node, tirx.StringImm):
             return repr(node.value)
-        if isinstance(node, (tirx.IntImm, tirx.FloatImm)):
+        if isinstance(node, tirx.IntImm):
             return repr(node.value)
+        if isinstance(node, tirx.FloatImm):
+            value = float(node.value)
+            if math.isnan(value):
+                return "float('nan')"
+            if math.isinf(value):
+                return "float('-inf')" if value < 0 else "float('inf')"
+            return repr(value)
         if isinstance(node, tirx.Cast):
             dtype = str(node.dtype)
+            inner = self.expr(node.value)
             if dtype in ("float16", "bfloat16"):
-                return f"float({self.expr(node.value)})"
+                return f"float({inner})"
+            if dtype == "bool":
+                return f"bool({inner})"
             ctype = self.parameter_type(node)
-            return f"{ctype}({self.expr(node.value)}).value"
+            if dtype == "handle":
+                return f"({ctype}({inner}).value or 0)"
+            if dtype.startswith(("int", "uint")):
+                inner = f"int({inner})"
+            return f"{ctype}({inner}).value"
         if isinstance(node, tirx.Select):
             return f"({self.expr(node.true_value)} if {self.expr(node.condition)} else {self.expr(node.false_value)})"
         if isinstance(node, tirx.Not):
