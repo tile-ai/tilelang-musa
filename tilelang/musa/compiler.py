@@ -1,5 +1,6 @@
 """MCC process control; command construction remains owned by MUSA codegen."""
 
+import contextlib
 import os
 import re
 import shlex
@@ -67,8 +68,8 @@ def parse_mcc_res_usage(log_text: str) -> dict:
         if not name_m or not temp_m:
             continue
 
-        def _int(pat: str) -> int:
-            m = re.search(pat, blk)
+        def _int(pat: str, text: str = blk) -> int:
+            m = re.search(pat, text)
             return int(m.group(1)) if m else 0
 
         kernels.append(
@@ -146,10 +147,8 @@ def query_mcc_res_usage(command, code: str) -> dict:
     finally:
         for p in (mu_path, out_path):
             if os.path.exists(p):
-                try:
+                with contextlib.suppress(OSError):
                     os.remove(p)
-                except OSError:
-                    pass
 
 
 def _is_eligible_for_spill_aware_profile(code: str) -> bool:
