@@ -198,4 +198,6 @@ See the official [Tilelang documentation](https://tilelang.com/) and [Tilelang M
 
 ## Acknowledgments
 
+This work was partially supported by the AI Center, Institute of Microelectronics of the Chinese Academy of Sciences. We thank the center's team for their support and contributions.
+
 We would like to express our gratitude to the [Tilelang](https://github.com/tile-ai/tilelang) community and [TVM](https://github.com/apache/tvm) community for their invaluable contributions.
