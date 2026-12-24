@@ -29,9 +29,10 @@
 
 #include <dlfcn.h>
 #include <stddef.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
+
+#include <atomic>
+#include <mutex>
 
 // Export symbols with default visibility for the shared stub library.
 #define TILELANG_MUSART_STUB_API __attribute__((visibility("default")))
@@ -40,48 +41,57 @@ namespace {
 
 constexpr const char *kLibMusartPaths[] = {
     "libmusart.so",
-    "libmusart.so.4",
     "libmusart.so.5",
+    "libmusart.so.4",
 };
 
-using MusaGraphInstantiate = musaError_t (*)(
-    musaGraphExec_t *pGraphExec, musaGraph_t graph, unsigned long long flags);
+const int kStubModuleAnchor = 0;
 
-void *TryLoadLibMusart() {
-  // First, check if the symbols are already available globally.
-  // This handles cases where PyTorch or another library has already loaded
-  // libmusart, making its symbols available in the global namespace.
-  // We use a representative symbol like musaGetErrorString.
-  // dlsym with RTLD_DEFAULT searches the global scope.
-  void *sym = dlsym(RTLD_DEFAULT, "musaGetErrorString");
-  if (sym != nullptr && sym != reinterpret_cast<void *>(&musaGetErrorString)) {
-    return RTLD_DEFAULT;
-  }
-  sym = dlsym(RTLD_NEXT, "musaGetErrorString");
-  if (sym != nullptr) {
-    return RTLD_NEXT;
-  }
+using MusaGraphInstantiate = musaError_t (*)(musaGraphExec_t *pGraphExec,
+                                             musaGraph_t graph,
+                                             unsigned long long flags);
 
-  // Otherwise, attempt to dlopen the library directly.
-  void *handle = nullptr;
-  for (const char *path : kLibMusartPaths) {
-    handle = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
-    if (handle != nullptr) {
-      return handle;
-    }
+void *GetStubModuleBase() {
+  Dl_info info{};
+  if (dladdr(&kStubModuleAnchor, &info) != 0) {
+    return info.dli_fbase;
   }
-
-  fprintf(stderr,
-          "TileLang Error: libmusart symbols not found. "
-          "Make sure PyTorch with MUSA is installed before using TileLang.\n");
-  abort();
+  return nullptr;
 }
 
-template <typename T> T GetSymbol(void *handle, const char *name) {
+bool IsSelfSymbol(void *sym, void *stub_base) {
+  if (sym == nullptr) {
+    return false;
+  }
+  if (stub_base == nullptr) {
+    // Fail closed if the stub's own image base cannot be resolved so
+    // RTLD_DEFAULT/RTLD_NEXT probes can never bind back to this stub.
+    return true;
+  }
+  Dl_info info{};
+  if (dladdr(sym, &info) == 0) {
+    return true;
+  }
+  return info.dli_fbase == stub_base;
+}
+
+void PinModuleForSymbol(void *sym) {
+  if (sym == nullptr) {
+    return;
+  }
+  Dl_info info{};
+  if (dladdr(sym, &info) != 0 && info.dli_fname != nullptr &&
+      info.dli_fname[0] != '\0') {
+    (void)dlopen(info.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+  }
+}
+
+template <typename T>
+T GetSymbol(void *handle, const char *name, void *stub_base) {
   (void)dlerror();
   void *sym = dlsym(handle, name);
   const char *error = dlerror();
-  if (error != nullptr) {
+  if (error != nullptr || sym == nullptr || IsSelfSymbol(sym, stub_base)) {
     return nullptr;
   }
   return reinterpret_cast<T>(sym);
@@ -144,16 +154,24 @@ struct MUSARuntimeAPI {
   decltype(&::musaFuncSetAttribute) musaFuncSetAttribute_{nullptr};
 };
 
-void *GetLibMusartHandle() {
-  static void *handle = TryLoadLibMusart();
-  return handle;
-}
-
 musaError_t MissingLibraryError() { return musaErrorUnknown; }
+
+const char *FallbackMusaErrorName(musaError_t error) {
+  if (error == musaSuccess) {
+    return "musaSuccess";
+  }
+  if (error == musaErrorNoDevice) {
+    return "musaErrorNoDevice";
+  }
+  return "musaErrorUnknown";
+}
 
 const char *FallbackMusaErrorString(musaError_t error) {
   if (error == musaSuccess) {
     return "musaSuccess";
+  }
+  if (error == musaErrorNoDevice) {
+    return "musaErrorNoDevice (MUSA runtime stub: libmusart not found)";
   }
   if (error == musaErrorUnknown) {
     return "musaErrorUnknown (MUSA runtime stub: libmusart not found)";
@@ -161,19 +179,19 @@ const char *FallbackMusaErrorString(musaError_t error) {
   return "musaError (MUSA runtime stub: libmusart not found)";
 }
 
-MUSARuntimeAPI CreateMUSARuntimeAPI() {
+bool TryPopulateMUSARuntimeAPI(void *handle, void *stub_base,
+                               MUSARuntimeAPI *out_api) {
   MUSARuntimeAPI api{};
-  void *handle = GetLibMusartHandle();
 #define LOOKUP_REQUIRED(name)                                                  \
-  api.name##_ = GetSymbol<decltype(api.name##_)>(handle, #name);               \
+  api.name##_ = GetSymbol<decltype(api.name##_)>(handle, #name, stub_base);    \
   if (api.name##_ == nullptr) {                                                \
-    return MUSARuntimeAPI{};                                                   \
+    return false;                                                              \
   }
 
   // NOTE: musaGetErrorString is optional in the sense that we can provide a
   // fallback string, but when libmusart is present it should always exist.
   api.musaGetErrorString_ = GetSymbol<decltype(api.musaGetErrorString_)>(
-      handle, "musaGetErrorString");
+      handle, "musaGetErrorString", stub_base);
 
   LOOKUP_REQUIRED(musaGetErrorName)
   LOOKUP_REQUIRED(musaGetLastError)
@@ -207,9 +225,14 @@ MUSARuntimeAPI CreateMUSARuntimeAPI() {
   LOOKUP_REQUIRED(musaLaunchCooperativeKernel)
   LOOKUP_REQUIRED(musaStreamBeginCapture)
   LOOKUP_REQUIRED(musaStreamEndCapture)
-  LOOKUP_REQUIRED(musaGraphInstantiate)
+  api.musaGraphInstantiate_ = GetSymbol<MusaGraphInstantiate>(
+      handle, "musaGraphInstantiate", stub_base);
   api.musaGraphInstantiateWithFlags_ = GetSymbol<MusaGraphInstantiate>(
-      handle, "musaGraphInstantiateWithFlags");
+      handle, "musaGraphInstantiateWithFlags", stub_base);
+  if (api.musaGraphInstantiate_ == nullptr &&
+      api.musaGraphInstantiateWithFlags_ == nullptr) {
+    return false;
+  }
   LOOKUP_REQUIRED(musaGraphLaunch)
   LOOKUP_REQUIRED(musaGraphDestroy)
   LOOKUP_REQUIRED(musaGraphExecDestroy)
@@ -219,16 +242,94 @@ MUSARuntimeAPI CreateMUSARuntimeAPI() {
 
   // Optional
   api.musaFuncSetAttribute_ = GetSymbol<decltype(api.musaFuncSetAttribute_)>(
-      handle, "musaFuncSetAttribute");
+      handle, "musaFuncSetAttribute", stub_base);
 
 #undef LOOKUP_REQUIRED
 
-  return api;
+  *out_api = api;
+  return true;
 }
 
-MUSARuntimeAPI *GetMUSARuntimeAPI() {
-  static MUSARuntimeAPI singleton = CreateMUSARuntimeAPI();
-  return &singleton;
+bool TryLoadMUSARuntimeAPI(MUSARuntimeAPI *out_api) {
+  void *stub_base = GetStubModuleBase();
+
+  // First, check if libmusart symbols are already available globally (e.g.
+  // loaded by torch_musa or via LD_PRELOAD).
+  for (void *pseudo_handle : {RTLD_DEFAULT, RTLD_NEXT}) {
+    void *probe =
+        GetSymbol<void *>(pseudo_handle, "musaGetDeviceCount", stub_base);
+    if (probe != nullptr) {
+      if (TryPopulateMUSARuntimeAPI(pseudo_handle, stub_base, out_api)) {
+        PinModuleForSymbol(probe);
+        return true;
+      }
+    }
+  }
+
+  // Reuse an already-mapped libmusart (e.g. a wheel-bundled RTLD_LOCAL copy)
+  // before opening another copy from the system search path.
+  for (const char *path : kLibMusartPaths) {
+    void *handle = dlopen(path, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+    if (handle != nullptr) {
+      if (TryPopulateMUSARuntimeAPI(handle, stub_base, out_api)) {
+        return true;
+      }
+      dlclose(handle);
+    }
+  }
+
+  // Otherwise, attempt to dlopen the library directly.
+  for (const char *path : kLibMusartPaths) {
+    void *handle = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+    if (handle != nullptr) {
+      if (TryPopulateMUSARuntimeAPI(handle, stub_base, out_api)) {
+        return true;
+      }
+      dlclose(handle);
+    }
+  }
+
+  return false;
+}
+
+struct MUSARuntimeState {
+  std::mutex mu;
+  std::atomic<const MUSARuntimeAPI *> loaded_api{nullptr};
+  MUSARuntimeAPI api{};
+};
+
+MUSARuntimeState &GetMUSARuntimeState() {
+  // Intentionally leaky process-lifetime singleton so teardown-order runtime
+  // calls never lock a destroyed mutex.
+  static auto *state = new MUSARuntimeState();
+  return *state;
+}
+
+const MUSARuntimeAPI &EmptyMUSARuntimeAPI() {
+  static const MUSARuntimeAPI empty{};
+  return empty;
+}
+
+const MUSARuntimeAPI *GetMUSARuntimeAPI() {
+  MUSARuntimeState &state = GetMUSARuntimeState();
+  if (const MUSARuntimeAPI *api =
+          state.loaded_api.load(std::memory_order_acquire)) {
+    return api;
+  }
+  std::lock_guard<std::mutex> lock(state.mu);
+  if (const MUSARuntimeAPI *api =
+          state.loaded_api.load(std::memory_order_relaxed)) {
+    return api;
+  }
+  // Retry loading until a complete libmusart is available so an early probe
+  // (e.g. Target("musa") before importing torch_musa) does not poison the stub.
+  MUSARuntimeAPI candidate{};
+  if (TryLoadMUSARuntimeAPI(&candidate)) {
+    state.api = candidate;
+    state.loaded_api.store(&state.api, std::memory_order_release);
+    return &state.api;
+  }
+  return &EmptyMUSARuntimeAPI();
 }
 
 musaError_t GraphInstantiate(musaGraphExec_t *pGraphExec, musaGraph_t graph,
@@ -260,7 +361,7 @@ TILELANG_MUSART_STUB_API const char *musaGetErrorName(musaError_t error) {
   if (api->musaGetErrorName_ != nullptr) {
     return api->musaGetErrorName_(error);
   }
-  return "musaErrorUnknown";
+  return FallbackMusaErrorName(error);
 }
 
 TILELANG_MUSART_STUB_API const char *musaGetErrorString(musaError_t error) {
@@ -312,7 +413,7 @@ TILELANG_MUSART_STUB_API musaError_t musaGetDeviceCount(int *count) {
     if (count != nullptr) {
       *count = 0;
     }
-    return MissingLibraryError();
+    return musaErrorNoDevice;
   }
   return api->musaGetDeviceCount_(count);
 }

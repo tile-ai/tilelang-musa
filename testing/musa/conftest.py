@@ -18,6 +18,15 @@ def _reset_musa_random_seed():
 
 @pytest.fixture(scope="session", autouse=True)
 def _configure_musa_torch_backend():
+    if not hasattr(torch.backends, "mudnn"):
+        try:
+            import torch_musa  # noqa: F401
+        except ImportError:
+            yield
+            return
+    if not hasattr(torch.backends, "mudnn"):
+        yield
+        return
     old_benchmark = torch.backends.cudnn.benchmark
     missing = object()
     old_deterministic = getattr(torch.backends.mudnn, "deterministic", missing)
