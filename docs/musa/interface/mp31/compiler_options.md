@@ -118,3 +118,24 @@ pass_configs = {"tl.enable_musa_tma_prefetch": True}
 	kernel = tilelang.compile(func, target="musa",
 	    pass_configs={"tl.enable_musa_tma_prefetch": True})
 	```
+
+## `tl.musa_spill_aware_compile`
+
+```Python
+pass_configs = {"tl.musa_spill_aware_compile": True}
+```
+
+* 功能：在 MP31 上对融合 SQMMA 与标量/归约计算的内核启用零溢出与零局部栈感知的两档 MCC 调度编译策略
+* 参数：bool；默认 False。
+* 返回值：不单独返回值。
+* 使用注意：编译期通过 `mcc -res-usage` 联合验证候选调度档位是否同时满足 `Spill load == 0`、`Spill store == 0`、`Local memory == 0` 且 `Stack frame == 0`（避免未提升局部数组落入 HBM 局部内存绕过溢出门禁）；若任何档位引入寄存器溢出、局部内存/栈帧或编译失败，则自动回退到基线编译选项；纯 GEMM 或用户显式指定 `-misched=mtgpu-max-ilp` 时自动跳过。
+* 使用示例：
+	```Python
+	kernel = tilelang.compile(func, target="musa",
+	    pass_configs={
+	        "tl.enable_fast_math": True,
+	        "tl.enable_musa_burst": True,
+	        "tl.enable_reduce_burst": True,
+	        "tl.musa_spill_aware_compile": True,
+	    })
+	```
