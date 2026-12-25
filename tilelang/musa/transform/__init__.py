@@ -3,6 +3,7 @@
 from .. import _ffi_api
 from .prepare_wmma_layouts import PrepareWmmaLayouts
 from .decouple_type_cast import DecoupleTypeCast
+from .smem_guard import CheckMP31SmemBudget, MP31_MAX_SMEM_BYTES
 
 
 def LowerLDGSTG():
@@ -112,6 +113,8 @@ __all__ = [
     "MergeAsyncCopy",
     "VectorizeSingleSide",
     "ProducerConsumerWarpSpecialized",
+    "CheckMP31SmemBudget",
+    "MP31_MAX_SMEM_BYTES",
 ]
 
 

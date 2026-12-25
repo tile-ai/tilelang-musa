@@ -118,3 +118,38 @@ pass_configs = {"tl.enable_musa_tma_prefetch": True}
 	kernel = tilelang.compile(func, target="musa",
 	    pass_configs={"tl.enable_musa_tma_prefetch": True})
 	```
+
+## `tl.musa_smem_budget_guard`
+
+```Python
+pass_configs = {"tl.musa_smem_budget_guard": True}
+```
+
+* 功能：在 MP31 编译期检查内核动态与静态共享内存总用量是否超过 192 KiB 硬件上限
+* 参数：bool；默认 True。
+* 返回值：不单独返回值。
+* 使用注意：默认在超限时发出 `ResourceWarning`，配合 `tl.musa_smem_budget_strict=True` 可在编译期直接抛出 `ValueError`；设为 False 可关闭该检查。
+* 使用示例：
+	```Python
+	kernel = tilelang.compile(func, target="musa",
+	    pass_configs={"tl.musa_smem_budget_guard": True})
+	```
+
+## `tl.musa_smem_budget_strict`
+
+```Python
+pass_configs = {"tl.musa_smem_budget_strict": True}
+```
+
+* 功能：控制 MP31 共享内存超限时是否直接以 `ValueError` 中止编译
+* 参数：bool；默认 False。
+* 返回值：不单独返回值。
+* 使用注意：仅在 `tl.musa_smem_budget_guard` 为 True 时生效；设为 True 可在启动内核前尽早拦截超限配置。
+* 使用示例：
+	```Python
+	kernel = tilelang.compile(func, target="musa",
+	    pass_configs={
+	        "tl.musa_smem_budget_guard": True,
+	        "tl.musa_smem_budget_strict": True,
+	    })
+	```
